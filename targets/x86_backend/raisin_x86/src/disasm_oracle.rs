@@ -116,6 +116,8 @@ mod oracle_tests {
             reloc_calls: asm.reloc_calls,
             reloc_rodata: asm.reloc_rodata,
             reloc_bss: asm.reloc_bss,
+            line_entries: Vec::new(),
+            source_files: Vec::new(),
         };
         emit_elf64_obj(&cm)
     }
@@ -1213,5 +1215,270 @@ fn main() -> i32 effect(pure) { return 0i32; }
         let dsc = disassemble_and_check_clean(&emit_elf64_obj(&csc), "v010_scalar").join("\n");
         assert!(dsc.contains("bsf"), "Pure scalar must emit bsf for ctz64:\n{}", dsc);
         assert!(!dsc.contains("tzcnt") && !dsc.contains("ymm") && !dsc.contains("zmm"), "Pure scalar must not emit tzcnt/ymm/zmm:\n{}", dsc);
+    }
+
+    #[test]
+    fn oracle_verifies_v011_x86_013_vector_regalloc_licm_cmp_dispatch_and_dwarf_line() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::elf64::{emit_elf64_exec_full_opts, emit_elf64_obj_opts};
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        // 1. Exact byte-encoding oracle for every new v0.11 x86-64/AVX2/AVX-512 instruction + CPUID/XGETBV probe!
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+        a.sqrtsd(4, 15); expected.push(("sqrtsd", "xmm4"));
+        a.cpuid(); expected.push(("cpuid", ""));
+        a.xgetbv(); expected.push(("xgetbv", ""));
+        a.vmovaps_rr_zmm(28, 17); expected.push(("vmovaps", "zmm28"));
+        a.vmovapd_masked_zmm(29, 18, 1); expected.push(("vmovapd", "zmm29"));
+        a.vbroadcastsd_zmm(24, 5); expected.push(("vbroadcastsd", "zmm24"));
+        a.vpd_bin_zmm(0x58, 25, 24, 19); expected.push(("vaddpd", "zmm25"));
+        a.vfmadd231pd_zmm(26, 24, 25); expected.push(("vfmadd231pd", "zmm26"));
+        a.vsqrtpd_zmm(27, 26); expected.push(("vsqrtpd", "zmm27"));
+        a.vcmppd_k_zmm(2, 24, 25, 0x0E); expected.push(("vcmp", "k2"));
+        a.vbroadcastsd_ymm(6, 5); expected.push(("vbroadcastsd", "ymm6"));
+        a.vpd_bin_ymm(0x59, 7, 6, 8); expected.push(("vmulpd", "ymm7"));
+        a.vfmadd231pd_ymm(9, 6, 7); expected.push(("vfmadd231pd", "ymm9"));
+        a.vsqrtpd_ymm(10, 9); expected.push(("vsqrtpd", "ymm10"));
+        a.vcmpps_ymm(11, 6, 7, 0x01); expected.push(("vcmp", "ymm11"));
+        a.vmovmskps_ymm(Reg::Rax, 11); expected.push(("vmovmskps", "eax"));
+        a.vcmppd_ymm(12, 6, 7, 0x0D); expected.push(("vcmp", "ymm12"));
+        a.vmovmskpd_ymm(Reg::R10, 12); expected.push(("vmovmskpd", "r10d"));
+        a.vpmovzxbd_ymm(2, 2); expected.push(("vpmovzxbd", "ymm2"));
+        a.vpmovzxbq_ymm(3, 2); expected.push(("vpmovzxbq", "ymm3"));
+        a.vpcmpeqd_ymm(4, 2, 3); expected.push(("vpcmpeqd", "ymm4"));
+        a.vpcmpeqq_ymm(5, 2, 3); expected.push(("vpcmpeqq", "ymm5"));
+        a.vblendvps_ymm(6, 7, 8, 2); expected.push(("vblendvps", "ymm6"));
+        a.vblendvpd_ymm(6, 7, 8, 2); expected.push(("vblendvpd", "ymm6"));
+        a.hsum_f64_ymm(1, 9, 2);
+        a.hmax_f64_ymm(1, 9, 2);
+        a.hsum_f64_zmm(1, 26, 2, 3);
+        a.hmax_f64_zmm(1, 26, 2, 3);
+        a.emit_runtime_cpuid_probe();
+        a.vzeroupper();
+        a.ret();
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v011_ops");
+        let insns = disassemble_and_check_clean(&obj, "v011_ops");
+        assert!(insns.len() > expected.len());
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(g.starts_with(exp_mnem), "v0.11 insn #{}: expected `{}`, got `{}`", i, exp_mnem, g);
+            if !exp_sub.is_empty() {
+                assert!(g.contains(exp_sub), "v0.11 insn #{}: expected `{}` in `{}`", i, exp_sub, g);
+            }
+        }
+        let all_d = insns.join("\n");
+        assert!(all_d.contains("cpuid") && all_d.contains("xgetbv") && all_d.contains("vunpckhpd"));
+
+        // 2. #47 Regression: BOTH CMOV-folded AND non-CMOV empty `if`/`else` merge preheader before a `while` loop!
+        let src_47 = r#"
+module m_issue47;
+fn hash_after_branch(flag: u64, n: u64, out: inout MutSlice<u64>) -> u64
+    effect(pure)
+    requires(out.len >= 1)
+{
+    let mut h: u64 = 1u64;
+    if flag == 0u64 {
+        out[0u64] = 10u64;
+        h = 10u64;
+    } else {
+        out[0u64] = 20u64;
+        h = 20u64;
+    }
+    let mut i: u64 = 0u64;
+    while i < n {
+        h = (h ^ i) *% 0x517CC1B727220A95u64;
+        i = i +% 1u64;
+    }
+    return h;
+}
+"#;
+        let mut mir47 = compile_to_mir(src_47).unwrap();
+        prove_module(&mut mir47).unwrap();
+        optimize_module(&mut mir47, OptLevel::O3);
+        let c47 = compile_module_x86(&mir47, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let d47 = disassemble_and_check_clean(&emit_elf64_obj(&c47), "issue47").join("\n");
+        assert!(
+            d47.contains("movabs") && d47.contains("517cc1b727220a95"),
+            "#47 LICM must emit reachable movabs 0x517CC1B727220A95 in non-CMOV empty if-merge preheader:\n{}",
+            d47
+        );
+
+        // 3. Zero-spill vector register allocation (`X86-013`): AVX-512 12x32 (`24` ZMM accumulators!)
+        //    AND AVX2 4x8 (`f64`, `8` YMM accumulators!) MUST have 0 `[rbp-` stack spills inside the K-loop!
+        let src_gemm_zmm = r#"
+module m_gemm_zmm;
+fn kernel_12x32(
+    a: Slice<f32>, b: Slice<f32>, c: inout MutSlice<f32>, kc: u64
+) -> void
+    effect(pure)
+    requires(kc <= 1024)
+    requires(a.len >= kc * 12)
+    requires(b.len >= kc * 32)
+    requires(c.len >= 384)
+{
+    let mut c00: v16f32 = simd::load::<v16f32>(c, 0u64);   let mut c01: v16f32 = simd::load::<v16f32>(c, 16u64);
+    let mut c10: v16f32 = simd::load::<v16f32>(c, 32u64);  let mut c11: v16f32 = simd::load::<v16f32>(c, 48u64);
+    let mut c20: v16f32 = simd::load::<v16f32>(c, 64u64);  let mut c21: v16f32 = simd::load::<v16f32>(c, 80u64);
+    let mut c30: v16f32 = simd::load::<v16f32>(c, 96u64);  let mut c31: v16f32 = simd::load::<v16f32>(c, 112u64);
+    let mut c40: v16f32 = simd::load::<v16f32>(c, 128u64); let mut c41: v16f32 = simd::load::<v16f32>(c, 144u64);
+    let mut c50: v16f32 = simd::load::<v16f32>(c, 160u64); let mut c51: v16f32 = simd::load::<v16f32>(c, 176u64);
+    let mut c60: v16f32 = simd::load::<v16f32>(c, 192u64); let mut c61: v16f32 = simd::load::<v16f32>(c, 208u64);
+    let mut c70: v16f32 = simd::load::<v16f32>(c, 224u64); let mut c71: v16f32 = simd::load::<v16f32>(c, 240u64);
+    let mut c80: v16f32 = simd::load::<v16f32>(c, 256u64); let mut c81: v16f32 = simd::load::<v16f32>(c, 272u64);
+    let mut c90: v16f32 = simd::load::<v16f32>(c, 288u64); let mut c91: v16f32 = simd::load::<v16f32>(c, 304u64);
+    let mut ca0: v16f32 = simd::load::<v16f32>(c, 320u64); let mut ca1: v16f32 = simd::load::<v16f32>(c, 336u64);
+    let mut cb0: v16f32 = simd::load::<v16f32>(c, 352u64); let mut cb1: v16f32 = simd::load::<v16f32>(c, 368u64);
+    for p in 0..kc {
+        let pa: u64 = p * 12u64;
+        let pb: u64 = p * 32u64;
+        let b0: v16f32 = simd::load::<v16f32>(b, pb);
+        let b1: v16f32 = simd::load::<v16f32>(b, pb +% 16u64);
+        let mut av: v16f32 = simd::broadcast::<v16f32>(a[pa +% 0u64]);
+        c00 = simd::fma(av, b0, c00); c01 = simd::fma(av, b1, c01);
+        av = simd::broadcast::<v16f32>(a[pa +% 1u64]);
+        c10 = simd::fma(av, b0, c10); c11 = simd::fma(av, b1, c11);
+        av = simd::broadcast::<v16f32>(a[pa +% 2u64]);
+        c20 = simd::fma(av, b0, c20); c21 = simd::fma(av, b1, c21);
+        av = simd::broadcast::<v16f32>(a[pa +% 3u64]);
+        c30 = simd::fma(av, b0, c30); c31 = simd::fma(av, b1, c31);
+        av = simd::broadcast::<v16f32>(a[pa +% 4u64]);
+        c40 = simd::fma(av, b0, c40); c41 = simd::fma(av, b1, c41);
+        av = simd::broadcast::<v16f32>(a[pa +% 5u64]);
+        c50 = simd::fma(av, b0, c50); c51 = simd::fma(av, b1, c51);
+        av = simd::broadcast::<v16f32>(a[pa +% 6u64]);
+        c60 = simd::fma(av, b0, c60); c61 = simd::fma(av, b1, c61);
+        av = simd::broadcast::<v16f32>(a[pa +% 7u64]);
+        c70 = simd::fma(av, b0, c70); c71 = simd::fma(av, b1, c71);
+        av = simd::broadcast::<v16f32>(a[pa +% 8u64]);
+        c80 = simd::fma(av, b0, c80); c81 = simd::fma(av, b1, c81);
+        av = simd::broadcast::<v16f32>(a[pa +% 9u64]);
+        c90 = simd::fma(av, b0, c90); c91 = simd::fma(av, b1, c91);
+        av = simd::broadcast::<v16f32>(a[pa +% 10u64]);
+        ca0 = simd::fma(av, b0, ca0); ca1 = simd::fma(av, b1, ca1);
+        av = simd::broadcast::<v16f32>(a[pa +% 11u64]);
+        cb0 = simd::fma(av, b0, cb0); cb1 = simd::fma(av, b1, cb1);
+    }
+    simd::store(c, 0u64, c00);   simd::store(c, 16u64, c01);
+    simd::store(c, 32u64, c10);  simd::store(c, 48u64, c11);
+    simd::store(c, 64u64, c20);  simd::store(c, 80u64, c21);
+    simd::store(c, 96u64, c30);  simd::store(c, 112u64, c31);
+    simd::store(c, 128u64, c40); simd::store(c, 144u64, c41);
+    simd::store(c, 160u64, c50); simd::store(c, 176u64, c51);
+    simd::store(c, 192u64, c60); simd::store(c, 208u64, c61);
+    simd::store(c, 224u64, c70); simd::store(c, 240u64, c71);
+    simd::store(c, 256u64, c80); simd::store(c, 272u64, c81);
+    simd::store(c, 288u64, c90); simd::store(c, 304u64, c91);
+    simd::store(c, 320u64, ca0); simd::store(c, 336u64, ca1);
+    simd::store(c, 352u64, cb0); simd::store(c, 368u64, cb1);
+}
+"#;
+        let mut mir_z = compile_to_mir(src_gemm_zmm).unwrap();
+        prove_module(&mut mir_z).unwrap();
+        optimize_module(&mut mir_z, OptLevel::O3);
+        let cz = compile_module_x86(&mir_z, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        let dz = disassemble_and_check_clean(&emit_elf64_obj(&cz), "gemm_zmm_12x32");
+        let fma_count = dz.iter().filter(|l| l.starts_with("vfmadd231ps")).count();
+        let zmm_spills = dz.iter().filter(|l| l.contains("zmm") && (l.contains("[rbp -") || l.contains("[rbp-"))).count();
+        assert_eq!(fma_count, 24, "12x32 ZMM GEMM must emit 24 vfmadd231ps:\n{}", dz.join("\n"));
+        assert_eq!(zmm_spills, 0, "12x32 ZMM GEMM MUST have 0 ZMM stack spills:\n{}", dz.join("\n"));
+        assert!(dz.iter().any(|l| l.contains("zmm31")), "12x32 ZMM GEMM must utilize upper zmm16..zmm31:\n{}", dz.join("\n"));
+
+        // 4. #37 AVX2 compares + #38 sqrtss/sqrtsd + AVX2 f64 4x8 zero-spill GEMM!
+        let src_avx2 = r#"
+module m_avx2_v011;
+fn cmp_and_sqrt(a: Slice<f32>, b: Slice<f32>, c: Slice<f64>, d: Slice<f64>) -> u64
+    effect(pure)
+    requires(a.len >= 8) requires(b.len >= 8) requires(c.len >= 4) requires(d.len >= 4)
+{
+    let va: v8f32 = simd::load::<v8f32>(a, 0u64);
+    let vb: v8f32 = simd::load::<v8f32>(b, 0u64);
+    let m1: u64 = va < vb;
+    let m2: u64 = va > vb;
+    let vc: v4f64 = simd::load::<v4f64>(c, 0u64);
+    let vd: v4f64 = simd::load::<v4f64>(d, 0u64);
+    let m3: u64 = vc >= vd;
+    let m4: u64 = vc != vd;
+    let s1: f32 = intrinsic::sqrt_f32(a[0u64]);
+    let s2: f64 = intrinsic::sqrt_f64(c[0u64]);
+    let sel: v4f64 = simd::select(m3, vc, vd);
+    let s3: f64 = simd::hsum(sel);
+    return m1 +% m2 +% m3 +% m4 +% (s1 as u64) +% (s2 as u64) +% (s3 as u64);
+}
+"#;
+        let mut mir_a2 = compile_to_mir(src_avx2).unwrap();
+        prove_module(&mut mir_a2).unwrap();
+        optimize_module(&mut mir_a2, OptLevel::O3);
+        let ca2 = compile_module_x86(&mir_a2, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let da2 = disassemble_and_check_clean(&emit_elf64_obj(&ca2), "avx2_cmp_sqrt").join("\n");
+        assert!(da2.contains("vcmp") && da2.contains("vmovmskps") && da2.contains("vmovmskpd"), "#37 AVX2 compares missing:\n{}", da2);
+        assert!(da2.contains("sqrtss") && da2.contains("sqrtsd"), "#38 hardware sqrtss/sqrtsd missing:\n{}", da2);
+        assert!(da2.contains("vblendvpd"), "AVX2 SimdSelect vblendvpd missing:\n{}", da2);
+        assert!(!da2.contains("zmm"), "AVX2 target must not emit zmm:\n{}", da2);
+
+        // 5. #7 `--cpu dispatch` single portable binary + #9 `--debug-info` DWARF v4 `.debug_line`!
+        let src_disp = r#"
+module m_disp;
+fn dot_dispatch(a: Slice<f32>, b: Slice<f32>) -> f32
+    effect(pure)
+    requires(a.len >= 16) requires(b.len >= 16)
+{
+    let caps: u64 = cpu::runtime_caps();
+    if (caps & 2u64) != 0u64 {
+        let va: v16f32 = simd::load::<v16f32>(a, 0u64);
+        let vb: v16f32 = simd::load::<v16f32>(b, 0u64);
+        return simd::hsum(va * vb);
+    }
+    if (caps & 1u64) != 0u64 {
+        let va: v8f32 = simd::load::<v8f32>(a, 0u64);
+        let vb: v8f32 = simd::load::<v8f32>(b, 0u64);
+        return simd::hsum(va * vb);
+    }
+    return a[0u64] * b[0u64];
+}
+fn main() -> i32 effect(pure) {
+    let c: u64 = cpu::runtime_caps();
+    return (c & 1u64) as i32;
+}
+"#;
+        let mut mir_d = compile_to_mir(src_disp).unwrap();
+        prove_module(&mut mir_d).unwrap();
+        optimize_module(&mut mir_d, OptLevel::O3);
+        let mut cd = compile_module_x86_with_features(&mir_d, CpuFeatures::dispatch(), OptLevel::O3).unwrap();
+        cd.source_files = vec!["dispatch_test.rsn".to_string()];
+        assert!(!cd.line_entries.is_empty(), "#9 line_entries must be populated");
+
+        let obj_dbg = emit_elf64_obj_opts(&cd, true);
+        let d_disp = disassemble_and_check_clean(&obj_dbg, "disp_obj").join("\n");
+        assert!(d_disp.contains("cpuid") && d_disp.contains("xgetbv"), "#7 dispatch must emit cpuid+xgetbv:\n{}", d_disp);
+        assert!(d_disp.contains("zmm") && d_disp.contains("ymm"), "#7 dispatch must lower both zmm & ymm paths:\n{}", d_disp);
+
+        let exec_dbg = emit_elf64_exec_full_opts(&cd, true, true).unwrap();
+        assert!(exec_dbg.windows(11).any(|w| w == b".debug_line"), "#9 ET_EXEC missing .debug_line");
+        assert!(obj_dbg.windows(11).any(|w| w == b".debug_line"), "#9 ET_REL missing .debug_line");
+        assert!(obj_dbg.windows(16).any(|w| w == b".rela.debug_line"), "#9 ET_REL missing .rela.debug_line");
+
+        // Verify DWARF v4 `.debug_line` parses cleanly via system DWARF decoder (`dwarfdump` on macOS / `objdump` on GNU Linux)!
+        let objdump = find_objdump();
+        for (bytes, ext, tag) in [(&exec_dbg, "elf", "dbg_exec"), (&obj_dbg, "o", "dbg_obj")] {
+            let p = temp_path(tag, ext);
+            fs::write(&p, bytes).unwrap();
+            let out = if let Ok(o) = Command::new("dwarfdump").args(["--debug-line"]).arg(&p).output() {
+                if o.status.success() { o } else {
+                    Command::new(&objdump).args(["--dwarf=decodedline"]).arg(&p).output().unwrap()
+                }
+            } else {
+                Command::new(&objdump).args(["--dwarf=decodedline"]).arg(&p).output().unwrap()
+            };
+            let _ = fs::remove_file(&p);
+            let s = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "DWARF .debug_line decoder failed on {}: {}", tag, s);
+            assert!(
+                s.contains("dispatch_test.rsn") && !s.contains("error:") && !s.contains("warning:"),
+                "DWARF v4 .debug_line ({}) must decode cleanly with `dispatch_test.rsn`:\n{}",
+                tag, s
+            );
+        }
     }
 }

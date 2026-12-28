@@ -32,7 +32,10 @@
     "L23",
     "L24",
     "L25",
-    "L26"
+    "L26",
+    "L27",
+    "L28",
+    "L29"
   ],
   "blueprints": [
     {
@@ -82,7 +85,8 @@
     "raisin_v07_crypto_simd_dce_disp32",
     "raisin_v071_native_lean4_kernel",
     "raisin_v09_issue_refactor_hardening",
-    "raisin_v010_minimalist_platform"
+    "raisin_v010_minimalist_platform",
+    "raisin_v011_blas_prover_simd_platform"
   ],
   "boundaries": {
     "platform_root": "platform",

@@ -27,6 +27,17 @@ pub fn emit_elf64_exec(compiled: &CompiledModule) -> Result<Vec<u8>, String> {
 /// v0.9 (#9, #10): Emit freestanding Linux x86-64 ELF64 executable, optionally appending
 /// `.symtab`/`.strtab`/`.shstrtab` + section headers (`with_symbols = true`) for `nm`/`gdb`/`perf`.
 pub fn emit_elf64_exec_opts(compiled: &CompiledModule, with_symbols: bool) -> Result<Vec<u8>, String> {
+    emit_elf64_exec_full_opts(compiled, with_symbols, false)
+}
+
+/// v0.11 (#7, #9): Emit freestanding Linux x86-64 ELF64 executable with optional `.symtab` (`with_symbols`)
+/// and minimal DWARF v4 `.debug_line` (`with_debug_info`, implies `.symtab`).
+/// Automatically probes `CPUID`+`XGETBV` into `.bss[16]` in `_start` when the binary uses runtime dispatch.
+pub fn emit_elf64_exec_full_opts(
+    compiled: &CompiledModule,
+    with_symbols: bool,
+    with_debug_info: bool,
+) -> Result<Vec<u8>, String> {
     let Some(target_off) = compiled.main_offset else {
         return Err(
             "E_NO_MAIN: executable build requires a `main` function (use `--emit obj` for libraries or `raisin test` for test modules)"
@@ -42,6 +53,14 @@ pub fn emit_elf64_exec_opts(compiled: &CompiledModule, with_symbols: bool) -> Re
     stub.mov_store64_rip_bss(0, Reg::Rax);
     stub.lea_disp(Reg::Rax, Reg::Rsp, 8);
     stub.mov_store64_rip_bss(8, Reg::Rax);
+    // v0.11 (#7): If module reads `.bss[16]` (`cpu::runtime_caps()` under `--cpu dispatch`), pre-populate
+    // `.bss[16] = hw_caps | (1<<63)` once in `_start` via CPUID + OSXSAVE-gated XGETBV!
+    if compiled.reloc_bss.iter().any(|&(_, off)| off == 16) {
+        stub.emit_runtime_cpuid_probe();
+        stub.mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000u64);
+        stub.or_rr(Reg::Rax, Reg::Rcx);
+        stub.mov_store64_rip_bss(16, Reg::Rax);
+    }
     let call_pos = stub.code.len();
     stub.code.push(0xE8);
     stub.code.extend_from_slice(&0i32.to_le_bytes());
@@ -52,25 +71,35 @@ pub fn emit_elf64_exec_opts(compiled: &CompiledModule, with_symbols: bool) -> Re
     }
     stub.mov_ri64(Reg::Rax, 231); // SYS_exit_group
     stub.syscall();
+    stub.finalize()?;
     stub.align16();
 
     let stub_len = stub.code.len();
     let rel = (stub_len + target_off) as isize - (call_pos + 5) as isize;
     stub.code[call_pos + 1..call_pos + 5].copy_from_slice(&(rel as i32).to_le_bytes());
 
-    emit_elf64_exec_with_stub_opts(compiled, &stub, with_symbols)
+    emit_elf64_exec_with_stub_full_opts(compiled, &stub, with_symbols || with_debug_info, with_debug_info)
 }
 
 /// Shared 3-segment ELF64 `ET_EXEC` builder accepting a pre-assembled `_start` stub.
 /// Patches all RIP-relative `.rodata` and `.bss` disp32 relocations across both `stub` and `compiled`.
 pub fn emit_elf64_exec_with_stub(compiled: &CompiledModule, stub: &X86Asm) -> Result<Vec<u8>, String> {
-    emit_elf64_exec_with_stub_opts(compiled, stub, false)
+    emit_elf64_exec_with_stub_full_opts(compiled, stub, false, false)
 }
 
 pub fn emit_elf64_exec_with_stub_opts(
     compiled: &CompiledModule,
     stub: &X86Asm,
     with_symbols: bool,
+) -> Result<Vec<u8>, String> {
+    emit_elf64_exec_with_stub_full_opts(compiled, stub, with_symbols, false)
+}
+
+pub fn emit_elf64_exec_with_stub_full_opts(
+    compiled: &CompiledModule,
+    stub: &X86Asm,
+    with_symbols: bool,
+    with_debug_info: bool,
 ) -> Result<Vec<u8>, String> {
     if !compiled.reloc_calls.is_empty() {
         let syms: Vec<&str> = compiled.reloc_calls.iter().map(|(_, s)| s.as_str()).collect();
@@ -157,9 +186,9 @@ pub fn emit_elf64_exec_with_stub_opts(
     elf[TEXT_FILE_OFF as usize..TEXT_FILE_OFF as usize + text.len()].copy_from_slice(&text);
     elf[rodata_file_off as usize..rodata_file_off as usize + rodata_bytes.len()].copy_from_slice(&rodata_bytes);
 
-    // v0.9 (#9 Carbon P0-TRAP #7): Opt-in `--symbols` appends `.symtab`/`.strtab`/`.shstrtab`
-    // and section headers with exact virtual `st_value = text_vaddr + stub_len + fi.offset`.
-    if with_symbols {
+    // v0.9 (#9) + v0.11 (#9): Opt-in `--symbols` / `--debug-info` appends `.symtab`/`.strtab`/`.shstrtab`
+    // and optional DWARF v4 `.debug_line` with exact virtual addresses.
+    if with_symbols || with_debug_info {
         let mut shstrtab = vec![0u8];
         let sh_text = push_cstr(&mut shstrtab, ".text");
         let sh_rodata = push_cstr(&mut shstrtab, ".rodata");
@@ -167,6 +196,7 @@ pub fn emit_elf64_exec_with_stub_opts(
         let sh_symtab = push_cstr(&mut shstrtab, ".symtab");
         let sh_strtab = push_cstr(&mut shstrtab, ".strtab");
         let sh_shstrtab = push_cstr(&mut shstrtab, ".shstrtab");
+        let sh_debug_line = if with_debug_info { push_cstr(&mut shstrtab, ".debug_line") } else { 0 };
 
         let mut strtab = vec![0u8];
         let mut symtab = vec![0u8; 24]; // STN_UNDEF (index 0)
@@ -204,20 +234,32 @@ pub fn emit_elf64_exec_with_stub_opts(
         elf.extend_from_slice(&shstrtab);
         let shstr_sz = shstrtab.len();
 
+        let (dbg_off, dbg_sz) = if with_debug_info {
+            let (dbg_bytes, _) = build_dwarf_v4_debug_line(compiled, text_vaddr + stub_len as u64);
+            let off = elf.len();
+            elf.extend_from_slice(&dbg_bytes);
+            (off, dbg_bytes.len())
+        } else {
+            (0, 0)
+        };
+
         align_vec(&mut elf, 8);
         let shoff = elf.len();
-        // 7 section headers: 0=NULL, 1=.text, 2=.rodata, 3=.bss, 4=.symtab, 5=.strtab, 6=.shstrtab
-        let mut shdrs = vec![0u8; 7 * 64];
+        let shnum: usize = if with_debug_info { 8 } else { 7 };
+        let mut shdrs = vec![0u8; shnum * 64];
         write_shdr_vaddr(&mut shdrs, 1, sh_text, 1, 6, text_vaddr, TEXT_FILE_OFF as usize, text.len(), 0, 0, 16, 0);
         write_shdr_vaddr(&mut shdrs, 2, sh_rodata, 1, 2, rodata_vaddr, rodata_file_off as usize, rodata_bytes.len(), 0, 0, 16, 0);
         write_shdr_vaddr(&mut shdrs, 3, sh_bss, 8, 3, bss_vaddr, bss_file_off as usize, BSS_SIZE as usize, 0, 0, 16, 0);
         write_shdr_vaddr(&mut shdrs, 4, sh_symtab, 2, 0, 0, sym_off, sym_sz, 5, 1, 8, 24);
         write_shdr_vaddr(&mut shdrs, 5, sh_strtab, 3, 0, 0, str_off, str_sz, 0, 0, 1, 0);
         write_shdr_vaddr(&mut shdrs, 6, sh_shstrtab, 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0);
+        if with_debug_info {
+            write_shdr_vaddr(&mut shdrs, 7, sh_debug_line, 1 /* SHT_PROGBITS */, 0, 0, dbg_off, dbg_sz, 0, 0, 1, 0);
+        }
         elf.extend_from_slice(&shdrs);
 
         put_u64(&mut elf, 40, shoff as u64); // e_shoff
-        put_u16(&mut elf, 60, 7);            // e_shnum
+        put_u16(&mut elf, 60, shnum as u16); // e_shnum
         put_u16(&mut elf, 62, 6);            // e_shstrndx
     }
     Ok(elf)
@@ -386,6 +428,11 @@ pub fn emit_c_header(mir: &MirModule) -> Result<String, String> {
 /// `.strtab`, `.shstrtab`, `.note.GNU-stack`, and (when any relocations exist) `.rela.text`
 /// (`R_X86_64_PLT32` addend `-4` for extern calls; `R_X86_64_PC32` for `.rodata`/`.bss`).
 pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
+    emit_elf64_obj_opts(compiled, false)
+}
+
+/// v0.11 (#9): Emit relocatable ELF64 `.o` object, optionally appending DWARF v4 `.debug_line` + `.rela.debug_line`.
+pub fn emit_elf64_obj_opts(compiled: &CompiledModule, with_debug_info: bool) -> Vec<u8> {
     let has_rodata = !compiled.rodata.is_empty() || !compiled.reloc_rodata.is_empty();
     let has_bss = !compiled.reloc_bss.is_empty();
     let has_rela = !compiled.reloc_calls.is_empty()
@@ -401,8 +448,10 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     let sh_shstrtab = push_cstr(&mut shstrtab, ".shstrtab");
     let sh_gnustack = push_cstr(&mut shstrtab, ".note.GNU-stack");
     let sh_relatext = if has_rela { push_cstr(&mut shstrtab, ".rela.text") } else { 0 };
+    let sh_debug_line = if with_debug_info { push_cstr(&mut shstrtab, ".debug_line") } else { 0 };
+    let sh_rela_debug_line = if with_debug_info { push_cstr(&mut shstrtab, ".rela.debug_line") } else { 0 };
 
-    // Assign section indices cleanly (preserves exact legacy indices when rodata/bss absent!)
+    // Assign section indices cleanly (preserves exact legacy indices when rodata/bss/debug absent!)
     let mut next_sec = 1u16;
     let sec_text = next_sec; next_sec += 1;
     let sec_rodata = if has_rodata { let s = next_sec; next_sec += 1; Some(s) } else { None };
@@ -412,6 +461,8 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     let sec_shstrtab = next_sec; next_sec += 1;
     let sec_gnustack = next_sec; next_sec += 1;
     let sec_rela = if has_rela { let s = next_sec; next_sec += 1; Some(s) } else { None };
+    let sec_debug_line = if with_debug_info { let s = next_sec; next_sec += 1; Some(s) } else { None };
+    let sec_rela_debug_line = if with_debug_info { let s = next_sec; next_sec += 1; Some(s) } else { None };
     let shnum = next_sec as usize;
 
     let mut strtab = vec![0u8];
@@ -419,6 +470,17 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     let mut next_sym_idx = 1u32;
 
     // Emit LOCAL STT_SECTION symbols FIRST (strict ELF64 requirement: all locals < sh_info!)
+    let text_sym_idx = if with_debug_info {
+        let mut sym = [0u8; 24];
+        sym[4] = 3; // STB_LOCAL | STT_SECTION
+        put_u16(&mut sym, 6, sec_text);
+        symtab.extend_from_slice(&sym);
+        let idx = next_sym_idx;
+        next_sym_idx += 1;
+        Some(idx)
+    } else {
+        None
+    };
     let rodata_sym_idx = sec_rodata.map(|sec| {
         let mut sym = [0u8; 24];
         sym[4] = 3; // STB_LOCAL (0 << 4) | STT_SECTION (3)
@@ -554,6 +616,24 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
         (0, 0)
     };
 
+    let (dbg_off, dbg_sz, rela_dbg_off, rela_dbg_sz) = if with_debug_info {
+        let (dbg_bytes, addr_patch_off) = build_dwarf_v4_debug_line(compiled, 0);
+        let doff = out.len();
+        out.extend_from_slice(&dbg_bytes);
+        let dsz = dbg_bytes.len();
+        align_vec(&mut out, 8);
+        let rdoff = out.len();
+        let mut rela = [0u8; 24];
+        let tsym = text_sym_idx.unwrap_or(0);
+        put_u64(&mut rela, 0, addr_patch_off as u64);
+        put_u64(&mut rela, 8, ((tsym as u64) << 32) | 1u64); // R_X86_64_64 = 1
+        put_u64(&mut rela, 16, 0);
+        out.extend_from_slice(&rela);
+        (doff, dsz, rdoff, 24)
+    } else {
+        (0, 0, 0, 0)
+    };
+
     align_vec(&mut out, 8);
     let shoff = out.len();
 
@@ -571,6 +651,12 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     write_shdr(&mut shdrs, sec_gnustack as usize, sh_gnustack, 1 /* SHT_PROGBITS */, 0, shstr_off, 0, 0, 0, 1, 0);
     if let Some(s) = sec_rela {
         write_shdr(&mut shdrs, s as usize, sh_relatext, 4 /* SHT_RELA */, 0x40 /* SHF_INFO_LINK */, rela_off, rela_sz, sec_symtab as u32, sec_text as u32, 8, 24);
+    }
+    if let Some(s) = sec_debug_line {
+        write_shdr(&mut shdrs, s as usize, sh_debug_line, 1 /* SHT_PROGBITS */, 0, dbg_off, dbg_sz, 0, 0, 1, 0);
+    }
+    if let Some(s) = sec_rela_debug_line {
+        write_shdr(&mut shdrs, s as usize, sh_rela_debug_line, 4 /* SHT_RELA */, 0x40 /* SHF_INFO_LINK */, rela_dbg_off, rela_dbg_sz, sec_symtab as u32, sec_debug_line.unwrap() as u32, 8, 24);
     }
     out.extend_from_slice(&shdrs);
 
@@ -639,3 +725,109 @@ fn align_up_u64(v: u64, a: u64) -> u64 {
 fn put_u16(b: &mut [u8], off: usize, v: u16) { b[off..off+2].copy_from_slice(&v.to_le_bytes()); }
 fn put_u32(b: &mut [u8], off: usize, v: u32) { b[off..off+4].copy_from_slice(&v.to_le_bytes()); }
 fn put_u64(b: &mut [u8], off: usize, v: u64) { b[off..off+8].copy_from_slice(&v.to_le_bytes()); }
+
+fn push_uleb128(buf: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if val == 0 { break; }
+    }
+}
+
+fn push_sleb128(buf: &mut Vec<u8>, mut val: i64) {
+    loop {
+        let byte = (val & 0x7F) as u8;
+        val >>= 7;
+        let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+        buf.push(if done { byte } else { byte | 0x80 });
+        if done { break; }
+    }
+}
+
+/// v0.11 (#9): Build a standards-compliant DWARF v4 `.debug_line` program section for `gdb`/`perf`/`objdump`.
+/// Returns `(section_bytes, set_address_patch_offset)` for `R_X86_64_64` relocation in `ET_REL`.
+fn build_dwarf_v4_debug_line(compiled: &CompiledModule, base_addr: u64) -> (Vec<u8>, usize) {
+    let mut out = Vec::<u8>::with_capacity(256);
+    out.extend_from_slice(&0u32.to_le_bytes()); // unit_length placeholder (bytes 0..4)
+    out.extend_from_slice(&4u16.to_le_bytes()); // version = 4
+    let hdr_len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes()); // header_length placeholder
+    let hdr_start = out.len();
+
+    out.push(1);           // minimum_instruction_length = 1
+    out.push(1);           // maximum_operations_per_instruction = 1 (DWARF v4)
+    out.push(1);           // default_is_stmt = 1
+    out.push((-5i8) as u8); // line_base = -5
+    out.push(14);          // line_range = 14
+    out.push(13);          // opcode_base = 13
+    // standard_opcode_lengths (opcodes 1..12)
+    out.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    // include_directories: empty list terminated by NUL
+    out.push(0);
+    // file_names table (1-based indices)
+    let fallback = ["<raisin>.rsn".to_string()];
+    let files: &[String] = if compiled.source_files.is_empty() { &fallback } else { &compiled.source_files };
+    let max_fid = compiled.line_entries.iter().map(|e| e.1 as usize).max().unwrap_or(0);
+    let n_files = files.len().max(max_fid + 1);
+    for idx in 0..n_files {
+        let name = files.get(idx).map(String::as_str).unwrap_or("<raisin>.rsn");
+        out.extend_from_slice(name.as_bytes());
+        out.push(0); // NUL terminator
+        out.push(0); // dir_index = 0
+        out.push(0); // mtime = 0
+        out.push(0); // size = 0
+    }
+    out.push(0); // end of file_names table
+
+    let hdr_len = (out.len() - hdr_start) as u32;
+    put_u32(&mut out, hdr_len_pos, hdr_len);
+
+    // Line Number Program: DW_LNE_set_address (extended opcode 2, 8-byte address)
+    out.push(0x00);
+    out.push(0x09); // length = 1 (sub-opcode) + 8 (u64 addr)
+    out.push(0x02); // DW_LNE_set_address
+    let set_addr_off = out.len();
+    out.extend_from_slice(&base_addr.to_le_bytes());
+
+    let mut cur_pc: usize = 0;
+    let mut cur_file: u32 = 1;
+    let mut cur_line: i64 = 1;
+
+    let mut entries = compiled.line_entries.clone();
+    entries.sort_by_key(|e| e.0);
+    for (text_off, fid, line) in entries {
+        if line == 0 || text_off > compiled.code.len() { continue; }
+        let target_file = fid + 1;
+        if target_file != cur_file {
+            out.push(0x04); // DW_LNS_set_file
+            push_uleb128(&mut out, target_file as u64);
+            cur_file = target_file;
+        }
+        if text_off > cur_pc {
+            out.push(0x02); // DW_LNS_advance_pc
+            push_uleb128(&mut out, (text_off - cur_pc) as u64);
+            cur_pc = text_off;
+        }
+        let dline = (line as i64) - cur_line;
+        if dline != 0 {
+            out.push(0x03); // DW_LNS_advance_line
+            push_sleb128(&mut out, dline);
+            cur_line = line as i64;
+        }
+        out.push(0x01); // DW_LNS_copy
+    }
+    if compiled.code.len() > cur_pc {
+        out.push(0x02); // DW_LNS_advance_pc to end of .text
+        push_uleb128(&mut out, (compiled.code.len() - cur_pc) as u64);
+    }
+    // DW_LNE_end_sequence
+    out.extend_from_slice(&[0x00, 0x01, 0x01]);
+
+    let unit_len = (out.len() - 4) as u32;
+    put_u32(&mut out, 0, unit_len);
+    (out, set_addr_off)
+}

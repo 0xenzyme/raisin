@@ -122,3 +122,14 @@ budget_enforcement: empirical
   - est_loc: 950
   - estimate_basis: incremental delta over VER-011: formal/Specs/V10Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify v0.10 regression twins & live pass-mutant cases (~450 LOC) + gate VER-012.sh (~120 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-013] Lean 4.29 `v0.11` BLAS, JEDEC Packing, Dominator/Unsigned-Widen, `inout` Post-State & CPUID Dispatch Soundness Proofs (`formal/Specs/V11Soundness.lean`), Extended Regression Twins & Live Pass-Mutation Suite (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V11Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms `{propext, Classical.choice, Quot.sound}` Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) Dominator Back-Edge & Unsigned `widen >= 0` Soundness vs Negative-Widen Counterexample (`#32`/`#48`); (2) LICM Non-Bypassed Preheader Reachability vs Empty-Preheader Stale-Reg Counterexample (`#47`); (3) Contract Constant-Folding Range Check vs `2^62 * 4` Wrap Counterexample (`#43`); (4) Post-State `inout` `ensures` & Returned-Struct `result.field.len` Soundness (`#23`/`#42`); (5) Multi-Slice `ProductBound` & Interval-Intersection Tightness (`#26`/`#31`/`#33`); (6) GotoBLAS/BLIS Contiguous Micro-Panel Packing Bijectivity (`packA`/`packB`), JEDEC 4K-Skew Non-Aliasing (`(skew_stride * elem) % 4096 != 0`), and Contiguous Broadcast Exactness; (7) `CPUID` + `XGETBV` (`OSXSAVE` & `XCR0[7:5,2:1]`) Runtime Dispatch Safety vs Unguarded-ZMM SIGILL Counterexample (`#7`); Preserve `formal/coverage_obligations.json` & `VER-007.sh`–`VER-012.sh` Untouched While Extending `raisin-verify` Twins (`>= 164`) & Live Pass Mutants (`>= 92`, `0` Survivors, `100.00/100`)
+  - layer: L28
+  - depends_on: [VER-012, plt#PLT-013]
+  - owned_paths: formal/Specs/V11Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-013.sh
+  - oracle: verify/gates/VER-013.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 1180
+  - estimate_basis: incremental delta over VER-012: formal/Specs/V11Soundness.lean & lakefile.toml (~460 LOC) + raisin_verify v0.11 regression twins (>=164) & live pass-mutant cases (>=92) (~580 LOC) + gate VER-013.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

@@ -122,3 +122,14 @@ budget_enforcement: empirical
   - est_loc: 980
   - estimate_basis: incremental delta over X86-011: asm_x86 prefix-sum finalize_relaxed + eq_mask_u8/tzcnt/prefetch/vmovss/cmp_rm (~180 LOC) + lower_x86 A1-A5 sealing, P-01 quadratic fixes, P-02 direct prologue & sparse frames, P-04 natural-loop LICM, P-05 vzeroupper/mem-bounds & P-06 emission (~460 LOC) + elf64/main/bench_runner A7/A8/A11/A12 (~140 LOC) + disasm_oracle/unit tests & X86-012.sh (~200 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-013] Raisin `v0.11` x86-64 Backend — `#47` O3 LICM Preheader Fix, Unified YMM/ZMM Vector Register Allocator (`ymm4..15` / `zmm4..31`), Full `f64` SIMD + `#37` AVX2 Compare, HW `sqrtss`/`sqrtsd`, `#7` Runtime `--cpu dispatch` (`CPUID`+`XGETBV`) & `#9` Minimal DWARF v4 `.debug_line` (`--debug-info`) (`targets/x86_backend/raisin_x86/`): Execute Cut-2 x86-64 layers per `docs/V011_BLAS_BLUEPRINT.md`: (1) Fix `#47` P0 O3 silent miscompile by preventing `thread_target` from bypassing blocks in `hoisted_at_bb` and guarding LICM against `cmov_skip` preheaders; (2) Extend `regalloc.rs` & `lower_x86.rs` to allocate `MirType::Simd` VRegs into `ymm4..15` (AVX2, 12 regs) and `zmm4..31` (AVX-512, 28 regs) with zero per-op stack spills in `SimdLoad`/`SimdStore`/`SimdBroadcast`/`SimdBin`/`SimdFma`/`SimdUnary`/`SimdReduce`/`SimdSelect`/`Copy`; (3) Implement `#37` AVX2 `vcmpps ymm + vmovmskps` and full `v4f64`/`v8f64` double-precision SIMD encoders (`vaddpd`/`vsubpd`/`vmulpd`/`vdivpd`/`vminpd`/`vmaxpd`/`vsqrtpd`/`vfmadd231pd`/`vcmppd`/`vmovmskpd`/`vbroadcastsd`/`vmovupd`/`vblendmpd`/`vblendvpd`/`hsum`/`hmax`) + scalar `sqrtss`/`sqrtsd` (`#38`); (4) Implement `#7` single-binary `--cpu dispatch` emitting `CPUID` + `XGETBV` OSXSAVE/XCR0 probe in `_start` (`.bss[16]`) + `OsOp::CpuCaps` runtime feature query + runtime-dispatched hot kernels; (5) Implement `#9` opt-in `--debug-info` DWARF v4 `.debug_line` emission on `ET_EXEC` & `ET_REL` with `disasm_oracle` tests & `X86-013.sh`
+  - layer: L28
+  - depends_on: [X86-012, plt#PLT-013]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-013.sh
+  - oracle: verify/gates/X86-013.sh
+  - tier: T3
+  - budget: loc<3200
+  - est_loc: 1850
+  - estimate_basis: incremental delta over X86-012: asm_x86 v*pd/vcmpps+vmovmskps/sqrtss+sqrtsd/cpuid+xgetbv encoders (~380 LOC) + regalloc.rs YMM/ZMM vector pool & lower_x86 #47 fix, register-resident Simd ops, f64 SIMD, #37 AVX2 cmp, CpuCaps dispatch & line-table capture (~840 LOC) + elf64.rs/main.rs --cpu dispatch stub & --debug-info DWARF v4 .debug_line writer (~380 LOC) + disasm_oracle tests & gate X86-013.sh (~250 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::dataframe;
+
+import stdlib::math;
+import stdlib::hashmap;
+
+// ============================================================================
+// Raisin v0.11 1:1 Pandas / Polars Arrow-Like Columnar DataFrame Engine
+//
+// Zero-GC Contiguous Columnar Design:
+//   - Numeric columns: `ColF64` (contiguous `Slice<f64>` + optional bit-packed validity mask).
+//   - String columns: `StrCol` (Arrow-style contiguous `data: Slice<u8>` + `offsets: Slice<u64>`
+//     with length `n_rows + 1` — ZERO per-string heap pointers!).
+//   - SIMD Vectorized Predicates (`#37`): `filter_gt_f64` & `filter_lt_f32` use SIMD compare
+//     bitmasks (`vcmppd`/`vcmpps` -> `u64` mask) + hardware `bit::ctz64` scatter!
+//   - Hash GroupBy (`#45`): `groupby_sum_u64` & `groupby_sum_str` use `hashmap::fnv1a_bytes`
+//     and `hashmap::hm_get` in Arena-backed open-addressed tables.
+//   - Time-Series & Stats: `rolling_mean_f64` (O(N) sliding sum), `shift_f64`, `diff_f64`,
+//     `corr_f64`, `cov_f64`, and stable `argsort_f64`.
+// ============================================================================
+
+const DF_CAP_AVX2: u64 = 1u64;
+const DF_CAP_AVX512: u64 = 2u64;
+
+struct ColF64 {
+    vals: MutSlice<f64>,
+    len: u64,
+}
+
+/// Arrow-style zero-pointer string column: row `i` is `bytes[offsets[i]..offsets[i+1]]`.
+struct StrCol {
+    bytes: Slice<u8>,
+    offsets: Slice<u64>,
+    len: u64,
+}
+
+// ---- SIMD Predicate Filtering (`#37`: vcmppd/vcmpps + bit::ctz64) ----
+
+@verify(checked)
+fn filter_gt_f64_avx512(vals: Slice<f64>, thresh: f64, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = vals.len;
+    let vt: v8f64 = simd::broadcast::<v8f64>(thresh);
+    let mut i: u64 = 0u64;
+    let mut cnt: u64 = 0u64;
+    while i +% 8u64 <= n {
+        let v: v8f64 = simd::load::<v8f64>(vals, i);
+        let mut mask: u64 = (v > vt) & 0xFFu64;
+        while mask != 0u64 {
+            let lane: u64 = bit::ctz64(mask);
+            out_idx[cnt] = i +% lane;
+            cnt = cnt +% 1u64;
+            mask = mask & (mask -% 1u64);
+        }
+        i = i +% 8u64;
+    }
+    while i < n {
+        if vals[i] > thresh {
+            out_idx[cnt] = i;
+            cnt = cnt +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return cnt;
+}
+
+@verify(checked)
+fn filter_gt_f64_avx2(vals: Slice<f64>, thresh: f64, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = vals.len;
+    let vt: v4f64 = simd::broadcast::<v4f64>(thresh);
+    let mut i: u64 = 0u64;
+    let mut cnt: u64 = 0u64;
+    while i +% 4u64 <= n {
+        let v: v4f64 = simd::load::<v4f64>(vals, i);
+        let mut mask: u64 = (v > vt) & 0x0Fu64;
+        while mask != 0u64 {
+            let lane: u64 = bit::ctz64(mask);
+            out_idx[cnt] = i +% lane;
+            cnt = cnt +% 1u64;
+            mask = mask & (mask -% 1u64);
+        }
+        i = i +% 4u64;
+    }
+    while i < n {
+        if vals[i] > thresh {
+            out_idx[cnt] = i;
+            cnt = cnt +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return cnt;
+}
+
+/// Pandas/Polars `df.filter(col > thresh)` returning row-index selection count (runtime SIMD dispatched!).
+@verify(checked)
+fn filter_gt_f64(vals: Slice<f64>, thresh: f64, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let caps: u64 = cpu::runtime_caps();
+    if (caps & DF_CAP_AVX512) != 0u64 {
+        return filter_gt_f64_avx512(vals, thresh, out_idx);
+    }
+    if (caps & DF_CAP_AVX2) != 0u64 {
+        return filter_gt_f64_avx2(vals, thresh, out_idx);
+    }
+    let mut cnt: u64 = 0u64;
+    for i in 0..vals.len {
+        if vals[i] > thresh {
+            out_idx[cnt] = i;
+            cnt = cnt +% 1u64;
+        }
+    }
+    return cnt;
+}
+
+@verify(checked)
+fn filter_lt_f32_avx512(vals: Slice<f32>, thresh: f32, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = vals.len;
+    let vt: v16f32 = simd::broadcast::<v16f32>(thresh);
+    let mut i: u64 = 0u64;
+    let mut cnt: u64 = 0u64;
+    while i +% 16u64 <= n {
+        let v: v16f32 = simd::load::<v16f32>(vals, i);
+        let mut mask: u64 = (v < vt) & 0xFFFFu64;
+        while mask != 0u64 {
+            let lane: u64 = bit::ctz64(mask);
+            out_idx[cnt] = i +% lane;
+            cnt = cnt +% 1u64;
+            mask = mask & (mask -% 1u64);
+        }
+        i = i +% 16u64;
+    }
+    while i < n {
+        if vals[i] < thresh {
+            out_idx[cnt] = i;
+            cnt = cnt +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return cnt;
+}
+
+@verify(checked)
+fn filter_lt_f32_avx2(vals: Slice<f32>, thresh: f32, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = vals.len;
+    let vt: v8f32 = simd::broadcast::<v8f32>(thresh);
+    let mut i: u64 = 0u64;
+    let mut cnt: u64 = 0u64;
+    while i +% 8u64 <= n {
+        let v: v8f32 = simd::load::<v8f32>(vals, i);
+        let mut mask: u64 = (v < vt) & 0xFFu64;
+        while mask != 0u64 {
+            let lane: u64 = bit::ctz64(mask);
+            out_idx[cnt] = i +% lane;
+            cnt = cnt +% 1u64;
+            mask = mask & (mask -% 1u64);
+        }
+        i = i +% 8u64;
+    }
+    while i < n {
+        if vals[i] < thresh {
+            out_idx[cnt] = i;
+            cnt = cnt +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return cnt;
+}
+
+/// Pandas/Polars `df.filter(col < thresh)` for `f32` (uses AVX2 `vcmpps + vmovmskps` #37!).
+@verify(checked)
+fn filter_lt_f32(vals: Slice<f32>, thresh: f32, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let caps: u64 = cpu::runtime_caps();
+    if (caps & DF_CAP_AVX512) != 0u64 {
+        return filter_lt_f32_avx512(vals, thresh, out_idx);
+    }
+    if (caps & DF_CAP_AVX2) != 0u64 {
+        return filter_lt_f32_avx2(vals, thresh, out_idx);
+    }
+    let mut cnt: u64 = 0u64;
+    for i in 0..vals.len {
+        if vals[i] < thresh {
+            out_idx[cnt] = i;
+            cnt = cnt +% 1u64;
+        }
+    }
+    return cnt;
+}
+
+/// Masked sum over selected row indices (`df.loc[idx, col].sum()`).
+@verify(checked)
+fn masked_sum_f64(vals: Slice<f64>, sel_idx: Slice<u64>, sel_len: u64) -> f64 effect(pure) {
+    let mut s: f64 = 0.0;
+    for i in 0..sel_len {
+        s = s + vals[sel_idx[i]];
+    }
+    return s;
+}
+
+// ---- Hash GroupBy Aggregations (`groupby_sum_u64` & `groupby_sum_str` using `#45`) ----
+
+fn next_pow2_u64(n: u64) -> u64
+    effect(pure)
+    ensures(result > 0)
+{
+    let mut p: u64 = 16u64;
+    while p < n && p < 4611686018427387904u64 { p = p << 1u64; }
+    if p == 0u64 { return 16u64; }
+    return p;
+}
+
+/// Pandas/Polars `df.groupby("key_u64")["val"].sum()`: writes unique keys into `out_keys`
+/// and group sums into `out_sums`, returning number of distinct groups (`<= keys.len`).
+@verify(checked)
+fn groupby_sum_u64(
+    keys: Slice<u64>, vals: Slice<f64>,
+    out_keys: inout MutSlice<u64>, out_sums: inout MutSlice<f64>
+) -> u64 effect(pure) {
+    let n: u64 = keys.len;
+    if n == 0u64 { return 0u64; }
+    let hm_cap: u64 = next_pow2_u64(n *% 2u64 +% 8u64);
+    let arena_bytes: u64 = hm_cap *% 24u64 +% 4096u64;
+    let mut ngroups: u64 = 0u64;
+    arena a(arena_bytes) {
+        let mut hm: HashMap64 = hashmap::hm_new(a, hm_cap);
+        for i in 0..n {
+            let k: u64 = keys[i];
+            let mut gid: u64 = 0u64;
+            if hashmap::hm_get(hm, k, gid) {
+                out_sums[gid] = out_sums[gid] + vals[i];
+            } else {
+                gid = ngroups;
+                let _ok: bool = hashmap::hm_insert(hm, k, gid);
+                out_keys[gid] = k;
+                out_sums[gid] = vals[i];
+                ngroups = ngroups +% 1u64;
+            }
+        }
+    }
+    return ngroups;
+}
+
+/// Pandas/Polars `df.groupby("str_col")["val"].sum()` over an Arrow-style contiguous `StrCol`!
+/// Hashes each row slice via `hashmap::fnv1a_bytes` (#45) and writes representative row index
+/// (`out_first_row[g]`) + group sum (`out_sums[g]`), returning distinct group count.
+@verify(checked)
+fn groupby_sum_str(
+    col: StrCol, vals: Slice<f64>,
+    out_first_row: inout MutSlice<u64>, out_sums: inout MutSlice<f64>
+) -> u64 effect(pure) {
+    let n: u64 = col.len;
+    if n == 0u64 { return 0u64; }
+    let hm_cap: u64 = next_pow2_u64(n *% 2u64 +% 8u64);
+    let arena_bytes: u64 = hm_cap *% 24u64 +% 4096u64;
+    let mut ngroups: u64 = 0u64;
+    arena a(arena_bytes) {
+        let mut hm: HashMap64 = hashmap::hm_new(a, hm_cap);
+        for i in 0..n {
+            let lo: u64 = col.offsets[i];
+            let hi: u64 = col.offsets[i +% 1u64];
+            let s: Slice<u8> = col.bytes[lo..hi];
+            let h: u64 = hashmap::fnv1a_bytes(s);
+            let mut gid: u64 = 0u64;
+            if hashmap::hm_get(hm, h, gid) {
+                out_sums[gid] = out_sums[gid] + vals[i];
+            } else {
+                gid = ngroups;
+                let _ok: bool = hashmap::hm_insert(hm, h, gid);
+                out_first_row[gid] = i;
+                out_sums[gid] = vals[i];
+                ngroups = ngroups +% 1u64;
+            }
+        }
+    }
+    return ngroups;
+}
+
+// ---- Time-Series, Rolling Windows, Covariance / Correlation & Argsort ----
+
+/// O(N) sliding-window rolling mean (`s.rolling(window).mean()`, leading warm-up entries set to `0.0`).
+@verify(checked)
+fn rolling_mean_f64(vals: Slice<f64>, window: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = vals.len;
+    if window == 0u64 || n == 0u64 { return; }
+    let inv_w: f64 = 1.0 / (window as f64);
+    let mut sum: f64 = 0.0;
+    for i in 0..n {
+        sum = sum + vals[i];
+        if i >= window {
+            sum = sum - vals[i -% window];
+        }
+        if i +% 1u64 >= window {
+            out[i] = sum * inv_w;
+        } else {
+            out[i] = 0.0;
+        }
+    }
+}
+
+/// Shift column forward by `periods` (`s.shift(periods, fill_value=fill)`).
+@verify(checked)
+fn shift_f64(vals: Slice<f64>, periods: u64, fill: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    for i in 0..vals.len {
+        if i < periods {
+            out[i] = fill;
+        } else {
+            out[i] = vals[i -% periods];
+        }
+    }
+}
+
+/// First discrete difference (`s.diff(1)` with `out[0] = 0.0`).
+@verify(checked)
+fn diff_f64(vals: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if vals.len == 0u64 { return; }
+    out[0u64] = 0.0;
+    for i in 1..vals.len {
+        out[i] = vals[i] - vals[i -% 1u64];
+    }
+}
+
+/// Sample covariance `cov(x, y)` with `ddof = 1` (1:1 `pd.Series.cov`).
+fn cov_f64(x: Slice<f64>, y: Slice<f64>) -> f64
+    effect(pure)
+    requires(y.len >= x.len)
+{
+    let n: u64 = x.len;
+    if n < 2u64 { return 0.0; }
+    let mut sx: f64 = 0.0;
+    let mut sy: f64 = 0.0;
+    for i in 0..n { sx = sx + x[i]; sy = sy + y[i]; }
+    let mx: f64 = sx / (n as f64);
+    let my: f64 = sy / (n as f64);
+    let mut sxy: f64 = 0.0;
+    for i in 0..n { sxy = sxy + (x[i] - mx) * (y[i] - my); }
+    return sxy / ((n -% 1u64) as f64);
+}
+
+/// Pearson correlation coefficient `corr(x, y)` (1:1 `pd.Series.corr`).
+fn corr_f64(x: Slice<f64>, y: Slice<f64>) -> f64
+    effect(pure)
+    requires(y.len >= x.len)
+{
+    let n: u64 = x.len;
+    if n < 2u64 { return 0.0; }
+    let mut sx: f64 = 0.0;
+    let mut sy: f64 = 0.0;
+    for i in 0..n { sx = sx + x[i]; sy = sy + y[i]; }
+    let mx: f64 = sx / (n as f64);
+    let my: f64 = sy / (n as f64);
+    let mut sxy: f64 = 0.0;
+    let mut sxx: f64 = 0.0;
+    let mut syy: f64 = 0.0;
+    for i in 0..n {
+        let dx: f64 = x[i] - mx;
+        let dy: f64 = y[i] - my;
+        sxy = sxy + dx * dy;
+        sxx = sxx + dx * dx;
+        syy = syy + dy * dy;
+    }
+    let denom: f64 = math::sqrt_f64(sxx * syy);
+    if denom == 0.0 { return 0.0; }
+    return sxy / denom;
+}
+
+/// Stable ascending indirect sort (`np.argsort` / `df.sort_values`), writing sorted indices into `out_idx`.
+@verify(checked)
+fn argsort_f64(vals: Slice<f64>, out_idx: inout MutSlice<u64>) -> void effect(pure) {
+    let n: u64 = vals.len;
+    for i in 0..n { out_idx[i] = i; }
+    if n <= 1u64 { return; }
+    // Bottom-up stable merge sort (O(N log N) worst-case, zero recursion!)
+    let cap: u64 = (n *% 8u64) +% 4096u64;
+    arena tmp(cap) {
+        let mut scratch: MutSlice<u64> = tmp.alloc_slice::<u64>(n);
+        let mut width: u64 = 1u64;
+        while width < n {
+            let mut left: u64 = 0u64;
+            while left < n {
+                let mut mid: u64 = left +% width;
+                if mid > n { mid = n; }
+                let mut right: u64 = mid +% width;
+                if right > n { right = n; }
+                let mut i: u64 = left;
+                let mut j: u64 = mid;
+                let mut k: u64 = left;
+                while i < mid && j < right {
+                    if vals[out_idx[i]] <= vals[out_idx[j]] {
+                        scratch[k] = out_idx[i];
+                        i = i +% 1u64;
+                    } else {
+                        scratch[k] = out_idx[j];
+                        j = j +% 1u64;
+                    }
+                    k = k +% 1u64;
+                }
+                while i < mid {
+                    scratch[k] = out_idx[i];
+                    i = i +% 1u64;
+                    k = k +% 1u64;
+                }
+                while j < right {
+                    scratch[k] = out_idx[j];
+                    j = j +% 1u64;
+                    k = k +% 1u64;
+                }
+                for p in left..right { out_idx[p] = scratch[p]; }
+                left = right;
+            }
+            width = width << 1u64;
+        }
+    }
+}
+
+@test
+fn test_dataframe_filter_groupby_rolling_corr_and_argsort() -> u64 effect(pure) {
+    arena a(131072u64) {
+        // 1. SIMD filter_gt_f64 & filter_lt_f32 + masked_sum
+        let mut v64: MutSlice<f64> = a.alloc_slice::<f64>(10u64);
+        let mut v32: MutSlice<f32> = a.alloc_slice::<f32>(10u64);
+        for i in 0..10u64 {
+            v64[i] = (i +% 1u64) as f64;
+            v32[i] = (i +% 1u64) as f32;
+        }
+        let mut idx: MutSlice<u64> = a.alloc_slice::<u64>(10u64);
+        let c64: u64 = filter_gt_f64(v64, 6.0, idx); // 7,8,9,10 => count=4, sum=34
+        if c64 != 4u64 || math::abs_f64(masked_sum_f64(v64, idx, c64) - 34.0) > 1.0e-12 { return 1u64; }
+        let c32: u64 = filter_lt_f32(v32, 4.0f32, idx); // 1,2,3 => count=3
+        if c32 != 3u64 || idx[0u64] != 0u64 || idx[2u64] != 2u64 { return 2u64; }
+
+        // 2. groupby_sum_u64
+        let mut gk: MutSlice<u64> = a.alloc_slice::<u64>(6u64);
+        let mut gv: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        gk[0u64] = 10u64; gv[0u64] = 1.5;
+        gk[1u64] = 20u64; gv[1u64] = 2.0;
+        gk[2u64] = 10u64; gv[2u64] = 3.5;
+        gk[3u64] = 30u64; gv[3u64] = 4.0;
+        gk[4u64] = 20u64; gv[4u64] = 8.0;
+        gk[5u64] = 10u64; gv[5u64] = 5.0;
+        let mut ok: MutSlice<u64> = a.alloc_slice::<u64>(6u64);
+        let mut os: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        let ng: u64 = groupby_sum_u64(gk, gv, ok, os);
+        if ng != 3u64 || math::abs_f64(os[0u64] - 10.0) > 1.0e-12 || math::abs_f64(os[1u64] - 10.0) > 1.0e-12 || math::abs_f64(os[2u64] - 4.0) > 1.0e-12 { return 3u64; }
+
+        // 3. groupby_sum_str over Arrow-like StrCol ("aa", "bbb", "aa")
+        let sbytes: Slice<u8> = b"aabbbbaa";
+        let mut offs: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        offs[0u64] = 0u64; offs[1u64] = 2u64; offs[2u64] = 6u64; offs[3u64] = 8u64;
+        let scol: StrCol = StrCol { bytes: sbytes, offsets: offs, len: 3u64 };
+        let mut sv: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        sv[0u64] = 10.0; sv[1u64] = 5.0; sv[2u64] = 15.0;
+        let mut fr: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        let mut ss: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        let nsg: u64 = groupby_sum_str(scol, sv, fr, ss);
+        if nsg != 2u64 || math::abs_f64(ss[0u64] - 25.0) > 1.0e-12 || math::abs_f64(ss[1u64] - 5.0) > 1.0e-12 { return 4u64; }
+
+        // 4. rolling_mean, shift, diff, cov, corr, argsort
+        let mut rm: MutSlice<f64> = a.alloc_slice::<f64>(10u64);
+        rolling_mean_f64(v64, 3u64, rm); // rm[2] = (1+2+3)/3 = 2.0, rm[9] = (8+9+10)/3 = 9.0
+        if math::abs_f64(rm[2u64] - 2.0) > 1.0e-12 || math::abs_f64(rm[9u64] - 9.0) > 1.0e-12 { return 5u64; }
+        let mut df: MutSlice<f64> = a.alloc_slice::<f64>(10u64);
+        diff_f64(v64, df);
+        if math::abs_f64(df[5u64] - 1.0) > 1.0e-12 { return 6u64; }
+        if math::abs_f64(corr_f64(v64, v64) - 1.0) > 1.0e-12 { return 7u64; }
+        let mut unsorted: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        unsorted[0u64] = 30.0; unsorted[1u64] = 10.0; unsorted[2u64] = 50.0; unsorted[3u64] = 10.0; unsorted[4u64] = 20.0;
+        let mut ord: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        argsort_f64(unsorted, ord);
+        // Stable ascending: idx 1 (10), idx 3 (10), idx 4 (20), idx 0 (30), idx 2 (50)
+        if ord[0u64] != 1u64 || ord[1u64] != 3u64 || ord[2u64] != 4u64 || ord[3u64] != 0u64 || ord[4u64] != 2u64 { return 8u64; }
+    }
+    return 0u64;
+}

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v011::twins::v011_issue23_inout_poststate_ensures_ok;
+
+fn set_bounded(x: inout u64, n: u64) -> void effect(pure)
+    requires(n >= 1)
+    ensures(x < n)
+{
+    x = n -% 1u64;
+}
+
+fn caller_ok(buf: Slice<u64>) -> u64 effect(pure)
+    requires(buf.len >= 1)
+{
+    let mut i: u64 = 999u64;
+    set_bounded(i, buf.len);
+    return buf[i];
+}

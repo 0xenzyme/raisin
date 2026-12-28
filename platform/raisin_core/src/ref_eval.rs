@@ -109,6 +109,8 @@ pub struct OsHostState {
     pub pipes: BTreeMap<usize, VirtualPipeBuf>,
     pub next_pipe_id: usize,
     pub epolls: BTreeMap<i64, VirtualEpoll>,
+    /// v0.11 (#7): virtual runtime CPU capability bitmask (`0` = scalar portable default in RefEval).
+    pub cpu_caps: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -372,14 +374,17 @@ pub fn eval_fn_with_config(
                 }
                 MirInst::ConstBool { dst, val } => regs[*dst as usize] = Val::Bool(*val),
                 MirInst::Copy { dst, src, .. } => regs[*dst as usize] = regs[*src as usize].clone(),
-                MirInst::Unary { dst, op, src, ty } => {
+                MirInst::Unary { dst, op, src, ty, .. } => {
                     regs[*dst as usize] = eval_unary(*op, &regs[*src as usize], *ty);
                 }
                 MirInst::Binary { dst, op, lhs, rhs, ty, .. } => {
                     regs[*dst as usize] = eval_binary(*op, &regs[*lhs as usize], &regs[*rhs as usize], *ty)?;
                 }
-                MirInst::Cast { dst, src, from, to } => {
+                MirInst::Cast { dst, src, from, to, .. } => {
                     regs[*dst as usize] = eval_cast(&regs[*src as usize], *from, *to);
+                }
+                MirInst::CpuCaps { dst } => {
+                    regs[*dst as usize] = Val::Int(heap.os.cpu_caps);
                 }
                 MirInst::SliceLen { dst, slice } => {
                     if let Val::Buf { id, len, .. } = regs[*slice as usize] {
@@ -487,10 +492,11 @@ pub fn eval_fn_with_config(
                     // F05: Exact bit-for-bit reduction tree matching x86 `hsum_f32_ymm`/`hsum_f32_zmm` & `hmax_f32_*`!
                     regs[*dst as usize] = match (*op, &regs[*src as usize]) {
                         (SimdOp::HSum, Val::SimdF32(v)) => Val::F32(hsum_f32_exact(v)),
-                        (SimdOp::HSum, Val::SimdF64(v)) => Val::F64(v.iter().copied().sum()),
+                        (SimdOp::HSum, Val::SimdF64(v)) => Val::F64(hsum_f64_exact(v)),
                         (SimdOp::HSum, Val::SimdU32(v)) => Val::Int(v.iter().fold(0u32, |a, &b| a.wrapping_add(b)) as u64),
                         (SimdOp::HSum, Val::SimdU64(v)) => Val::Int(v.iter().fold(0u64, |a, &b| a.wrapping_add(b))),
                         (SimdOp::HMax, Val::SimdF32(v)) => Val::F32(hmax_f32_exact(v)),
+                        (SimdOp::HMax, Val::SimdF64(v)) => Val::F64(hmax_f64_exact(v)),
                         _ => return Err("SimdReduce mismatch".into()),
                     };
                 }
@@ -500,8 +506,14 @@ pub fn eval_fn_with_config(
                         (Val::SimdF32(va), Val::SimdF32(vb)) if va.len() == vb.len() => {
                             Val::SimdF32((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect())
                         }
+                        (Val::SimdF64(va), Val::SimdF64(vb)) if va.len() == vb.len() => {
+                            Val::SimdF64((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect())
+                        }
                         (Val::SimdU32(va), Val::SimdU32(vb)) if va.len() == vb.len() => {
                             Val::SimdU32((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect())
+                        }
+                        (Val::SimdU64(va), Val::SimdU64(vb)) if va.len() == vb.len() => {
+                            Val::SimdU64((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect())
                         }
                         _ => return Err("SimdSelect type or lane-count mismatch".into()),
                     };
@@ -1283,6 +1295,9 @@ fn eval_unary(op: UnaryOp, v: &Val, ty: PrimType) -> Val {
         (UnaryOp::Neg, _) => Val::Int(mask_int(as_u64(v).wrapping_neg(), ty)),
         (UnaryOp::Not, _) => Val::Bool(match v { Val::Bool(b) => !b, _ => as_u64(v) == 0 }),
         (UnaryOp::BitNot, _) => Val::Int(mask_int(!as_u64(v), ty)),
+        (UnaryOp::Sqrt, PrimType::F32) => Val::F32(as_f32(v).sqrt()),
+        (UnaryOp::Sqrt, PrimType::F64) => Val::F64(as_f64(v).sqrt()),
+        (UnaryOp::Sqrt, _) => Val::Int(0),
     }
 }
 
@@ -1462,6 +1477,41 @@ fn ieee_min_f32(a: f32, b: f32) -> f32 {
 fn ieee_max_f32(a: f32, b: f32) -> f32 {
     if a.is_nan() { a } else if b.is_nan() { b } else if a == 0.0 && b == 0.0 { if a.is_sign_positive() { a } else { b } } else if a > b { a } else { b }
 }
+fn fast_min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn fast_max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn ieee_min_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() { a } else if b.is_nan() { b } else if a == 0.0 && b == 0.0 { if a.is_sign_negative() { a } else { b } } else if a < b { a } else { b }
+}
+fn ieee_max_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() { a } else if b.is_nan() { b } else if a == 0.0 && b == 0.0 { if a.is_sign_positive() { a } else { b } } else if a > b { a } else { b }
+}
+
+/// F05: Exact horizontal sum order matching x86 `hsum_f64_ymm` (4-lane) and `hsum_f64_zmm` (8-lane).
+fn hsum_f64_exact(v: &[f64]) -> f64 {
+    if v.len() == 4 {
+        (v[0] + v[2]) + (v[1] + v[3])
+    } else if v.len() == 8 {
+        let t = [v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7]];
+        (t[0] + t[2]) + (t[1] + t[3])
+    } else {
+        v.iter().copied().sum()
+    }
+}
+
+/// F05: Exact horizontal max order matching x86 `hmax_f64_ymm` (4-lane) and `hmax_f64_zmm` (8-lane).
+fn hmax_f64_exact(v: &[f64]) -> f64 {
+    if v.len() == 4 {
+        fast_max_f64(fast_max_f64(v[0], v[2]), fast_max_f64(v[1], v[3]))
+    } else if v.len() == 8 {
+        let t = [
+            fast_max_f64(v[0], v[4]), fast_max_f64(v[1], v[5]),
+            fast_max_f64(v[2], v[6]), fast_max_f64(v[3], v[7]),
+        ];
+        fast_max_f64(fast_max_f64(t[0], t[2]), fast_max_f64(t[1], t[3]))
+    } else {
+        v.iter().copied().fold(f64::NEG_INFINITY, fast_max_f64)
+    }
+}
 
 fn eval_simd_bin(op: SimdOp, l: &Val, r: &Val) -> Result<Val, String> {
     match (l, r) {
@@ -1474,15 +1524,48 @@ fn eval_simd_bin(op: SimdOp, l: &Val, r: &Val) -> Result<Val, String> {
             SimdOp::FastMax => Val::SimdF32(a.iter().zip(b).map(|(x, y)| fast_max_f32(*x, *y)).collect()),
             SimdOp::IeeeMin => Val::SimdF32(a.iter().zip(b).map(|(x, y)| ieee_min_f32(*x, *y)).collect()),
             SimdOp::IeeeMax => Val::SimdF32(a.iter().zip(b).map(|(x, y)| ieee_max_f32(*x, *y)).collect()),
-            SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq => {
+            SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe => {
                 let mut m = 0u64;
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    let hit = match op { SimdOp::CmpLt => x < y, SimdOp::CmpLe => x <= y, _ => x == y };
+                    let hit = match op {
+                        SimdOp::CmpLt => x < y,
+                        SimdOp::CmpLe => x <= y,
+                        SimdOp::CmpEq => x == y,
+                        SimdOp::CmpGt => x > y,
+                        SimdOp::CmpGe => x >= y,
+                        _ => x != y,
+                    };
                     if hit { m |= 1u64 << i; }
                 }
                 Val::Int(m)
             }
             _ => return Err("unsupported f32 simd op".into()),
+        }),
+        (Val::SimdF64(a), Val::SimdF64(b)) if a.len() == b.len() => Ok(match op {
+            SimdOp::Add => Val::SimdF64(a.iter().zip(b).map(|(x, y)| x + y).collect()),
+            SimdOp::Sub => Val::SimdF64(a.iter().zip(b).map(|(x, y)| x - y).collect()),
+            SimdOp::Mul => Val::SimdF64(a.iter().zip(b).map(|(x, y)| x * y).collect()),
+            SimdOp::Div => Val::SimdF64(a.iter().zip(b).map(|(x, y)| x / y).collect()),
+            SimdOp::FastMin => Val::SimdF64(a.iter().zip(b).map(|(x, y)| fast_min_f64(*x, *y)).collect()),
+            SimdOp::FastMax => Val::SimdF64(a.iter().zip(b).map(|(x, y)| fast_max_f64(*x, *y)).collect()),
+            SimdOp::IeeeMin => Val::SimdF64(a.iter().zip(b).map(|(x, y)| ieee_min_f64(*x, *y)).collect()),
+            SimdOp::IeeeMax => Val::SimdF64(a.iter().zip(b).map(|(x, y)| ieee_max_f64(*x, *y)).collect()),
+            SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe => {
+                let mut m = 0u64;
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    let hit = match op {
+                        SimdOp::CmpLt => x < y,
+                        SimdOp::CmpLe => x <= y,
+                        SimdOp::CmpEq => x == y,
+                        SimdOp::CmpGt => x > y,
+                        SimdOp::CmpGe => x >= y,
+                        _ => x != y,
+                    };
+                    if hit { m |= 1u64 << i; }
+                }
+                Val::Int(m)
+            }
+            _ => return Err("unsupported f64 simd op".into()),
         }),
         (Val::SimdU32(a), Val::SimdU32(b)) if a.len() == b.len() => Ok(match op {
             SimdOp::Add => Val::SimdU32(a.iter().zip(b).map(|(x, y)| x.wrapping_add(*y)).collect()),

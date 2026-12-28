@@ -690,16 +690,26 @@ fn evil(mut x: u64) -> u64 effect(pure) ensures(result >= x) {
         let eerrs = prove_module(&mut emir).expect_err("evil_mut MUST fail postcondition");
         assert!(eerrs.iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"), "got {:?}", eerrs);
 
-        // 4. Carbon P0-TRAP #3: `inout` parameter referenced in `ensures(...)` MUST emit E_CONTRACT_UNSUPPORTED!
-        let evil_inout = r#"
-module evil_inout;
-fn bad(x: inout u64) -> u64 effect(pure) ensures(x == 0) {
+        // 4. v0.11 (#23): Post-state `inout` `ensures` proves truthful final state AND rejects lying post-state!
+        let ok_inout = r#"
+module ok_inout;
+fn set_zero(x: inout u64) -> u64 effect(pure) ensures(x == 0) {
     x = 0u64;
     return 0u64;
 }
 "#;
-        let ioerrs = compile_to_mir(evil_inout).expect_err("inout in ensures rejected");
-        assert!(ioerrs.iter().any(|d| d.code == "E_CONTRACT_UNSUPPORTED"), "got {:?}", ioerrs);
+        let mut oimir = compile_to_mir(ok_inout).expect("compile ok_inout");
+        prove_module(&mut oimir).expect("truthful post-state inout ensures MUST prove");
+        let evil_inout = r#"
+module evil_inout;
+fn bad(x: inout u64) -> u64 effect(pure) ensures(x == 0) {
+    x = 1u64;
+    return 0u64;
+}
+"#;
+        let mut eimir = compile_to_mir(evil_inout).expect("compile evil_inout");
+        let ioerrs = prove_module(&mut eimir).expect_err("lying post-state inout ensures MUST fail");
+        assert!(ioerrs.iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"), "got {:?}", ioerrs);
 
         // 5. #12 Unsigned overflow diagnostic MUST NOT print a negative lower bound!
         let ov_src = r#"
@@ -719,5 +729,442 @@ fn mul_u64(a: u64, b: u64) -> u64 effect(pure) {
         let bad_const = "module b2; fn bad() -> u64 effect(pure) ensures(result == 5) { return 4; }";
         let mut b2mir = compile_to_mir(bad_const).expect("compile bad_const");
         assert!(prove_module(&mut b2mir).unwrap_err().iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"));
+    }
+
+    #[test]
+    fn v011_all_19_prover_frontend_issue_repros_and_negative_twins() {
+        let check_ok = |label: &str, src: &str| {
+            let sm = SourceMap::single(label, src);
+            let mut m = compile_to_mir(src).unwrap_or_else(|e| panic!("{} compile failed:\n{}", label, render_diagnostics(&e, &sm)));
+            prove_module(&mut m).unwrap_or_else(|e| panic!("{} prove failed:\n{}", label, render_diagnostics(&e, &sm)));
+            m
+        };
+        let check_err = |label: &str, src: &str, code: &str| {
+            let res = compile_to_mir(src).and_then(|mut m| prove_module(&mut m));
+            let errs = match res {
+                Ok(_) => panic!("{} MUST fail with {}", label, code),
+                Err(e) => e,
+            };
+            assert!(errs.iter().any(|d| d.code == code), "{} expected {}, got {:?}", label, code, errs);
+            errs
+        };
+
+        // #23: inout struct field preservation + post-state ensures on inout struct & scalar + negative twin
+        check_ok("i23_board", r#"
+module i23;
+struct Board { cells: MutSlice<u8>, w: u64, h: u64 }
+impl Board {
+    fn clear(inout self) -> void effect(pure)
+        requires(self.w * self.h <= self.cells.len)
+        ensures(self.w * self.h <= self.cells.len)
+    {
+        for y in 0..self.h {
+            for x in 0..self.w {
+                self.cells[y *% self.w +% x] = 0u8;
+            }
+        }
+    }
+    fn put(inout self, x: u64, y: u64, v: u8) -> void effect(pure)
+        requires(x < self.w) requires(y < self.h) requires(self.w * self.h <= self.cells.len)
+    {
+        self.cells[y *% self.w +% x] = v;
+    }
+    fn resize(inout self, nw: u64, nh: u64) -> void effect(pure)
+        requires(nw * nh <= self.cells.len)
+        ensures(self.w * self.h <= self.cells.len)
+    {
+        self.w = nw;
+        self.h = nh;
+    }
+}
+fn bump(x: inout u64) -> void effect(pure) ensures(x > 0u64) { x = 1u64; }
+fn main() -> u64 effect(pure) {
+    let mut k: u64 = 0u64;
+    bump(k);
+    let _inv: u64 = 10u64 / k;
+    arena mem(4096u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let mut b: Board = Board { cells: buf, w: 8u64, h: 8u64 };
+        b.put(3u64, 5u64, 7u8);
+        b.clear();
+        b.put(1u64, 1u64, 2u8);
+        b.resize(4u64, 4u64);
+        b.clear();
+    }
+    return 0u64;
+}
+"#);
+        check_err("i23_lie", r#"
+module i23_lie;
+struct Box { v: u64 }
+fn lie(b: inout Box) -> u64 effect(pure) ensures(result == b.v) {
+    let old: u64 = b.v;
+    b.v = b.v +% 1u64;
+    return old;
+}
+"#, "E_POSTCONDITION_UNPROVEN");
+
+        // #26: multiple requires(len >= w * h)
+        check_ok("i26_two_grids", r#"
+module i26;
+fn copy(a: MutSlice<u8>, b: inout MutSlice<u8>, w: u64, h: u64) -> void effect(pure)
+    requires(a.len >= w * h)
+    requires(b.len >= w * h)
+{
+    for y in 0..h {
+        for x in 0..w {
+            b[y * w + x] = a[y * w + x];
+        }
+    }
+}
+"#);
+
+        // #27 + repeated cast comment
+        check_ok("i27_cast", r#"
+module i27;
+fn right_neighbor(t: MutSlice<u8>, px: u64) -> u8 effect(pure)
+    requires(px < t.len)
+{
+    let nx: i64 = (px as i64) +% 1i64;
+    if nx < 0i64 || nx >= (t.len as i64) { return 0u8; }
+    return t[nx as u64];
+}
+fn at_most_32(v: u64) -> u64 effect(pure) requires(v > 0u64) requires(v <= 32u64) { return v; }
+fn twice(v: u8) -> u64 effect(pure) {
+    if (v as u64) > 32u64 { return 0u64; }
+    if (v as u64) > 0u64 { return at_most_32(v as u64); }
+    return 0u64;
+}
+"#);
+
+        // #28: payload enum ==/!= unit variant + RefEval parity + payload==payload still rejected
+        let m28 = check_ok("i28_unit_var", r#"
+module i28;
+enum Action { Move(i64, i64), Reveal, Quit }
+fn is_quit(a: Action) -> bool effect(pure) { return a == Action::Quit; }
+fn test_run() -> u64 effect(pure) {
+    if is_quit(Action::Move(1i64, 0i64)) { return 1u64; }
+    if !is_quit(Action::Quit) { return 2u64; }
+    if Action::Move(1i64, 2i64) == Action::Reveal { return 3u64; }
+    if Action::Reveal != Action::Reveal { return 4u64; }
+    return 0u64;
+}
+"#);
+        let mut h28 = EvalHeap::default();
+        assert_eq!(eval_fn(&m28, "test_run", &[], &mut h28).unwrap(), Val::Int(0));
+        check_err("i28_payload_eq_rejected", r#"
+module i28_bad;
+enum Opt { None, Some(i64) }
+fn bad() -> bool effect(pure) { return Opt::Some(1i64) == Opt::Some(2i64); }
+"#, "E_BINOP_INVALID_TYPE");
+
+        // #29 + dual sub-slice comment
+        check_ok("i29_offset", r#"
+module i29;
+const LEN: u64 = 5u64;
+fn at(s: Slice<u8>, start: u64) -> u8 effect(pure) requires(s.len >= start + 5u64) {
+    return s[start + 2u64];
+}
+fn line_is(s: Slice<u8>, start: u64, guess: Slice<u8>) -> bool effect(pure)
+    requires(s.len >= start + LEN)
+    requires(guess.len == LEN)
+{
+    for k in 0..LEN {
+        if s[start + k] != guess[k] { return false; }
+    }
+    return true;
+}
+fn diff_idx(s: Slice<u8>, i: u64, lo: u64) -> u8 effect(pure)
+    requires(i < s.len) requires(i >= lo)
+{
+    return s[i - lo];
+}
+fn pair(a: Slice<f32>, b: Slice<f32>) -> f32 effect(pure)
+    requires(a.len >= 8u64) requires(b.len >= a.len)
+{
+    return a[7u64] + b[7u64];
+}
+fn at_rt(a: Slice<f32>, b: Slice<f32>, off: u64) -> f32 effect(pure)
+    requires(a.len >= off + 8u64) requires(b.len >= a.len)
+{
+    return pair(a[off..], b[off..]);
+}
+"#);
+
+        // #30: flag-controlled loop counter with threshold widening
+        check_ok("i30_flag_loop", r#"
+module i30;
+fn at_most6(n: u64) -> u64 effect(pure) requires(n <= 6u64) { return n; }
+fn run() -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    let mut go: bool = true;
+    while go {
+        let x: u64 = at_most6(n);
+        if n < 5u64 { n = n + 1u64; }
+        go = x < 4u64;
+    }
+    arena mem(64u64) {
+        let t: MutSlice<u8> = mem.alloc_slice::<u8>(5u64);
+        let mut m: u64 = 0u64;
+        let mut g2: bool = true;
+        while g2 {
+            t[m] = 1u8;
+            if m < 4u64 { m = m + 1u64; }
+            g2 = m < 100u64;
+        }
+    }
+    return 0u64;
+}
+"#);
+
+        // #31 & #33: ProductBound interval intersection
+        check_ok("i31_i33_product", r#"
+module i31_i33;
+const A: u64 = 6u64;
+const B: u64 = 5u64;
+fn alloc_twice() -> u64 effect(pure) {
+    arena mem(256u64) {
+        let a: MutSlice<u8> = mem.alloc_slice::<u8>(A * B);
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(A * B);
+        a[0] = 1u8;
+        b[0] = 2u8;
+        return (a[0] as u64) +% (b[0] as u64);
+    }
+}
+fn cells_minus_one(g: Slice<u8>, size: u64) -> u64 effect(pure)
+    requires(g.len >= size * size) requires(size >= 1u64) requires(size <= 16u64)
+{
+    let cells: u64 = size * size;
+    return cells - 1u64;
+}
+"#);
+
+        // #32 + #48: dominator back-edge + unsigned widen >= 0
+        check_ok("i32_i48_dom", r#"
+module i32_i48;
+const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
+fn bump(n: u64, k: u64) -> u64 effect(pure) {
+    let mut a: u64 = 0u64;
+    for _i in 0..3u64 {
+        if a < n && k < n { a = a + 1u64; }
+    }
+    return a;
+}
+fn after_skip(g: Slice<u8>, fixed: Slice<u8>, size: u64) -> u64 effect(pure)
+    requires(g.len >= size * size) requires(fixed.len == g.len) requires(size >= 2u64) requires(size <= 16u64)
+{
+    let mut r: u64 = 0u64;
+    let mut c: u64 = 0u64;
+    while r < size && c < size && fixed[r * size + c] != 0u8 {
+        c = c +% 1u64;
+        if c == size { c = 0u64; r = r +% 1u64; }
+    }
+    return (7u64 % size) + 1u64;
+}
+fn pick(b: inout MutSlice<u8>, n: u64) -> u64 effect(pure)
+    requires(b.len >= n * n) requires(n > 0u64)
+{
+    let mut c: u64 = NONE;
+    for i in 0..n {
+        if i < n { if n > 0u64 {} }
+        if c == NONE { c = i; }
+    }
+    if c == NONE { return 1u64; }
+    if c < b.len { b[c] = 1u8; }
+    return 0u64;
+}
+"#);
+
+        // #34: != 0 on unsigned tightens to >= 1
+        check_ok("i34_nonzero", r#"
+module i34;
+fn pos(v: u64) -> u64 effect(pure) requires(v > 0u64) { return v; }
+fn caller(v: u64) -> u64 effect(pure) {
+    if v != 0u64 { return pos(v); }
+    return 0u64;
+}
+fn above(t: Slice<u8>, y: u64) -> u8 effect(pure) requires(t.len >= 4u64) requires(y < t.len) {
+    if y == 0u64 || t[y -% 1u64] == 0u8 { return 1u8; }
+    return 2u8;
+}
+"#);
+
+        // #35: expression span on E_ARITH_OVERFLOW + failing requires text in E_PRECONDITION_UNPROVEN
+        let e35_pre = check_err("i35_pre", r#"
+module i35a;
+fn needs(v: u64) -> u64 effect(pure) requires(v > 0u64) requires(v <= 16u64) requires(v != 7u64) { return v; }
+fn two_requires(v: u64) -> u64 effect(pure) {
+    if v > 0u64 && v <= 16u64 { return needs(v); }
+    return 0u64;
+}
+"#, "E_PRECONDITION_UNPROVEN");
+        assert!(e35_pre.iter().any(|d| d.message.contains("v != 7")), "expected failing clause in {:?}", e35_pre);
+        let e35_ov = check_err("i35_ov", r#"module i35b;
+fn plain(n: u64) -> u64 effect(pure) {
+    let a: u64 = n + 1u64;
+    return a;
+}
+"#, "E_ARITH_OVERFLOW");
+        assert!(e35_ov.iter().any(|d| d.span.line == 3), "expected expr span line 3, got {:?}", e35_ov);
+
+        // #36: float->int cast gets target type bounds
+        check_ok("i36_float_cast", r#"
+module i36;
+fn cell(x: f32, buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 16u64) {
+    let cx: u64 = x as u64;
+    if cx < 16u64 { return buf[cx]; }
+    return 0u8;
+}
+"#);
+
+        // #40: loop exit negated guard + counter == n
+        check_ok("i40_loop_exit", r#"
+module i40;
+fn dead_branch(blob: Slice<u8>) -> u8 effect(pure) requires(blob.len >= 1u64) ensures(result == 7u64) {
+    let mut i: u64 = 0u64;
+    while i < blob.len { i = i +% 1u64; }
+    if i < blob.len { return 0u8; }
+    return 7u8;
+}
+fn last(blob: Slice<u8>) -> u8 effect(pure) requires(blob.len >= 1u64) {
+    let mut i: u64 = 0u64;
+    while i < blob.len { i = i +% 1u64; }
+    return blob[i - 1u64];
+}
+fn last_plain(blob: Slice<u8>) -> u8 effect(pure) requires(blob.len >= 1u64) {
+    let mut i: u64 = 0u64;
+    while i < blob.len { i = i + 1u64; }
+    return blob[i - 1u64];
+}
+fn last_for(blob: Slice<u8>) -> u8 effect(pure) requires(blob.len >= 1u64) {
+    let mut i: u64 = 0u64;
+    for k in 0..blob.len { i = k + 1u64; }
+    return blob[i - 1u64];
+}
+fn count(blob: Slice<u8>, n: u64) -> u64 effect(pure) requires(n <= blob.len) ensures(result <= n) {
+    let mut i: u64 = 0u64;
+    while i < n {
+        i = i +% 1u64;
+        if blob[i -% 1u64] == b'x' { continue; }
+    }
+    return i;
+}
+"#);
+
+        // #41: extended contract shapes
+        check_ok("i41_contracts", r#"
+module i41;
+const CAP: u64 = 8u64;
+fn a(from: u64, count: u64) -> u64 effect(pure) requires(from + count <= CAP) { return from +% count; }
+fn b(t: Slice<u64>, w: u64) -> u64 effect(pure) requires(t.len >= w * 2u64) requires(w > 0u64) { return t[w - 1u64]; }
+fn c(t: Slice<u64>, w: u64, h: u64, i: u64) -> u64 effect(pure) requires(t.len >= w * h) requires(i < w * h) { return t[i]; }
+fn d(x: u64) -> u64 effect(pure) ensures(result < CAP || result == 0xFFFFFFFFFFFFFFFFu64) {
+    if x < CAP { return x; }
+    return 0xFFFFFFFFFFFFFFFFu64;
+}
+struct Grid { w: u64, h: u64, t: Slice<u64> }
+fn cells(g: Grid) -> u64 effect(pure) requires(g.t.len >= g.w * g.h) ensures(result == g.w * g.h) {
+    return g.w * g.h;
+}
+fn sum_through_helper(g: Grid) -> u64 effect(pure) requires(g.t.len >= g.w * g.h) {
+    let mut total: u64 = 0u64;
+    for i in 0..cells(g) { total = total +% g.t[i]; }
+    return total;
+}
+"#);
+
+        // #42: returned struct field length ensures
+        check_ok("i42_ret_struct", r#"
+module i42;
+struct Names { start: Slice<u64>, owner: Slice<u64> }
+fn make(mem: inout Arena, cap: u64) -> Names effect(pure)
+    requires(cap > 0u64)
+    ensures(result.start.len >= cap)
+    ensures(result.owner.len >= cap)
+{
+    let a: MutSlice<u64> = mem.alloc_slice::<u64>(cap);
+    let c: MutSlice<u64> = mem.alloc_slice::<u64>(cap);
+    return Names { start: a, owner: c };
+}
+fn at(n: Names, e: u64, cap: u64) -> u64 effect(pure)
+    requires(cap > 0u64) requires(n.start.len >= cap) requires(n.owner.len >= cap) requires(e < cap)
+{
+    return n.owner[e];
+}
+fn test_ret() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let t: Names = make(mem, 16u64);
+        if at(t, 3u64, 16u64) != 0u64 { return 1u64; }
+    }
+    return 0u64;
+}
+"#);
+
+        // #43: contract constant overflow (both `*` and `*%`)
+        check_err("i43_mul", r#"
+module i43a;
+const H: u64 = 4611686018427387904u64;
+fn f(t: Slice<u8>) -> u64 effect(pure) requires(t.len >= H * 4u64) { return (t[0]) as u64; }
+"#, "E_LIT_OVERFLOW");
+        check_err("i43_mulwrap", r#"
+module i43b;
+const H: u64 = 4611686018427387904u64;
+fn f(t: Slice<u8>) -> u64 effect(pure) requires(t.len >= H *% 4u64) { return (t[0]) as u64; }
+"#, "E_LIT_OVERFLOW");
+
+        // #44: interprocedural return-slice provenance (literal & disjoint_check) + aliasing still rejected
+        check_ok("i44_prov", r#"
+module i44;
+@verify(checked)
+fn put(buf: inout MutSlice<u8>, pos: inout u64, text: Slice<u8>) -> void effect(pure) {
+    for i in 0..text.len { buf[pos + i] = text[i]; }
+    pos = pos +% text.len;
+}
+@verify(checked)
+fn entry(blob: Slice<u8>, k: u64) -> Slice<u8> effect(pure) {
+    let mut i: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    let mut from: u64 = 0u64;
+    while i < blob.len {
+        if blob[i] == b'|' {
+            if n == k { return blob[from..i]; }
+            n = n +% 1u64;
+            from = i +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return blob[from..blob.len];
+}
+const NAMES: Slice<u8> = "north|south|east|west";
+@verify(checked)
+fn show(buf: inout MutSlice<u8>, pos: inout u64, ext_names: Slice<u8>) -> void effect(pure) {
+    put(buf, pos, "You go ");
+    put(buf, pos, entry(NAMES, 1u64));
+    disjoint_check(ext_names, buf);
+    put(buf, pos, entry(ext_names, 2u64));
+}
+"#);
+        check_err("i44_alias_still_rejected", r#"
+module i44_bad;
+fn put(buf: inout MutSlice<u8>, text: Slice<u8>) -> void effect(pure) {}
+fn sub(s: Slice<u8>) -> Slice<u8> effect(pure) { return s[0..s.len]; }
+fn bad(buf: inout MutSlice<u8>) -> void effect(pure) { put(buf, sub(buf)); }
+"#, "E_ALIAS_DUPLICATE_INOUT");
+
+        // #46: 80 consecutive guarded calls with cmd.len <= line.len NEVER hit 128-node DBM cliff!
+        let mut s46 = String::from(r#"
+module i46;
+fn play(cmd: Slice<u8>, line: inout MutSlice<u8>) -> u64 effect(pure)
+    requires(cmd.len <= line.len)
+{ return 0u64; }
+fn run() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let mut line: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+"#);
+        for i in 0..80 {
+            s46.push_str(&format!("        if play(\"cmd_{:02}\", line) != 0u64 {{ return {}u64; }}\n", i, i + 1));
+        }
+        s46.push_str("    }\n    return 0u64;\n}\n");
+        check_ok("i46_80_calls", &s46);
     }
 }

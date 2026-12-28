@@ -310,4 +310,49 @@ chmod +x /tmp/raisin-stage2
 sha256sum /tmp/raisin-stage2 /tmp/raisin-stage3
 cmp /tmp/raisin-stage2 /tmp/raisin-stage3 && echo "Stage-2 == Stage-3 BIT-EXACT!"
 ```
-Both AMD Zen 4 (`50.165`) and AMD EPYC Zen 2 (`50.55`) produce the **exact same cross-host fixed-point SHA-256** (`6a26d5734211ae07cbbd091130071f54e88cf5d0aae2f112cd7134a96c128593`, `131,690` bytes), and `raisin-stage2` compiles unseen external `.rsn` programs (`fib`, `collatz`, freestanding `os::stdout_write` + `Arena` + `SubSlice`) with bit-exact stdout & exit-code parity against Stage-0. Recursive heap-boxed ADTs and an IDE LSP server remain out of scope for Ring-0 v0.3.
+Both AMD Zen 4 (`50.165`) and AMD EPYC Zen 2 (`50.55`) produce the **exact same cross-host fixed-point SHA-256** (`6a26d5734211ae07cbbd091130071f54e88cf5d0aae2f112cd7134a96c128593`, `131,690` bytes), and `raisin-stage2` compiles unseen external `.rsn` programs (`fib`, `collatz`, freestanding `os::stdout_write` + `Arena` + `SubSlice`) with bit-exact stdout & exit-code parity against Stage-0.
+
+---
+
+### v0.11 Complete Numerical Stack (`BLAS` + `NumPy` + `SciPy` + `Pandas`), Runtime `--cpu dispatch` & DWARF `--debug-info`
+
+Raisin v0.11 ships a **100% pure-`.rsn`, zero-dependency, `@verify(strict)` numerical computing ecosystem** modeled 1:1 on **OpenBLAS/MKL/cuBLAS**, **NumPy/`ndarray`**, **SciPy `linalg`**, and **Pandas/Polars**, with JEDEC 4K-skewed contiguous arena memory layouts and zero-spill register-blocked AVX-512 / AVX2 / Scalar GEMM microkernels:
+
+1. **Standard Numerical Modules (`27` total stdlib modules)**:
+   - `stdlib::math` (`#38`): Hardware IEEE-754 `sqrt_f32`/`sqrt_f64` (`sqrtss`/`sqrtsd`) plus pure-`.rsn` `abs`, `min`/`max`/`clamp`, `floor`/`ceil`, `exp`, `log`, `sin`, `cos`, `atan2`, `tanh` (`<1e-11` f64 parity vs `libm`).
+   - `stdlib::hashmap` (`#45`): Byte-slice FNV-1a (`fnv1a_bytes`) and ergonomic `hm_get(hm, key, out: inout u64) -> bool`.
+   - `stdlib::blas`: Full **Level 1** (`11×2`: `dot`, `axpy`, `scal`, `copy`, `swap`, `nrm2`, `asum`, `iamax`, `rot`, `rotg`, `axpby`), **Level 2** (`7×2`: `gemv`, `ger`, `trmv`, `trsv`, `symv`, `syr`, `syr2`), **Level 3** (`6×2`: `gemm`, `symm`, `syrk`, `syr2k`, `trmm`, `trsm`), and **OpenBLAS/MKL/cuBLAS superset** (`6×2`: `gemm_strided_batched`, `gemm_pack_b`/`gemm_compute_packed`, `gemm_bias_act`, `omatcopy`, `geam`, `jedec_skew_stride_f32`/`f64`). GotoBLAS/BLIS 5-loop blocking drives **0-spill** AVX-512 `12×32` (`f32`) / `12×16` (`f64`, 24 ZMM accumulators in `zmm16..31, zmm5..12`) and AVX2 `4×16` (`f32`) / `4×8` (`f64`, 8 YMM accumulators) microkernels!
+   - `stdlib::ndarray`: 1:1 NumPy/`ndarray` contiguous `MatF32`/`MatF64` with optional JEDEC 4K-skew strides (`(stride * sizeof(T)) % 4096 != 0`), zero-copy views (`row_*`, `slice_rows_*`), zero-allocation in-place broadcasting (`bcast_add_row_*`, `bcast_mul_row_*`, `bcast_add_col_*`), `transpose`, `sum`/`mean`/`var`/`std`/`argmin`/`argmax`/`clip`/`where_gt`/`cumsum`/`take_rows`, and `matmul_*`.
+   - `stdlib::linalg`: 1:1 SciPy `linalg` built on `stdlib::blas` — `norm_l2`, `norm_fro`, `solve_triangular`, `cholesky`, `cho_solve`, `lu_factor`, `lu_solve`, `solve`, `det`, `inv`, and Modified Gram-Schmidt `qr`.
+   - `stdlib::dataframe`: 1:1 Pandas/Polars zero-GC Arrow-style columnar engine (`ColF64`, contiguous `StrCol` `data + offsets`), SIMD predicate filtering (`filter_gt_f64`, `filter_lt_f32` via `#37` AVX2/AVX-512 `vcmppd`/`vcmpps` + `bit::ctz64`), `masked_sum_f64`, `groupby_sum_u64`/`groupby_sum_str` (`#45`), `rolling_mean_f64`, `shift_f64`, `diff_f64`, `cov_f64`, `corr_f64`, and stable merge `argsort_f64`.
+
+2. **Runtime CPUID + XGETBV Dispatch (`--cpu dispatch`, `#7`) & DWARF v4 Line Tables (`--debug-info`, `#9`)**:
+   ```bash
+   # Single portable binary auto-selecting AVX-512 / AVX2 / Scalar at runtime via CPUID + XGETBV:
+   raisin build app.rsn --stdlib stdlib --cpu dispatch --debug-info -o app
+   # Verify DWARF v4 .debug_line section (works on both ET_EXEC and --emit obj ET_REL):
+   objdump --dwarf=decodedline app   # or `dwarfdump --debug-line app` on macOS
+   ```
+   - Fixed targets (`--cpu scalar`, `--cpu avx2`, `--cpu avx512`) statically fold `cpu::runtime_caps()` via `specialize_static_cpu_caps` and prune dead wider-ISA kernels so zero illegal instructions ever enter the binary.
+
+3. **Static FFI Linking from Rust (`build.rs`, `#9`)**:
+   Emit a relocatable `ET_REL` object (`--emit obj --debug-info`) and C99 header (`--emit header`) directly from a Rust crate's `build.rs`:
+   ```rust
+   // build.rs
+   use std::process::Command;
+   fn main() {
+       let out_dir = std::env::var("OUT_DIR").unwrap();
+       let obj = format!("{out_dir}/raisin_kernels.o");
+       let lib = format!("{out_dir}/libraisin_kernels.a");
+       assert!(Command::new("raisin")
+           .args(["build", "src/kernels.rsn", "--stdlib", "stdlib",
+                  "--cpu", "dispatch", "--emit", "obj", "--debug-info",
+                  "--emit-header", &format!("{out_dir}/raisin_kernels.h"),
+                  "-o", &obj])
+           .status().unwrap().success());
+       assert!(Command::new("ar").args(["rcs", &lib, &obj]).status().unwrap().success());
+       println!("cargo:rustc-link-search=native={out_dir}");
+       println!("cargo:rustc-link-lib=static=raisin_kernels");
+       println!("cargo:rerun-if-changed=src/kernels.rsn");
+   }
+   ```

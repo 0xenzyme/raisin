@@ -174,6 +174,8 @@ pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
+    /// v0.11 (#38): Hardware scalar IEEE-754 square root (`sqrtss`/`sqrtsd`).
+    Sqrt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

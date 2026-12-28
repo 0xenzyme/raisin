@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v011::twins::v011_issue48_unsigned_widen_err;
+
+fn widen_i32_negative_oob(buf: Slice<u64>, i: i32) -> u64 effect(pure)
+    requires(buf.len >= 16)
+{
+    let idx: i64 = i as i64;
+    if idx < 16i64 {
+        return buf[idx as u64];
+    }
+    return 0u64;
+}

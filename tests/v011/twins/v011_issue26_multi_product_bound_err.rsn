@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v011::twins::v011_issue26_multi_product_bound_err;
+
+fn dual_matrix_read_oob(a: Slice<u64>, b: Slice<u64>, r: u64, c: u64, m: u64, n: u64) -> u64 effect(pure)
+    requires(m >= 1 && m <= 64 && n >= 1 && n <= 64)
+    requires(r < m && c < n)
+    requires(a.len >= m * n)
+{
+    let idx: u64 = r *% n +% c;
+    return a[idx] +% b[idx];
+}

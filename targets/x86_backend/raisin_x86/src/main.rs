@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use asm_x86::{CpuFeatures, CpuTarget};
-use elf64::{emit_c_header, emit_elf64_exec, emit_elf64_exec_opts, emit_elf64_obj};
+use elf64::{emit_c_header, emit_elf64_exec, emit_elf64_exec_full_opts, emit_elf64_obj_opts};
+#[cfg(test)]
+use elf64::{emit_elf64_exec_opts, emit_elf64_obj};
 #[cfg(test)]
 use lower_x86::compile_module_x86;
 use lower_x86::compile_module_x86_with_features;
@@ -31,7 +33,7 @@ use raisin_tt::{
     obligations_from_mir, ProofObligation,
 };
 
-const CODEGEN_ABI_VERSION: &str = "v0.9-abi1";
+const CODEGEN_ABI_VERSION: &str = "v0.11-abi1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitMode {
@@ -58,6 +60,7 @@ pub struct BuildOpts {
     pub emit_obj: bool,
     pub emit_header: Option<String>,
     pub symbols: bool,
+    pub debug_info: bool,
     pub cache_dir: Option<PathBuf>,
     pub stdlib: Option<PathBuf>,
     pub xray: bool,
@@ -108,7 +111,8 @@ fn parse_cpu_val(v: &str) -> Result<(CpuTarget, CpuFeatures), String> {
         "scalar" => Ok((CpuTarget::Scalar, CpuFeatures::from_target(CpuTarget::Scalar))),
         "avx2" => Ok((CpuTarget::Avx2, CpuFeatures::from_target(CpuTarget::Avx2))),
         "avx512" => Ok((CpuTarget::Avx512, CpuFeatures::from_target(CpuTarget::Avx512))),
-        _ => Err(format!("invalid --cpu value `{}` (expected auto|scalar|avx2|avx512)", v)),
+        "dispatch" => Ok((CpuTarget::Scalar, CpuFeatures::dispatch())),
+        _ => Err(format!("invalid --cpu value `{}` (expected auto|scalar|avx2|avx512|dispatch)", v)),
     }
 }
 
@@ -167,15 +171,26 @@ fn source_has_import(src: &str) -> bool {
 
 /// Build the compiler-versioned, feature-aware incremental cache key (#13).
 pub fn build_cache_key_salt(opt: OptLevel, features: CpuFeatures, emit_mode: EmitMode, symbols: bool) -> String {
+    build_cache_key_salt_opts(opt, features, emit_mode, symbols, false)
+}
+
+pub fn build_cache_key_salt_opts(
+    opt: OptLevel,
+    features: CpuFeatures,
+    emit_mode: EmitMode,
+    symbols: bool,
+    debug_info: bool,
+) -> String {
     format!(
-        "raisin-{}|{}|{}|{:?}|{:x}|{:?}|{}|",
+        "raisin-{}|{}|{}|{:?}|{:x}|{:?}|{}|{}|",
         env!("CARGO_PKG_VERSION"),
         CODEGEN_ABI_VERSION,
         env!("RAISIN_COMPILER_FINGERPRINT"),
         opt,
         features.bits(),
         emit_mode,
-        symbols
+        symbols,
+        debug_info
     )
 }
 
@@ -220,6 +235,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
     let mut emit_mode = EmitMode::Elf;
     let mut emit_header: Option<String> = None;
     let mut symbols = false;
+    let mut debug_info = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut stdlib: Option<PathBuf> = None;
     let mut xray = false;
@@ -257,6 +273,13 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
                 if inline.is_some() {
                     return Err("--symbols does not take a value".into());
                 }
+                symbols = true;
+            }
+            "--debug-info" => {
+                if inline.is_some() {
+                    return Err("--debug-info does not take a value".into());
+                }
+                debug_info = true;
                 symbols = true;
             }
             "--cache-dir" => {
@@ -299,6 +322,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
         emit_obj,
         emit_header,
         symbols,
+        debug_info,
         cache_dir,
         stdlib,
         xray,
@@ -380,7 +404,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar] [--cpu-features SPEC] [--emit elf|bin|obj|header] [--emit-header PATH] [--symbols] [--cache-dir DIR] [--stdlib DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--cpu-features SPEC] [--recursion-limit N] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar] [--cpu-features SPEC] [--stdlib DIR]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar] [--cpu-features SPEC] [--recursion-limit N] [--stdlib DIR] [--ref]"
+            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar|dispatch] [--cpu-features SPEC] [--emit elf|bin|obj|header] [--emit-header PATH] [--symbols] [--debug-info] [--cache-dir DIR] [--stdlib DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|dispatch|all] [--cpu-features SPEC] [--recursion-limit N] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar|dispatch] [--cpu-features SPEC] [--stdlib DIR]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar|dispatch] [--cpu-features SPEC] [--recursion-limit N] [--stdlib DIR] [--ref]"
         );
         std::process::exit(2);
     }
@@ -463,7 +487,7 @@ fn cmd_build(args: &[String]) {
     let t_total = Instant::now();
     // v0.9 (#13): Authenticated incremental cache salted with Cargo package version, CODEGEN_ABI_VERSION,
     // compile-time source fingerprint (build.rs), opt level, exact CpuFeatures bitmask, emit mode, and --symbols.
-    let salt = build_cache_key_salt(opts.opt, opts.features, opts.emit_mode, opts.symbols);
+    let salt = build_cache_key_salt_opts(opts.opt, opts.features, opts.emit_mode, opts.symbols, opts.debug_info);
     let mut preloaded_imports: Option<(LoadedProgram, u128)> = None;
     let cache_key = if !has_imports {
         sha256_hex(format!("{}{}", salt, src).as_bytes())
@@ -555,17 +579,18 @@ fn cmd_build(args: &[String]) {
     let opt_us = t4.elapsed().as_micros();
 
     let t5 = Instant::now();
-    let compiled = compile_module_x86_with_features(&mir, opts.features, opts.opt).unwrap_or_else(|e| {
+    let mut compiled = compile_module_x86_with_features(&mir, opts.features, opts.opt).unwrap_or_else(|e| {
         eprintln!("codegen error: {}", e);
         std::process::exit(1);
     });
+    compiled.source_files = sm.files.iter().map(|sf| sf.path.clone()).collect();
     let codegen_us = t5.elapsed().as_micros();
 
     let t6 = Instant::now();
     let out_bytes = if opts.emit_obj {
-        emit_elf64_obj(&compiled)
+        emit_elf64_obj_opts(&compiled, opts.debug_info)
     } else {
-        emit_elf64_exec_opts(&compiled, opts.symbols).unwrap_or_else(|e| {
+        emit_elf64_exec_full_opts(&compiled, opts.symbols, opts.debug_info).unwrap_or_else(|e| {
             eprintln!("{}", e);
             std::process::exit(1);
         })

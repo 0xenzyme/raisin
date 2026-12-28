@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_ESCAPE")
+module tests::v011::twins::v011_issue44_ret_slice_prov_err;
+
+fn escape_inner() -> MutSlice<u64> effect(pure) {
+    arena inner(4096u64) {
+        let s: MutSlice<u64> = inner.alloc_slice::<u64>(4u64);
+        return s;
+    }
+}

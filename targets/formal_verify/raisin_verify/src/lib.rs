@@ -79,7 +79,7 @@ fn lower_block_dag(
                     env.insert(*dst, s);
                 }
             }
-            MirInst::Unary { dst, op, src, ty } => {
+            MirInst::Unary { dst, op, src, ty, .. } => {
                 if *op == UnaryOp::Not && *ty == PrimType::Bool {
                     let b = bool_env.get(src)?;
                     bool_env.insert(*dst, format!("(!{})", b));
@@ -90,7 +90,7 @@ fn lower_block_dag(
                 let e = match op {
                     UnaryOp::Neg => format!("(- {})", s),
                     UnaryOp::BitNot => format!("(~~~ {})", s),
-                    UnaryOp::Not => return None,
+                    UnaryOp::Not | UnaryOp::Sqrt => return None,
                 };
                 env.insert(*dst, e);
             }

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v011::twins::v011_issue42_ret_struct_ensures_ok;
+
+struct Holder {
+    vals: Slice<u64>,
+}
+
+fn make_holder(s: Slice<u64>) -> Holder effect(pure)
+    requires(s.len >= 8)
+    ensures(result.vals.len >= 8)
+{
+    return Holder { vals: s };
+}

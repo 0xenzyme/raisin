@@ -81,6 +81,7 @@ impl SimdType {
             "v8u64" => Some(Self { elem: PrimType::U64, lanes: 8 }),
             "v64u8" => Some(Self { elem: PrimType::U8, lanes: 64 }),
             "v8f32" => Some(Self { elem: PrimType::F32, lanes: 8 }),
+            "v4f64" => Some(Self { elem: PrimType::F64, lanes: 4 }),
             "v8i32" => Some(Self { elem: PrimType::I32, lanes: 8 }),
             "v8u32" => Some(Self { elem: PrimType::U32, lanes: 8 }),
             "v4u64" => Some(Self { elem: PrimType::U64, lanes: 4 }),
@@ -254,7 +255,7 @@ pub enum SimdOp {
     FastMin, FastMax, // x86 vminps/vmaxps bit-exact (a < b ? a : b)
     IeeeMin, IeeeMax, // NaN-propagating IEEE-754
     BitAnd, BitOr, BitXor,
-    CmpLt, CmpLe, CmpEq,
+    CmpLt, CmpLe, CmpEq, CmpGt, CmpGe, CmpNe,
     Sqrt, HSum, HMax,
 }
 
@@ -287,9 +288,9 @@ pub enum MirInst {
     ConstFloat { dst: VReg, ty: PrimType, bits: u64 },
     ConstBool { dst: VReg, val: bool },
     Copy { dst: VReg, src: VReg, ty: MirType },
-    Unary { dst: VReg, op: UnaryOp, src: VReg, ty: PrimType },
-    Binary { dst: VReg, op: BinOp, lhs: VReg, rhs: VReg, ty: PrimType, no_overflow_proven: bool },
-    Cast { dst: VReg, src: VReg, from: PrimType, to: PrimType },
+    Unary { dst: VReg, op: UnaryOp, src: VReg, ty: PrimType, span: Span },
+    Binary { dst: VReg, op: BinOp, lhs: VReg, rhs: VReg, ty: PrimType, no_overflow_proven: bool, span: Span },
+    Cast { dst: VReg, src: VReg, from: PrimType, to: PrimType, span: Span },
     SliceLen { dst: VReg, slice: VReg },
     Load {
         dst: VReg,
@@ -521,6 +522,9 @@ pub enum MirInst {
         is_open: bool,
         span: Span,
     },
+    /// v0.11 (#7 / BLAS): Pure hardware CPU capability bitmask query (`effect(pure)`).
+    /// Bit 0: AVX2+FMA, Bit 1: AVX-512F+BW+DQ+VL, Bit 2: SHA-NI, Bit 3: PCLMULQDQ, Bit 4: VPCLMULQDQ, Bit 5: BMI1/TZCNT.
+    CpuCaps { dst: VReg },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1723,18 +1727,9 @@ impl<'a> FnLower<'a> {
         let ret_ty = resolve_type_full(&f.ret, self.structs, self.struct_layouts, self.enums, Provenance::Owned(0), self.errs);
         self.cur_ret_ty = ret_ty.clone();
         let requires: Vec<ContractExpr> = f.requires.iter().map(|&e| self.lower_contract(e)).collect();
-        let ensures: Vec<ContractExpr> = f.ensures.iter().map(|&e| {
-            let sp = self.ast.expr(e).span;
-            let ce = self.lower_contract(e);
-            if let Some(io_name) = contract_refs_inout_param(&ce, &params) {
-                self.errs.push(Diagnostic::err(
-                    "E_CONTRACT_UNSUPPORTED",
-                    format!("ensures contract cannot reference inout parameter '{}' (post-state aliasing unsupported in v0.9)", io_name),
-                    sp,
-                ));
-            }
-            ce
-        }).collect();
+        // v0.11 (#23): Allow post-state-only `ensures(...)` referencing `inout` parameters & struct fields
+        // (verified strictly against final post-state VRegs at return in `prover.rs`!).
+        let ensures: Vec<ContractExpr> = f.ensures.iter().map(|&e| self.lower_contract(e)).collect();
 
         for &s in &f.body {
             self.lower_stmt(s);
@@ -1842,6 +1837,21 @@ impl<'a> FnLower<'a> {
         if negated { -(value as i128) } else { value as i128 }
     }
 
+    fn infer_contract_const_ty(&self, eid: ExprId) -> Option<PrimType> {
+        match &self.ast.expr(eid).kind {
+            ExprKind::IntLit { suffix: Some(suf), .. } => PrimType::from_name(suf).filter(|p| p.is_int()),
+            ExprKind::Ident(s) => match self.const_vals.get(s.as_str()) {
+                Some(ConstVal::Int(p, _)) => Some(*p),
+                _ => None,
+            },
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => self.infer_contract_const_ty(*expr),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.infer_contract_const_ty(*lhs).or_else(|| self.infer_contract_const_ty(*rhs))
+            }
+            _ => None,
+        }
+    }
+
     fn lower_contract(&mut self, eid: ExprId) -> ContractExpr {
         let sp = self.ast.expr(eid).span;
         match &self.ast.expr(eid).kind {
@@ -1891,45 +1901,59 @@ impl<'a> FnLower<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.lower_contract(*lhs);
                 let r = self.lower_contract(*rhs);
-                // v0.9 (#11): Deterministically fold constant-only arithmetic in contracts
-                // (including constant wrapping ops like `LEVEL_CAP *% 8u64` and `A +% B`).
+                // v0.11 (#43): Deterministically fold constant-only arithmetic in contracts
+                // WITH strict integer type range validation (`E_LIT_OVERFLOW`) so `H * 4u64`
+                // cannot silently become uncallable `2^64` and `H *% 4u64` cannot wrap to vacuous `0`!
                 if let (ContractExpr::Int(a), ContractExpr::Int(b)) = (&l, &r) {
-                    let folded = match op {
-                        BinOp::Add => a.checked_add(*b),
-                        BinOp::Sub => a.checked_sub(*b),
-                        BinOp::Mul => a.checked_mul(*b),
-                        BinOp::AddWrap => {
-                            if *a >= 0 && *b >= 0 && *a <= u64::MAX as i128 && *b <= u64::MAX as i128 {
-                                Some((*a as u64).wrapping_add(*b as u64) as i128)
-                            } else {
-                                a.checked_add(*b)
+                    let is_arith = matches!(
+                        op,
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                            | BinOp::AddWrap | BinOp::SubWrap | BinOp::MulWrap
+                            | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                    );
+                    if is_arith {
+                        let cty = self.infer_contract_const_ty(eid);
+                        let (lo_b, hi_b) = match cty {
+                            Some(p) => prim_int_bounds_i128(p),
+                            None => (i64::MIN as i128, u64::MAX as i128),
+                        };
+                        let math_val = match op {
+                            BinOp::Add | BinOp::AddWrap => a.checked_add(*b),
+                            BinOp::Sub | BinOp::SubWrap => a.checked_sub(*b),
+                            BinOp::Mul | BinOp::MulWrap => a.checked_mul(*b),
+                            BinOp::Div if *b != 0 => a.checked_div(*b),
+                            BinOp::Rem if *b != 0 => a.checked_rem(*b),
+                            BinOp::BitAnd => Some(*a & *b),
+                            BinOp::BitOr => Some(*a | *b),
+                            BinOp::BitXor => Some(*a ^ *b),
+                            BinOp::Shl if *b >= 0 && *b < 64 => {
+                                let sh = *b as u32;
+                                let shifted = a.wrapping_shl(sh);
+                                if (shifted >> sh) == *a { Some(shifted) } else { None }
+                            }
+                            BinOp::Shr if *b >= 0 && *b < 64 => Some(*a >> (*b as u32)),
+                            _ => None,
+                        };
+                        match math_val {
+                            Some(v) if v >= lo_b && v <= hi_b => return ContractExpr::Int(v),
+                            Some(v) => {
+                                let ty_name = cty.map_or_else(|| "u64/i64".to_string(), |p| format!("{:?}", p));
+                                self.errs.push(Diagnostic::err(
+                                    "E_LIT_OVERFLOW",
+                                    format!("contract constant expression result {} overflows {}", v, ty_name),
+                                    sp,
+                                ));
+                                return ContractExpr::Bool(false);
+                            }
+                            None => {
+                                self.errs.push(Diagnostic::err(
+                                    "E_LIT_OVERFLOW",
+                                    format!("contract constant arithmetic {:?} overflows or divides by zero", op),
+                                    sp,
+                                ));
+                                return ContractExpr::Bool(false);
                             }
                         }
-                        BinOp::SubWrap => {
-                            if *a >= 0 && *b >= 0 && *a <= u64::MAX as i128 && *b <= u64::MAX as i128 {
-                                Some((*a as u64).wrapping_sub(*b as u64) as i128)
-                            } else {
-                                a.checked_sub(*b)
-                            }
-                        }
-                        BinOp::MulWrap => {
-                            if *a >= 0 && *b >= 0 && *a <= u64::MAX as i128 && *b <= u64::MAX as i128 {
-                                Some((*a as u64).wrapping_mul(*b as u64) as i128)
-                            } else {
-                                a.checked_mul(*b)
-                            }
-                        }
-                        BinOp::Div if *b != 0 => a.checked_div(*b),
-                        BinOp::Rem if *b != 0 => a.checked_rem(*b),
-                        BinOp::BitAnd => Some(*a & *b),
-                        BinOp::BitOr => Some(*a | *b),
-                        BinOp::BitXor => Some(*a ^ *b),
-                        BinOp::Shl if *b >= 0 && *b < 64 => Some(*a << (*b as u32)),
-                        BinOp::Shr if *b >= 0 && *b < 64 => Some(*a >> (*b as u32)),
-                        _ => None,
-                    };
-                    if let Some(v) = folded {
-                        return ContractExpr::Int(v);
                     }
                     if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                         let bval = match op {
@@ -2119,7 +2143,7 @@ impl<'a> FnLower<'a> {
                     let zero_r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                     self.emit(MirInst::ConstInt { dst: zero_r, ty: PrimType::U64, val: 0 });
                     let is_zero = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                    self.emit(MirInst::Binary { dst: is_zero, op: BinOp::Eq, lhs: step_r, rhs: zero_r, ty: PrimType::U64, no_overflow_proven: true });
+                    self.emit(MirInst::Binary { dst: is_zero, op: BinOp::Eq, lhs: step_r, rhs: zero_r, ty: PrimType::U64, no_overflow_proven: true, span: st.span });
                     let trap_bb = self.new_block();
                     self.terminate(MirTerm::Branch { cond: is_zero, then_bb: trap_bb, else_bb: header_bb });
                     self.cur_bb = trap_bb;
@@ -2129,7 +2153,7 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = header_bb;
                 let cmp_op = if *inclusive { BinOp::Le } else { BinOp::Lt };
                 let cond = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                self.emit(MirInst::Binary { dst: cond, op: cmp_op, lhs: iv, rhs: e_r, ty: PrimType::U64, no_overflow_proven: true });
+                self.emit(MirInst::Binary { dst: cond, op: cmp_op, lhs: iv, rhs: e_r, ty: PrimType::U64, no_overflow_proven: true, span: st.span });
                 self.terminate(MirTerm::Branch { cond, then_bb: body_bb, else_bb: exit_bb });
 
                 self.cur_bb = body_bb;
@@ -2146,10 +2170,10 @@ impl<'a> FnLower<'a> {
                 }
                 if self.is_unterminated(self.cur_bb) {
                     let next_iv = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
-                    self.emit(MirInst::Binary { dst: next_iv, op: BinOp::AddWrap, lhs: iv, rhs: step_r, ty: PrimType::U64, no_overflow_proven: true });
+                    self.emit(MirInst::Binary { dst: next_iv, op: BinOp::AddWrap, lhs: iv, rhs: step_r, ty: PrimType::U64, no_overflow_proven: true, span: st.span });
                     if *inclusive || step_lit != Some(1) {
                         let wrapped = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                        self.emit(MirInst::Binary { dst: wrapped, op: BinOp::Lt, lhs: next_iv, rhs: iv, ty: PrimType::U64, no_overflow_proven: true });
+                        self.emit(MirInst::Binary { dst: wrapped, op: BinOp::Lt, lhs: next_iv, rhs: iv, ty: PrimType::U64, no_overflow_proven: true, span: st.span });
                         self.emit(MirInst::Copy { dst: iv, src: next_iv, ty: MirType::Prim(PrimType::U64) });
                         self.terminate(MirTerm::Branch { cond: wrapped, then_bb: exit_bb, else_bb: header_bb });
                     } else {
@@ -2283,7 +2307,7 @@ impl<'a> FnLower<'a> {
                             let c_reg = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
                             self.emit(MirInst::ConstInt { dst: c_reg, ty: PrimType::U32, val: tag_idx as u64 });
                             let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: tag_vreg, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true });
+                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: tag_vreg, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true, span: arm.span });
                             let arm_bb = self.new_block();
                             let next_bb = if ai + 1 < arms.len() { self.new_block() } else { merge_bb };
                             self.terminate(MirTerm::Branch { cond: eq_r, then_bb: arm_bb, else_bb: next_bb });
@@ -2329,12 +2353,12 @@ impl<'a> FnLower<'a> {
                                         let c_reg = self.alloc_vreg(MirType::Prim(cmp_ty), None);
                                         self.emit(MirInst::ConstInt { dst: c_reg, ty: cmp_ty, val: mask_v });
                                         let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                                        self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: cmp_ty, no_overflow_proven: true });
+                                        self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: cmp_ty, no_overflow_proven: true, span: arm.span });
                                         combined_cond = Some(match combined_cond {
                                             None => eq_r,
                                             Some(prev) => {
                                                 let or_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                                                self.emit(MirInst::Binary { dst: or_r, op: BinOp::Or, lhs: prev, rhs: eq_r, ty: PrimType::Bool, no_overflow_proven: true });
+                                                self.emit(MirInst::Binary { dst: or_r, op: BinOp::Or, lhs: prev, rhs: eq_r, ty: PrimType::Bool, no_overflow_proven: true, span: arm.span });
                                                 or_r
                                             }
                                         });
@@ -2370,12 +2394,12 @@ impl<'a> FnLower<'a> {
                                         let c_reg = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
                                         self.emit(MirInst::ConstInt { dst: c_reg, ty: PrimType::U32, val: tag_idx as u64 });
                                         let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                                        self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: tag_vreg, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true });
+                                        self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: tag_vreg, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true, span: arm.span });
                                         combined_cond = Some(match combined_cond {
                                             None => eq_r,
                                             Some(prev) => {
                                                 let or_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                                                self.emit(MirInst::Binary { dst: or_r, op: BinOp::Or, lhs: prev, rhs: eq_r, ty: PrimType::Bool, no_overflow_proven: true });
+                                                self.emit(MirInst::Binary { dst: or_r, op: BinOp::Or, lhs: prev, rhs: eq_r, ty: PrimType::Bool, no_overflow_proven: true, span: arm.span });
                                                 or_r
                                             }
                                         });
@@ -2421,7 +2445,7 @@ impl<'a> FnLower<'a> {
                             let c_reg = self.alloc_vreg(MirType::Prim(cmp_ty), None);
                             self.emit(MirInst::ConstInt { dst: c_reg, ty: cmp_ty, val: mask_v });
                             let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: cmp_ty, no_overflow_proven: true });
+                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: cmp_ty, no_overflow_proven: true, span: arm.span });
                             let arm_bb = self.new_block();
                             let next_bb = if ai + 1 < arms.len() { self.new_block() } else { merge_bb };
                             self.terminate(MirTerm::Branch { cond: eq_r, then_bb: arm_bb, else_bb: next_bb });
@@ -2780,7 +2804,7 @@ impl<'a> FnLower<'a> {
                     return rhs;
                 }
                 let dst = self.alloc_vreg(MirType::Prim(*p), None);
-                self.emit(MirInst::Binary { dst, op: bop, lhs, rhs, ty: *p, no_overflow_proven: false });
+                self.emit(MirInst::Binary { dst, op: bop, lhs, rhs, ty: *p, no_overflow_proven: false, span: sp });
                 dst
             }
             MirType::Simd(st) => {
@@ -3192,6 +3216,7 @@ impl<'a> FnLower<'a> {
                     UnaryOp::Neg => p.is_signed() || p.is_float(),
                     UnaryOp::Not => p == PrimType::Bool,
                     UnaryOp::BitNot => p.is_int(),
+                    UnaryOp::Sqrt => p.is_float(),
                 };
                 if !valid {
                     self.errs.push(Diagnostic::err(
@@ -3201,7 +3226,7 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let dst = self.alloc_vreg(MirType::Prim(p), None);
-                self.emit(MirInst::Unary { dst, op: *op, src: sr, ty: p });
+                self.emit(MirInst::Unary { dst, op: *op, src: sr, ty: p, span: sp });
                 dst
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -3262,12 +3287,15 @@ impl<'a> FnLower<'a> {
                             BinOp::Lt => SimdOp::CmpLt,
                             BinOp::Le => SimdOp::CmpLe,
                             BinOp::Eq => SimdOp::CmpEq,
+                            BinOp::Gt => SimdOp::CmpGt,
+                            BinOp::Ge => SimdOp::CmpGe,
+                            BinOp::Ne => SimdOp::CmpNe,
                             other => {
                                 self.errs.push(Diagnostic::err("E_SIMD_UNSUPPORTED_OP", format!("unsupported SIMD binary op {:?}", other), sp));
                                 SimdOp::Add
                             }
                         };
-                        let dst_ty = if matches!(sop, SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq) {
+                        let dst_ty = if matches!(sop, SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe) {
                             MirType::Prim(PrimType::U64)
                         } else {
                             MirType::Simd(st)
@@ -3277,17 +3305,31 @@ impl<'a> FnLower<'a> {
                         dst
                     }
                     MirType::Enum(ref ename) if matches!(op, BinOp::Eq | BinOp::Ne) => {
-                        // v0.10 (M2): Only unit enums (`max_payload_slots == 0`) support scalar tag `==`/`!=`.
+                        // v0.11 (#28): Unit enums compare tag directly; payload enums allow `==`/`!=`
+                        // iff at least one operand is a unit variant (comparing only the tag via AggregateGet(0)
+                        // so both RefEval and native x86 agree bit-for-bit!).
                         let has_payload = self.enum_layouts.get(ename).map_or(false, |el| el.max_payload_slots > 0);
-                        if has_payload {
-                            self.errs.push(Diagnostic::err(
-                                "E_BINOP_INVALID_TYPE",
-                                format!("equality {:?} is not supported on payload enum '{}'; use `match` instead", op, ename),
-                                sp,
-                            ));
-                        }
                         let dst = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                        self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: PrimType::U32, no_overflow_proven: true });
+                        if has_payload {
+                            let lhs_unit = self.is_unit_enum_variant_expr(*lhs, ename);
+                            let rhs_unit = self.is_unit_enum_variant_expr(*rhs, ename);
+                            if !lhs_unit && !rhs_unit {
+                                self.errs.push(Diagnostic::err(
+                                    "E_BINOP_INVALID_TYPE",
+                                    format!("equality {:?} is not supported on payload enum '{}' unless one side is a unit variant; use `match` instead", op, ename),
+                                    sp,
+                                ));
+                                self.emit(MirInst::ConstBool { dst, val: false });
+                            } else {
+                                let ltag = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                                let rtag = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                                self.emit(MirInst::AggregateGet { dst: ltag, agg: lr, field_idx: 0, ty: MirType::Prim(PrimType::U32) });
+                                self.emit(MirInst::AggregateGet { dst: rtag, agg: rr, field_idx: 0, ty: MirType::Prim(PrimType::U32) });
+                                self.emit(MirInst::Binary { dst, op, lhs: ltag, rhs: rtag, ty: PrimType::U32, no_overflow_proven: true, span: sp });
+                            }
+                        } else {
+                            self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: PrimType::U32, no_overflow_proven: true, span: sp });
+                        }
                         dst
                     }
                     MirType::Prim(p) => {
@@ -3331,7 +3373,7 @@ impl<'a> FnLower<'a> {
                         let dst_p = if is_cmp || matches!(op, BinOp::And | BinOp::Or) { PrimType::Bool } else { p };
                         let dst = self.alloc_vreg(MirType::Prim(dst_p), None);
                         let wrap = matches!(op, BinOp::AddWrap | BinOp::SubWrap | BinOp::MulWrap);
-                        self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: p, no_overflow_proven: wrap });
+                        self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: p, no_overflow_proven: wrap, span: sp });
                         dst
                     }
                     other => {
@@ -3380,7 +3422,7 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let dst = self.alloc_vreg(MirType::Prim(to), None);
-                self.emit(MirInst::Cast { dst, src: sr, from, to });
+                self.emit(MirInst::Cast { dst, src: sr, from, to, span: sp });
                 dst
             }
             ExprKind::Field { base, field } => {
@@ -3802,6 +3844,21 @@ impl<'a> FnLower<'a> {
                 };
                 let dst = self.alloc_vreg(MirType::Simd(st), None);
                 self.emit(MirInst::SimdUnary { dst, op: SimdOp::Sqrt, src: a, ty: st });
+                return dst;
+            }
+            "intrinsic::sqrt_f32" | "intrinsic::sqrt_f64" if args.len() == 1 => {
+                let pt = if callee == "intrinsic::sqrt_f32" { PrimType::F32 } else { PrimType::F64 };
+                let a = self.lower_expr(args[0], Some(&MirType::Prim(pt)));
+                if self.vreg_types[a as usize] != MirType::Prim(pt) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires {:?}", callee, pt), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(pt), None);
+                self.emit(MirInst::Unary { dst, op: UnaryOp::Sqrt, src: a, ty: pt, span: sp });
+                return dst;
+            }
+            "cpu::runtime_caps" if args.is_empty() => {
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::CpuCaps { dst });
                 return dst;
             }
             "simd::hsum" | "simd::hmax" if args.len() == 1 => {
@@ -5229,21 +5286,18 @@ impl<'a> FnLower<'a> {
         }
         dst.unwrap_or_else(|| self.alloc_vreg(MirType::Prim(PrimType::Void), None))
     }
-}
 
-fn contract_refs_inout_param(ce: &ContractExpr, params: &[MirParam]) -> Option<String> {
-    match ce {
-        ContractExpr::Var(s) | ContractExpr::Len(s) | ContractExpr::Field(s, _) | ContractExpr::FieldLen(s, _) => {
-            if params.iter().any(|p| p.is_inout && p.name == *s) {
-                Some(s.clone())
-            } else {
-                None
+    fn is_unit_enum_variant_expr(&self, eid: ExprId, expected_enum: &str) -> bool {
+        if let ExprKind::Ident(name) = &self.ast.expr(eid).kind {
+            if let Some((en, var)) = name.split_once("::") {
+                if enum_pat_matches_expected(en, expected_enum) {
+                    if let Some(el) = self.enum_layouts.get(expected_enum) {
+                        return el.variants.iter().any(|v| v.name == var && v.payload_tys.is_empty());
+                    }
+                }
             }
         }
-        ContractExpr::Bin(_, l, r) => {
-            contract_refs_inout_param(l, params).or_else(|| contract_refs_inout_param(r, params))
-        }
-        ContractExpr::Bool(_) | ContractExpr::Int(_) => None,
+        false
     }
 }
 

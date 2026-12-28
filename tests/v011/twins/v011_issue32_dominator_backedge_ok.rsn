@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v011::twins::v011_issue32_dominator_backedge_ok;
+
+fn safe_while_loop(buf: Slice<u64>) -> u64 effect(pure) {
+    let mut i: u64 = 0u64;
+    let mut acc: u64 = 0u64;
+    while i < buf.len {
+        acc = acc +% buf[i];
+        i = i +% 1u64;
+    }
+    return acc;
+}

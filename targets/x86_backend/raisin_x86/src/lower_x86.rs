@@ -48,6 +48,10 @@ pub struct CompiledModule {
     pub reloc_rodata: Vec<(usize, u32)>,
     /// v0.3: `.bss` RIP-relative disp32 relocation entries `(text_offset, bss_off)`
     pub reloc_bss: Vec<(usize, u32)>,
+    /// v0.11 (#9): Post-relaxation `(text_offset, file_id, line_1based)` tuples for DWARF v4 `.debug_line`.
+    pub line_entries: Vec<(usize, u32, u32)>,
+    /// v0.11 (#9): Source filenames indexed by `file_id` (populated by CLI from `SourceMap`).
+    pub source_files: Vec<String>,
 }
 
 /// True iff `ty` is passed/returned via internal aggregate stack memory (`Struct` or payload-bearing `Enum`).
@@ -153,11 +157,118 @@ pub fn compile_module_x86(module: &MirModule, cpu: CpuTarget, opt: OptLevel) -> 
     compile_module_x86_with_features(module, CpuFeatures::from_target(cpu), opt)
 }
 
+/// v0.11 (#7/BLAS): When compiling for a fixed non-dispatch target (`--cpu scalar|avx2|avx512`),
+/// fold `cpu::runtime_caps()` to `features.hw_bits()`, prune unreachable blocks in functions using it,
+/// and drop dead internal SIMD helper functions whose vector width exceeds `cpu` (so modules like
+/// `stdlib::blas` compile cleanly under ALL FOUR modes: `scalar`, `avx2`, `avx512`, and `dispatch`!).
+fn specialize_static_cpu_caps(module: &MirModule, features: CpuFeatures) -> Option<MirModule> {
+    if features.dispatch {
+        return None;
+    }
+    let has_caps = module.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, MirInst::CpuCaps { .. })))
+    });
+    if !has_caps {
+        return None;
+    }
+    let mut folded = module.clone();
+    let cap_val = features.hw_bits();
+    for f in &mut folded.funcs {
+        let mut touched = false;
+        for b in &mut f.blocks {
+            for inst in &mut b.insts {
+                if let MirInst::CpuCaps { dst } = *inst {
+                    *inst = MirInst::ConstInt { dst, ty: PrimType::U64, val: cap_val };
+                    touched = true;
+                }
+            }
+        }
+        if touched {
+            // Fold constant `(caps & bit) != 0` branches inside this function only.
+            let mut single = MirModule {
+                name: folded.name.clone(),
+                structs: folded.structs.clone(),
+                struct_layouts: folded.struct_layouts.clone(),
+                enums: folded.enums.clone(),
+                externs: folded.externs.clone(),
+                funcs: vec![f.clone()],
+                theorems: Vec::new(),
+                expect_err: None,
+                rodata: folded.rodata.clone(),
+            };
+            raisin_prove_opt::optimize_module(&mut single, OptLevel::O2);
+            let mut nf = single.funcs.pop().unwrap();
+            // Clear unreachable blocks via BFS from entry block 0 so dead calls aren't kept alive.
+            let nb = nf.blocks.len();
+            let mut reach = vec![false; nb];
+            let mut q = std::collections::VecDeque::new();
+            if nb > 0 {
+                reach[0] = true;
+                q.push_back(0usize);
+            }
+            while let Some(u) = q.pop_front() {
+                match nf.blocks[u].term {
+                    MirTerm::Goto(t) if (t as usize) < nb && !reach[t as usize] => {
+                        reach[t as usize] = true;
+                        q.push_back(t as usize);
+                    }
+                    MirTerm::Branch { then_bb, else_bb, .. } => {
+                        if (then_bb as usize) < nb && !reach[then_bb as usize] {
+                            reach[then_bb as usize] = true;
+                            q.push_back(then_bb as usize);
+                        }
+                        if (else_bb as usize) < nb && !reach[else_bb as usize] {
+                            reach[else_bb as usize] = true;
+                            q.push_back(else_bb as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (bi, b) in nf.blocks.iter_mut().enumerate() {
+                if !reach[bi] {
+                    b.insts.clear();
+                    b.term = MirTerm::Trap("dead_cpu_dispatch".into());
+                }
+            }
+            *f = nf;
+        }
+    }
+    let max_simd_bytes: u32 = match features.effective_target() {
+        CpuTarget::Scalar => 0,
+        CpuTarget::Avx2 => 32,
+        CpuTarget::Avx512 => 64,
+    };
+    let mut called: HashSet<String> = HashSet::new();
+    for f in &folded.funcs {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let MirInst::Call { callee, is_extern: false, .. } = inst {
+                    called.insert(callee.clone());
+                }
+            }
+        }
+    }
+    folded.funcs.retain(|f| {
+        if f.name == "main" || f.export_sym.is_some() || f.is_test || called.contains(&f.name) {
+            return true;
+        }
+        let fn_max_simd = f.vreg_types.iter().filter_map(|t| match t {
+            MirType::Simd(st) => Some(st.total_bytes()),
+            _ => None,
+        }).max().unwrap_or(0);
+        fn_max_simd <= max_simd_bytes
+    });
+    Some(folded)
+}
+
 pub fn compile_module_x86_with_features(
     module: &MirModule,
     features: CpuFeatures,
     opt: OptLevel,
 ) -> Result<CompiledModule, String> {
+    let specialized = specialize_static_cpu_caps(module, features);
+    let module = specialized.as_ref().unwrap_or(module);
     let cpu = features.effective_target();
     // Pack `.rodata` blobs 16-byte aligned with exact deterministic offsets
     let mut rodata = Vec::new();
@@ -271,13 +382,16 @@ pub fn compile_module_x86_with_features(
     let mut main_idx: Option<usize> = None;
     let mut main_sig_err: Option<String> = None;
     let mut main_returns_void = false;
+    let mut line_labels: Vec<(usize, u32, u32)> = Vec::new();
 
     for (fi, f) in module.funcs.iter().enumerate() {
         asm.align16_anchor();
         let lbl = fn_labels[&f.name];
         asm.bind_label(lbl);
 
-        let (used_avx, vectorized_loops) = lower_fn(&mut asm, f, module, &fn_map, &fn_labels, crypto_ro, cpu, features, opt)?;
+        let (used_avx, vectorized_loops) = lower_fn(
+            &mut asm, f, module, &fn_map, &fn_labels, crypto_ro, cpu, features, opt, &mut line_labels,
+        )?;
         let end_lbl = asm.new_label();
         asm.bind_label(end_lbl);
         fn_spans.push((lbl, end_lbl));
@@ -328,6 +442,18 @@ pub fn compile_module_x86_with_features(
         });
     }
 
+    let mut line_entries: Vec<(usize, u32, u32)> = Vec::with_capacity(line_labels.len());
+    for (ll, fid, line) in line_labels {
+        let off = lbl_offs[ll];
+        if let Some(last) = line_entries.last_mut() {
+            if last.0 == off {
+                *last = (off, fid, line);
+                continue;
+            }
+        }
+        line_entries.push((off, fid, line));
+    }
+
     Ok(CompiledModule {
         code: asm.code,
         rodata,
@@ -339,6 +465,8 @@ pub fn compile_module_x86_with_features(
         reloc_calls: asm.reloc_calls,
         reloc_rodata: asm.reloc_rodata,
         reloc_bss: asm.reloc_bss,
+        line_entries,
+        source_files: Vec::new(),
     })
 }
 
@@ -890,22 +1018,27 @@ impl FnLayout {
         let mut hoisted_consts = vec![false; n];
         let mut hoisted_at_bb: HashMap<BlockId, Vec<(Reg, u64)>> = HashMap::new();
         for (pre_bb, _, dst, val) in &licm_cands {
+            // v0.11 (#47): Never hoist into a block skipped by CMOV, absorbed as a CMOV chain head, or an inverted latch!
+            if cmov_skip.contains(pre_bb) || cmov_chains.contains_key(pre_bb) || inv_by_latch.contains_key(pre_bb) {
+                continue;
+            }
             if let Some(r) = reg_map[*dst as usize] {
                 hoisted_consts[*dst as usize] = true;
                 hoisted_at_bb.entry(*pre_bb).or_default().push((r, *val));
             }
         }
 
-        // v0.10 (P-02): Sparse stack-slot allocation AFTER register allocation!
-        // Skip stack slots for register-allocated / const_imm / hoisted scalar Prim & unit-Enum VRegs
-        // (shrinking frames & unlocking compact 4B `disp8` encodings across every function!).
+        // v0.10 (P-02) + v0.11 (X86-013): Sparse stack-slot allocation AFTER register allocation!
+        // Skip stack slots for register-allocated / const_imm / hoisted scalar & SIMD VRegs!
         for (i, ty) in f.vreg_types.iter().enumerate() {
             let vr = i as VReg;
             match ty {
                 MirType::Simd(_) => {
-                    cur = (cur + 63) & !63;
-                    cur += 64;
-                    slot_off[i] = -cur;
+                    if needs_stack_home[i] || xmm_map[i].is_none() {
+                        cur = (cur + 63) & !63;
+                        cur += 64;
+                        slot_off[i] = -cur;
+                    }
                 }
                 MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
                     cur = (cur + 7) & !7;
@@ -1013,6 +1146,31 @@ impl FnLayout {
         }
     }
 
+    #[inline]
+    fn read_vec(&self, asm: &mut X86Asm, vr: VReg, use_zmm: bool, scratch: u8) -> u8 {
+        if let Some(x) = self.xmm_map[vr as usize] {
+            x
+        } else {
+            if use_zmm {
+                asm.vmovups_load_disp_zmm(scratch, Reg::Rbp, self.slot_off[vr as usize]);
+            } else {
+                asm.vmovups_load_disp_ymm(scratch, Reg::Rbp, self.slot_off[vr as usize]);
+            }
+            scratch
+        }
+    }
+
+    #[inline]
+    fn write_vec(&self, asm: &mut X86Asm, vr: VReg, use_zmm: bool, src: u8) {
+        if let Some(x) = self.xmm_map[vr as usize] {
+            if use_zmm { asm.vmovaps_rr_zmm(x, src); } else { asm.vmovaps_rr_ymm(x, src); }
+        } else if use_zmm {
+            asm.vmovups_store_disp_zmm(Reg::Rbp, self.slot_off[vr as usize], src);
+        } else {
+            asm.vmovups_store_disp_ymm(Reg::Rbp, self.slot_off[vr as usize], src);
+        }
+    }
+
     /// Safe signed-32-bit immediate check per 63a #2 (for unsigned 64-bit ops, require `<= i32::MAX`!).
     #[inline]
     fn safe_imm32(&self, vr: VReg, ty: PrimType) -> Option<i32> {
@@ -1101,6 +1259,32 @@ fn emit_parallel_xmm_moves(asm: &mut X86Asm, moves: &[(u8, u8)]) {
     }
 }
 
+fn inst_source_span(inst: &MirInst) -> Option<Span> {
+    let sp = match inst {
+        MirInst::Unary { span, .. }
+        | MirInst::Binary { span, .. }
+        | MirInst::Cast { span, .. }
+        | MirInst::Load { span, .. }
+        | MirInst::Store { span, .. }
+        | MirInst::SimdLoad { span, .. }
+        | MirInst::SimdStore { span, .. }
+        | MirInst::SubSlice { span, .. }
+        | MirInst::Call { span, .. }
+        | MirInst::OsCall { span, .. }
+        | MirInst::ByteLoadLe { span, .. }
+        | MirInst::ByteStoreLe { span, .. }
+        | MirInst::ByteLoadBe { span, .. }
+        | MirInst::ByteStoreBe { span, .. }
+        | MirInst::MemCopy { span, .. }
+        | MirInst::SimdEqMaskU8 { span, .. }
+        | MirInst::ArenaReset { span, .. }
+        | MirInst::ArenaDestroy { span, .. } => *span,
+        _ => return None,
+    };
+    if sp.line > 0 { Some(sp) } else { None }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_fn(
     asm: &mut X86Asm,
     f: &MirFn,
@@ -1111,6 +1295,7 @@ fn lower_fn(
     cpu: CpuTarget,
     features: CpuFeatures,
     opt: OptLevel,
+    line_labels: &mut Vec<(usize, u32, u32)>,
 ) -> Result<(bool, usize), String> {
     // Detect specialized vector loops (Auto-SoA AVX-512/AVX2) AND 3-way hardware CRC32C loops (O3 only!)
     let mut vec_loop_headers: HashMap<BlockId, VecLoopInfo> = HashMap::new();
@@ -1355,10 +1540,15 @@ fn lower_fn(
     let epilogue_lbl = asm.new_label();
 
     // Helper: thread through empty unconditional Goto trampolines
+    // v0.11 (#47): NEVER thread past a block that holds LICM-hoisted constants (`hoisted_at_bb`)!
     let thread_target = |mut t: BlockId| -> BlockId {
         for _ in 0..16 {
             if let Some(tb) = f.blocks.get(t as usize) {
-                if tb.insts.is_empty() && !inv_by_preheader.contains_key(&t) && !inv_by_latch.contains_key(&t) {
+                if tb.insts.is_empty()
+                    && !inv_by_preheader.contains_key(&t)
+                    && !inv_by_latch.contains_key(&t)
+                    && !hoisted_at_bb.contains_key(&t)
+                {
                     if let MirTerm::Goto(next) = tb.term {
                         if next != t { t = next; continue; }
                     }
@@ -1510,6 +1700,19 @@ fn lower_fn(
             MirTerm::Return(Some(r)) if (r as usize) < vreg_uses_all.len() => vreg_uses_all[r as usize] += 1,
             _ => {}
         }
+    }
+
+    let mut last_recorded_line: Option<(u32, u32)> = None;
+    let mut record_line = |asm: &mut X86Asm, sp: Span| {
+        if sp.line > 0 && last_recorded_line != Some((sp.file_id, sp.line)) {
+            let ll = asm.new_label();
+            asm.bind_label(ll);
+            line_labels.push((ll, sp.file_id, sp.line));
+            last_recorded_line = Some((sp.file_id, sp.line));
+        }
+    };
+    if f.span.line > 0 {
+        record_line(asm, f.span);
     }
 
     for (ord_idx, &bid) in block_order.iter().enumerate() {
@@ -1767,10 +1970,10 @@ fn lower_fn(
                     }
                 }
             }
-            // In-place `Binary(dst=t); Copy(dst=x, src=t)` peephole for non-CMOV blocks
+            // In-place `Binary(dst=t); Copy(dst=x, src=t)` & SIMD accumulator-copy peepholes for non-CMOV blocks
             if n_non >= 2 {
                 if let (
-                    MirInst::Binary { dst: t, op, lhs, rhs, ty, no_overflow_proven },
+                    MirInst::Binary { dst: t, op, lhs, rhs, ty, no_overflow_proven, span },
                     MirInst::Copy { dst: x, src, .. },
                 ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
                     if *src == *t
@@ -1783,14 +1986,96 @@ fn lower_fn(
                         let is_comm = matches!(op, BinOp::Add | BinOp::AddWrap | BinOp::Mul | BinOp::MulWrap | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
                         let (fl, fr) = if *rhs == *x && is_comm { (*rhs, *lhs) } else { (*lhs, *rhs) };
                         if fr != *x {
+                            record_line(asm, *span);
                             let fused_inst = MirInst::Binary {
                                 dst: *x, op: *op, lhs: fl, rhs: fr, ty: *ty,
                                 no_overflow_proven: *no_overflow_proven,
+                                span: *span,
                             };
                             lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
                             ii = next_ops_idx[1] + 1;
                             continue;
                         }
+                    }
+                }
+                if let (
+                    MirInst::SimdFma { dst: t, a, b, c, ty },
+                    MirInst::Copy { dst: x, src, .. },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                    if *src == *t
+                        && *t != *x
+                        && vreg_uses_all[*t as usize] == 1
+                        && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
+                    {
+                        let fused_inst = MirInst::SimdFma { dst: *x, a: *a, b: *b, c: *c, ty: *ty };
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        ii = next_ops_idx[1] + 1;
+                        continue;
+                    }
+                }
+                if let (
+                    MirInst::SimdBin { dst: t, op, lhs, rhs, ty },
+                    MirInst::Copy { dst: x, src, .. },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                    if *src == *t
+                        && *t != *x
+                        && !matches!(op, SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe)
+                        && vreg_uses_all[*t as usize] == 1
+                        && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
+                    {
+                        let fused_inst = MirInst::SimdBin { dst: *x, op: *op, lhs: *lhs, rhs: *rhs, ty: *ty };
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        ii = next_ops_idx[1] + 1;
+                        continue;
+                    }
+                }
+                if let (
+                    MirInst::SimdLoad { dst: t, base, index, col, ty, bounds, align, alias, span },
+                    MirInst::Copy { dst: x, src, .. },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                    if *src == *t
+                        && *t != *x
+                        && vreg_uses_all[*t as usize] == 1
+                        && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
+                    {
+                        record_line(asm, *span);
+                        let fused_inst = MirInst::SimdLoad {
+                            dst: *x, base: *base, index: *index, col: *col, ty: *ty,
+                            bounds: *bounds, align: *align, alias: *alias, span: *span,
+                        };
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        ii = next_ops_idx[1] + 1;
+                        continue;
+                    }
+                }
+                if let (
+                    MirInst::SimdBroadcast { dst: t, scalar, ty },
+                    MirInst::Copy { dst: x, src, .. },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                    if *src == *t
+                        && *t != *x
+                        && vreg_uses_all[*t as usize] == 1
+                        && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
+                    {
+                        let fused_inst = MirInst::SimdBroadcast { dst: *x, scalar: *scalar, ty: *ty };
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        ii = next_ops_idx[1] + 1;
+                        continue;
+                    }
+                }
+                if let (
+                    MirInst::SimdUnary { dst: t, op, src: u_src, ty },
+                    MirInst::Copy { dst: x, src, .. },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                    if *src == *t
+                        && *t != *x
+                        && vreg_uses_all[*t as usize] == 1
+                        && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
+                    {
+                        let fused_inst = MirInst::SimdUnary { dst: *x, op: *op, src: *u_src, ty: *ty };
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        ii = next_ops_idx[1] + 1;
+                        continue;
                     }
                 }
                 if let (
@@ -1811,6 +2096,9 @@ fn lower_fn(
                         continue;
                     }
                 }
+            }
+            if let Some(sp) = inst_source_span(&blk.insts[ii]) {
+                record_line(asm, sp);
             }
             lower_inst(asm, &blk.insts[ii], f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             ii += 1;
@@ -1993,12 +2281,12 @@ fn load_base_ptr(asm: &mut X86Asm, layout: &FnLayout, base: VReg, col: Option<u3
     scratch
 }
 
-fn simd_use_zmm(cpu: CpuTarget, st: SimdType, op_name: &str) -> Result<bool, String> {
-    match (cpu, st.total_bytes()) {
-        (CpuTarget::Avx512, 64) => Ok(true),
-        (CpuTarget::Avx512 | CpuTarget::Avx2, 32) => Ok(false),
-        (CpuTarget::Scalar, _) => Err(format!("F17: {} unsupported on Scalar target", op_name)),
-        (_, b) => Err(format!("F16: {} width {}B unsupported on {:?}", op_name, b, cpu)),
+fn simd_use_zmm(cpu: CpuTarget, features: CpuFeatures, st: SimdType, op_name: &str) -> Result<bool, String> {
+    match (cpu, features.dispatch, st.total_bytes()) {
+        (CpuTarget::Avx512, _, 64) | (_, true, 64) => Ok(true),
+        (CpuTarget::Avx512 | CpuTarget::Avx2, _, 32) | (_, true, 32) => Ok(false),
+        (CpuTarget::Scalar, false, _) => Err(format!("F17: {} unsupported on Scalar target", op_name)),
+        (_, _, b) => Err(format!("F16: {} width {}B unsupported on {:?}", op_name, b, cpu)),
     }
 }
 
@@ -2051,15 +2339,10 @@ fn lower_inst(
         MirInst::Copy { dst, src, ty } => {
             match ty {
                 MirType::Simd(st) => {
-                    let use_zmm = simd_use_zmm(cpu, *st, "Simd Copy")?;
+                    let use_zmm = simd_use_zmm(cpu, features, *st, "Simd Copy")?;
                     *used_avx = true;
-                    if use_zmm {
-                        asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                        asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
-                    } else {
-                        asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                        asm.vmovups_store_disp_ymm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
-                    }
+                    let rsrc = layout.read_vec(asm, *src, use_zmm, 0);
+                    layout.write_vec(asm, *dst, use_zmm, rsrc);
                 }
                 MirType::Prim(PrimType::F32) | MirType::Prim(PrimType::F64) => {
                     let is_f64 = *ty == MirType::Prim(PrimType::F64);
@@ -2084,10 +2367,18 @@ fn lower_inst(
                 }
             }
         }
-        MirInst::Unary { dst, op, src, ty } => {
+        MirInst::Unary { dst, op, src, ty, .. } => {
             if matches!(ty, PrimType::F32 | PrimType::F64) {
                 let is_f64 = *ty == PrimType::F64;
                 let sx = layout.read_xmm(asm, *src, is_f64, 0);
+                if *op == UnaryOp::Sqrt {
+                    let tx = layout.xmm_map[*dst as usize].unwrap_or(0);
+                    if is_f64 { asm.sqrtsd(tx, sx); } else { asm.sqrtss(tx, sx); }
+                    if layout.xmm_map[*dst as usize].is_none() {
+                        layout.write_xmm(asm, *dst, is_f64, tx);
+                    }
+                    return Ok(());
+                }
                 if is_f64 {
                     asm.movq_r_x(Reg::Rax, sx);
                     asm.mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000);
@@ -2114,6 +2405,7 @@ fn lower_inst(
                     if *ty == PrimType::U8 { asm.and_ri32(Reg::Rax, 0xFF); }
                 }
                 (UnaryOp::Not, _) => { asm.cmp_ri32(Reg::Rax, 0); asm.setcc(Cond::E, Reg::Rax); }
+                (UnaryOp::Sqrt, _) => return Err(format!("F06: UnaryOp::Sqrt requires F32/F64, got {:?}", ty)),
             }
             layout.write_gpr(asm, *dst, Reg::Rax);
         }
@@ -2284,7 +2576,7 @@ fn lower_inst(
             if *ty == PrimType::U8 { asm.and_ri32(target, 0xFF); }
             layout.write_gpr(asm, *dst, target);
         }
-        MirInst::Cast { dst, src, from, to } => {
+        MirInst::Cast { dst, src, from, to, .. } => {
             // R3-5 + P0-4/F03: Validate primitive endpoints AND exact scalar conversion lowering!
             if *from == PrimType::Void || *to == PrimType::Void
                 || f.vreg_types[*src as usize] != MirType::Prim(*from)
@@ -2529,8 +2821,8 @@ fn lower_inst(
             asm.mov_store_sib(breg, ireg, eb as u8, vreg, eb);
         }
         MirInst::SimdBroadcast { dst, scalar, ty } => {
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdBroadcast")?;
-            if ty.elem != PrimType::F32 {
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdBroadcast")?;
+            if !matches!(ty.elem, PrimType::F32 | PrimType::F64) {
                 return Err(format!("F17: unsupported SimdBroadcast ({:?}, {:?})", cpu, ty));
             }
             if f.vreg_types[*scalar as usize] != MirType::Prim(ty.elem) || f.vreg_types[*dst as usize] != MirType::Simd(*ty) {
@@ -2540,13 +2832,17 @@ fn lower_inst(
                 return Err(format!("P0-3/F06: SimdBroadcast scalar v{} was elided as integer const_imm", scalar));
             }
             *used_avx = true;
-            let sx = layout.read_xmm(asm, *scalar, false, 0);
-            if use_zmm {
-                asm.vbroadcastss_zmm(0, sx);
-                asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
-            } else {
-                asm.vbroadcastss_ymm(0, sx);
-                asm.vmovups_store_disp_ymm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+            let is_f64 = ty.elem == PrimType::F64;
+            let sx = layout.read_xmm(asm, *scalar, is_f64, 0);
+            let target = layout.xmm_map[*dst as usize].unwrap_or(0);
+            match (use_zmm, is_f64) {
+                (true, false) => asm.vbroadcastss_zmm(target, sx),
+                (true, true) => asm.vbroadcastsd_zmm(target, sx),
+                (false, false) => asm.vbroadcastss_ymm(target, sx),
+                (false, true) => asm.vbroadcastsd_ymm(target, sx),
+            }
+            if layout.xmm_map[*dst as usize].is_none() {
+                layout.write_vec(asm, *dst, use_zmm, target);
             }
         }
         MirInst::SimdLoad { dst, base, index, col, ty, bounds, align, .. } => {
@@ -2558,7 +2854,7 @@ fn lower_inst(
                 return Err(format!("P0-3/F06: SimdLoad index must be U64, got {:?}", f.vreg_types[*index as usize]));
             }
             let scale = ty.elem.byte_size() as u8;
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdLoad")?;
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdLoad")?;
             let breg = load_base_ptr(asm, layout, *base, *col, Reg::Rax);
             let ireg = layout.read_gpr(asm, *index, Reg::Rcx);
             if *bounds == BoundsProof::RuntimeChecked {
@@ -2576,12 +2872,14 @@ fn lower_inst(
                 asm.ud2();
                 asm.bind_label(ok);
             }
+            let target = layout.xmm_map[*dst as usize].unwrap_or(0);
             if use_zmm {
-                asm.vmov_load_sib_scale_zmm(0, breg, ireg, scale, 0, *align == AlignProof::Aligned64, 0, false)?;
-                asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+                asm.vmov_load_sib_scale_zmm(target, breg, ireg, scale, 0, *align == AlignProof::Aligned64, 0, false)?;
             } else {
-                asm.vmov_load_sib_scale_ymm(0, breg, ireg, scale, 0)?;
-                asm.vmovups_store_disp_ymm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+                asm.vmov_load_sib_scale_ymm(target, breg, ireg, scale, 0)?;
+            }
+            if layout.xmm_map[*dst as usize].is_none() {
+                layout.write_vec(asm, *dst, use_zmm, target);
             }
         }
         MirInst::SimdStore { base, index, val, col, ty, bounds, align, .. } => {
@@ -2593,7 +2891,7 @@ fn lower_inst(
                 return Err(format!("P0-3/F06: SimdStore index must be U64, got {:?}", f.vreg_types[*index as usize]));
             }
             let scale = ty.elem.byte_size() as u8;
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdStore")?;
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdStore")?;
             let breg = load_base_ptr(asm, layout, *base, *col, Reg::Rax);
             let ireg = layout.read_gpr(asm, *index, Reg::Rcx);
             if *bounds == BoundsProof::RuntimeChecked {
@@ -2611,70 +2909,110 @@ fn lower_inst(
                 asm.ud2();
                 asm.bind_label(ok);
             }
+            let rv = layout.read_vec(asm, *val, use_zmm, 0);
             if use_zmm {
-                asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*val as usize]);
-                asm.vmov_store_sib_scale_zmm(breg, ireg, scale, 0, 0, *align == AlignProof::Aligned64, 0)?;
+                asm.vmov_store_sib_scale_zmm(breg, ireg, scale, 0, rv, *align == AlignProof::Aligned64, 0)?;
             } else {
-                asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*val as usize]);
-                asm.vmov_store_sib_scale_ymm(breg, ireg, scale, 0, 0)?;
+                asm.vmov_store_sib_scale_ymm(breg, ireg, scale, 0, rv)?;
             }
         }
         MirInst::SimdBin { dst, op, lhs, rhs, ty } => {
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdBin")?;
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdBin")?;
             if f.vreg_types[*lhs as usize] != MirType::Simd(*ty) || f.vreg_types[*rhs as usize] != MirType::Simd(*ty) {
                 return Err(format!("F06: SimdBin operand types must match {:?}, got {:?} and {:?}", ty, f.vreg_types[*lhs as usize], f.vreg_types[*rhs as usize]));
             }
             *used_avx = true;
-            if use_zmm {
-                asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*lhs as usize]);
-                asm.vmovups_load_disp_zmm(1, Reg::Rbp, layout.slot_off[*rhs as usize]);
-                match (ty.elem, op) {
-                    (PrimType::F32, SimdOp::Add) => asm.vps_bin_zmm(0x58, 0, 0, 1),
-                    (PrimType::F32, SimdOp::Sub) => asm.vps_bin_zmm(0x5C, 0, 0, 1),
-                    (PrimType::F32, SimdOp::Mul) => asm.vps_bin_zmm(0x59, 0, 0, 1),
-                    (PrimType::F32, SimdOp::Div) => asm.vps_bin_zmm(0x5E, 0, 0, 1),
-                    (PrimType::F32, SimdOp::FastMin) => asm.vps_bin_zmm(0x5D, 0, 0, 1),
-                    (PrimType::F32, SimdOp::FastMax) => asm.vps_bin_zmm(0x5F, 0, 0, 1),
-                    (PrimType::F32, SimdOp::CmpLt) | (PrimType::F32, SimdOp::CmpLe) | (PrimType::F32, SimdOp::CmpEq) => {
-                        let imm = match op { SimdOp::CmpLt => 1, SimdOp::CmpLe => 2, _ => 0 };
-                        asm.vcmpps_k_zmm(1, 0, 1, imm);
-                        asm.kmovw_rk(Reg::Rax, 1);
-                        layout.write_gpr(asm, *dst, Reg::Rax);
-                        return Ok(());
+            let rl = layout.read_vec(asm, *lhs, use_zmm, 0);
+            let rr = layout.read_vec(asm, *rhs, use_zmm, 1);
+            // v0.11 (#37): Ordered IEEE-754 SIMD compares on BOTH AVX-512 (opmask) & AVX2 (`vcmpps`/`vcmppd` + `vmovmsk*`)!
+            if matches!(op, SimdOp::CmpEq | SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpNe | SimdOp::CmpGt | SimdOp::CmpGe) {
+                let imm = match op {
+                    SimdOp::CmpEq => 0x00,
+                    SimdOp::CmpLt => 0x01,
+                    SimdOp::CmpLe => 0x02,
+                    SimdOp::CmpNe => 0x04,
+                    SimdOp::CmpGe => 0x0D,
+                    SimdOp::CmpGt => 0x0E,
+                    _ => unreachable!(),
+                };
+                let target_gpr = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
+                match (use_zmm, ty.elem) {
+                    (true, PrimType::F32) => {
+                        asm.vcmpps_k_zmm(1, rl, rr, imm);
+                        asm.kmovw_rk(target_gpr, 1);
                     }
-                    (PrimType::I32 | PrimType::U32, SimdOp::Add) => asm.vpi32_bin_zmm(0xFE, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::Sub) => asm.vpi32_bin_zmm(0xFA, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::Mul) => asm.vpmulld_zmm(0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::BitAnd) => asm.vpi32_bin_zmm(0xDB, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::BitOr) => asm.vpi32_bin_zmm(0xEB, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::BitXor) => asm.vpi32_bin_zmm(0xEF, 0, 0, 1),
+                    (true, PrimType::F64) => {
+                        asm.vcmppd_k_zmm(1, rl, rr, imm);
+                        asm.kmovw_rk(target_gpr, 1);
+                    }
+                    (false, PrimType::F32) => {
+                        asm.vcmpps_ymm(2, rl, rr, imm);
+                        asm.vmovmskps_ymm(target_gpr, 2);
+                    }
+                    (false, PrimType::F64) => {
+                        asm.vcmppd_ymm(2, rl, rr, imm);
+                        asm.vmovmskpd_ymm(target_gpr, 2);
+                    }
+                    (z, elem) => return Err(format!("F17: unsupported SIMD compare (zmm={}, {:?}, {:?})", z, elem, op)),
+                }
+                if layout.reg_map[*dst as usize].is_none() {
+                    layout.write_gpr(asm, *dst, target_gpr);
+                }
+                return Ok(());
+            }
+            let target = layout.xmm_map[*dst as usize].unwrap_or(0);
+            if use_zmm {
+                match (ty.elem, op) {
+                    (PrimType::F32, SimdOp::Add) => asm.vps_bin_zmm(0x58, target, rl, rr),
+                    (PrimType::F32, SimdOp::Sub) => asm.vps_bin_zmm(0x5C, target, rl, rr),
+                    (PrimType::F32, SimdOp::Mul) => asm.vps_bin_zmm(0x59, target, rl, rr),
+                    (PrimType::F32, SimdOp::Div) => asm.vps_bin_zmm(0x5E, target, rl, rr),
+                    (PrimType::F32, SimdOp::FastMin) => asm.vps_bin_zmm(0x5D, target, rl, rr),
+                    (PrimType::F32, SimdOp::FastMax) => asm.vps_bin_zmm(0x5F, target, rl, rr),
+                    (PrimType::F64, SimdOp::Add) => asm.vpd_bin_zmm(0x58, target, rl, rr),
+                    (PrimType::F64, SimdOp::Sub) => asm.vpd_bin_zmm(0x5C, target, rl, rr),
+                    (PrimType::F64, SimdOp::Mul) => asm.vpd_bin_zmm(0x59, target, rl, rr),
+                    (PrimType::F64, SimdOp::Div) => asm.vpd_bin_zmm(0x5E, target, rl, rr),
+                    (PrimType::F64, SimdOp::FastMin) => asm.vpd_bin_zmm(0x5D, target, rl, rr),
+                    (PrimType::F64, SimdOp::FastMax) => asm.vpd_bin_zmm(0x5F, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::Add) => asm.vpi32_bin_zmm(0xFE, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::Sub) => asm.vpi32_bin_zmm(0xFA, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::Mul) => asm.vpmulld_zmm(target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::BitAnd) => asm.vpi32_bin_zmm(0xDB, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::BitOr) => asm.vpi32_bin_zmm(0xEB, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::BitXor) => asm.vpi32_bin_zmm(0xEF, target, rl, rr),
                     (elem, bad_op) => return Err(format!("F17: unsupported AVX-512 SimdBin ({:?}, {:?})", elem, bad_op)),
                 }
-                asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
             } else {
-                asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*lhs as usize]);
-                asm.vmovups_load_disp_ymm(1, Reg::Rbp, layout.slot_off[*rhs as usize]);
                 match (ty.elem, op) {
-                    (PrimType::F32, SimdOp::Add) => asm.vps_bin_ymm(0x58, 0, 0, 1),
-                    (PrimType::F32, SimdOp::Sub) => asm.vps_bin_ymm(0x5C, 0, 0, 1),
-                    (PrimType::F32, SimdOp::Mul) => asm.vps_bin_ymm(0x59, 0, 0, 1),
-                    (PrimType::F32, SimdOp::Div) => asm.vps_bin_ymm(0x5E, 0, 0, 1),
-                    (PrimType::F32, SimdOp::FastMin) => asm.vps_bin_ymm(0x5D, 0, 0, 1),
-                    (PrimType::F32, SimdOp::FastMax) => asm.vps_bin_ymm(0x5F, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::Add) => asm.vpi32_bin_ymm(0xFE, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::Sub) => asm.vpi32_bin_ymm(0xFA, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::Mul) => asm.vpmulld_ymm(0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::BitAnd) => asm.vpi32_bin_ymm(0xDB, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::BitOr) => asm.vpi32_bin_ymm(0xEB, 0, 0, 1),
-                    (PrimType::I32 | PrimType::U32, SimdOp::BitXor) => asm.vpi32_bin_ymm(0xEF, 0, 0, 1),
+                    (PrimType::F32, SimdOp::Add) => asm.vps_bin_ymm(0x58, target, rl, rr),
+                    (PrimType::F32, SimdOp::Sub) => asm.vps_bin_ymm(0x5C, target, rl, rr),
+                    (PrimType::F32, SimdOp::Mul) => asm.vps_bin_ymm(0x59, target, rl, rr),
+                    (PrimType::F32, SimdOp::Div) => asm.vps_bin_ymm(0x5E, target, rl, rr),
+                    (PrimType::F32, SimdOp::FastMin) => asm.vps_bin_ymm(0x5D, target, rl, rr),
+                    (PrimType::F32, SimdOp::FastMax) => asm.vps_bin_ymm(0x5F, target, rl, rr),
+                    (PrimType::F64, SimdOp::Add) => asm.vpd_bin_ymm(0x58, target, rl, rr),
+                    (PrimType::F64, SimdOp::Sub) => asm.vpd_bin_ymm(0x5C, target, rl, rr),
+                    (PrimType::F64, SimdOp::Mul) => asm.vpd_bin_ymm(0x59, target, rl, rr),
+                    (PrimType::F64, SimdOp::Div) => asm.vpd_bin_ymm(0x5E, target, rl, rr),
+                    (PrimType::F64, SimdOp::FastMin) => asm.vpd_bin_ymm(0x5D, target, rl, rr),
+                    (PrimType::F64, SimdOp::FastMax) => asm.vpd_bin_ymm(0x5F, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::Add) => asm.vpi32_bin_ymm(0xFE, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::Sub) => asm.vpi32_bin_ymm(0xFA, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::Mul) => asm.vpmulld_ymm(target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::BitAnd) => asm.vpi32_bin_ymm(0xDB, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::BitOr) => asm.vpi32_bin_ymm(0xEB, target, rl, rr),
+                    (PrimType::I32 | PrimType::U32, SimdOp::BitXor) => asm.vpi32_bin_ymm(0xEF, target, rl, rr),
                     (elem, bad_op) => return Err(format!("F17: unsupported AVX2 SimdBin ({:?}, {:?})", elem, bad_op)),
                 }
-                asm.vmovups_store_disp_ymm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+            }
+            if layout.xmm_map[*dst as usize].is_none() {
+                layout.write_vec(asm, *dst, use_zmm, target);
             }
         }
         MirInst::SimdFma { dst, a, b, c, ty } => {
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdFma")?;
-            if ty.elem != PrimType::F32 {
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdFma")?;
+            if !matches!(ty.elem, PrimType::F32 | PrimType::F64) {
                 return Err(format!("F17: unsupported SimdFma ({:?}, {:?})", cpu, ty));
             }
             if f.vreg_types[*a as usize] != MirType::Simd(*ty)
@@ -2684,83 +3022,157 @@ fn lower_inst(
                 return Err(format!("F06: SimdFma operand types must match {:?}", ty));
             }
             *used_avx = true;
-            if use_zmm {
-                asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*c as usize]);
-                asm.vmovups_load_disp_zmm(1, Reg::Rbp, layout.slot_off[*a as usize]);
-                asm.vmovups_load_disp_zmm(2, Reg::Rbp, layout.slot_off[*b as usize]);
-                asm.vfmadd231ps_zmm(0, 1, 2);
-                asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
-            } else {
-                asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*c as usize]);
-                asm.vmovups_load_disp_ymm(1, Reg::Rbp, layout.slot_off[*a as usize]);
-                asm.vmovups_load_disp_ymm(2, Reg::Rbp, layout.slot_off[*b as usize]);
-                asm.vfmadd231ps_ymm(0, 1, 2);
-                asm.vmovups_store_disp_ymm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+            let ra = layout.read_vec(asm, *a, use_zmm, 1);
+            let rb = layout.read_vec(asm, *b, use_zmm, 2);
+            let rc = layout.read_vec(asm, *c, use_zmm, 0);
+            let dreg_opt = layout.xmm_map[*dst as usize];
+            let target = match dreg_opt {
+                Some(d) if d != ra && d != rb => d,
+                _ => 0,
+            };
+            if target != rc {
+                if use_zmm { asm.vmovaps_rr_zmm(target, rc); } else { asm.vmovaps_rr_ymm(target, rc); }
+            }
+            match (use_zmm, ty.elem) {
+                (true, PrimType::F32) => asm.vfmadd231ps_zmm(target, ra, rb),
+                (true, PrimType::F64) => asm.vfmadd231pd_zmm(target, ra, rb),
+                (false, PrimType::F32) => asm.vfmadd231ps_ymm(target, ra, rb),
+                (false, PrimType::F64) => asm.vfmadd231pd_ymm(target, ra, rb),
+                _ => unreachable!(),
+            }
+            if dreg_opt != Some(target) {
+                layout.write_vec(asm, *dst, use_zmm, target);
             }
         }
         MirInst::SimdUnary { dst, op: SimdOp::Sqrt, src, ty } => {
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdUnary")?;
-            if ty.elem != PrimType::F32 {
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdUnary")?;
+            if !matches!(ty.elem, PrimType::F32 | PrimType::F64) {
                 return Err(format!("F17: unsupported SimdUnary ({:?}, {:?})", cpu, ty));
             }
             if f.vreg_types[*src as usize] != MirType::Simd(*ty) {
                 return Err(format!("F06: SimdUnary operand type mismatch: expected {:?}, got {:?}", ty, f.vreg_types[*src as usize]));
             }
             *used_avx = true;
-            if use_zmm {
-                asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                asm.vsqrtps_zmm(0, 0);
-                asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
-            } else {
-                asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                asm.vsqrtps_ymm(0, 0);
-                asm.vmovups_store_disp_ymm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+            let rs = layout.read_vec(asm, *src, use_zmm, 0);
+            let target = layout.xmm_map[*dst as usize].unwrap_or(0);
+            match (use_zmm, ty.elem) {
+                (true, PrimType::F32) => asm.vsqrtps_zmm(target, rs),
+                (true, PrimType::F64) => asm.vsqrtpd_zmm(target, rs),
+                (false, PrimType::F32) => asm.vsqrtps_ymm(target, rs),
+                (false, PrimType::F64) => asm.vsqrtpd_ymm(target, rs),
+                _ => unreachable!(),
+            }
+            if layout.xmm_map[*dst as usize].is_none() {
+                layout.write_vec(asm, *dst, use_zmm, target);
             }
         }
         MirInst::SimdReduce { dst, op, src, ty } => {
-            let use_zmm = simd_use_zmm(cpu, *ty, "SimdReduce")?;
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdReduce")?;
             if f.vreg_types[*src as usize] != MirType::Simd(*ty) {
                 return Err(format!("F06: SimdReduce operand type mismatch: expected {:?}, got {:?}", ty, f.vreg_types[*src as usize]));
             }
             *used_avx = true;
+            let rs = layout.read_vec(asm, *src, use_zmm, 0);
+            let is_f64 = ty.elem == PrimType::F64;
             match (use_zmm, ty.elem, op) {
-                (true, PrimType::F32, SimdOp::HSum) => {
-                    asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                    asm.hsum_f32_zmm(1, 0, 2);
-                }
-                (true, PrimType::F32, SimdOp::HMax) => {
-                    asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                    asm.hmax_f32_zmm(1, 0, 2);
-                }
-                (false, PrimType::F32, SimdOp::HSum) => {
-                    asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                    asm.hsum_f32_ymm(1, 0, 2);
-                }
-                (false, PrimType::F32, SimdOp::HMax) => {
-                    asm.vmovups_load_disp_ymm(0, Reg::Rbp, layout.slot_off[*src as usize]);
-                    asm.hmax_f32_ymm(1, 0, 2);
-                }
+                (true, PrimType::F32, SimdOp::HSum) => asm.hsum_f32_zmm(1, rs, 2),
+                (true, PrimType::F32, SimdOp::HMax) => asm.hmax_f32_zmm(1, rs, 2),
+                (false, PrimType::F32, SimdOp::HSum) => asm.hsum_f32_ymm(1, rs, 2),
+                (false, PrimType::F32, SimdOp::HMax) => asm.hmax_f32_ymm(1, rs, 2),
+                (true, PrimType::F64, SimdOp::HSum) => asm.hsum_f64_zmm(1, rs, 2, 3),
+                (true, PrimType::F64, SimdOp::HMax) => asm.hmax_f64_zmm(1, rs, 2, 3),
+                (false, PrimType::F64, SimdOp::HSum) => asm.hsum_f64_ymm(1, rs, 2),
+                (false, PrimType::F64, SimdOp::HMax) => asm.hmax_f64_ymm(1, rs, 2),
                 _ => return Err(format!("F18: unsupported SimdReduce ({:?}, {:?}, {:?})", cpu, ty.elem, op)),
             }
-            layout.write_xmm(asm, *dst, false, 1);
+            layout.write_xmm(asm, *dst, is_f64, 1);
         }
         MirInst::SimdSelect { dst, mask, a, b, ty } => {
-            if cpu != CpuTarget::Avx512 {
-                return Err(format!("F18: SimdSelect requires AVX-512 opmasks (unsupported on {:?})", cpu));
-            }
-            if ty.total_bytes() != 64 || !matches!(ty.elem, PrimType::F32 | PrimType::I32 | PrimType::U32) || ty.lanes != 16 {
-                return Err(format!("F06: SimdSelect requires 16x32b AVX-512 shape (64B), got {:?}", ty));
-            }
+            let use_zmm = simd_use_zmm(cpu, features, *ty, "SimdSelect")?;
             if f.vreg_types[*a as usize] != MirType::Simd(*ty) || f.vreg_types[*b as usize] != MirType::Simd(*ty) {
                 return Err(format!("F06: SimdSelect operand types must match {:?}", ty));
             }
             *used_avx = true;
-            let m = layout.read_gpr(asm, *mask, Reg::Rax);
-            asm.kmovw_kr(1, m);
-            asm.vmovups_load_disp_zmm(0, Reg::Rbp, layout.slot_off[*b as usize]);
-            asm.vmovups_load_disp_zmm(1, Reg::Rbp, layout.slot_off[*a as usize]);
-            asm.vmovaps_masked_zmm(0, 1, 1);
-            asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
+            if use_zmm {
+                let is_64 = matches!(ty.elem, PrimType::F64 | PrimType::I64 | PrimType::U64) && ty.lanes == 8;
+                let is_32 = matches!(ty.elem, PrimType::F32 | PrimType::I32 | PrimType::U32) && ty.lanes == 16;
+                if !is_32 && !is_64 {
+                    return Err(format!("F06: AVX-512 SimdSelect requires 16x32b or 8x64b shape, got {:?}", ty));
+                }
+                let m = layout.read_gpr(asm, *mask, Reg::Rax);
+                asm.kmovw_kr(1, m);
+                let ra = layout.read_vec(asm, *a, true, 1);
+                let rb = layout.read_vec(asm, *b, true, 0);
+                let dreg_opt = layout.xmm_map[*dst as usize];
+                let target = match dreg_opt {
+                    Some(d) if d != ra => d,
+                    _ => 0,
+                };
+                if target != rb { asm.vmovaps_rr_zmm(target, rb); }
+                if is_64 {
+                    asm.vmovapd_masked_zmm(target, ra, 1);
+                } else {
+                    asm.vmovaps_masked_zmm(target, ra, 1);
+                }
+                if dreg_opt != Some(target) {
+                    layout.write_vec(asm, *dst, true, target);
+                }
+            } else {
+                let is_64 = matches!(ty.elem, PrimType::F64 | PrimType::I64 | PrimType::U64) && ty.lanes == 4;
+                let is_32 = matches!(ty.elem, PrimType::F32 | PrimType::I32 | PrimType::U32) && ty.lanes == 8;
+                if !is_32 && !is_64 {
+                    return Err(format!("F06: AVX2 SimdSelect requires 8x32b or 4x64b shape, got {:?}", ty));
+                }
+                // Branchless zero-rodata bitmask -> YMM sign-mask expansion!
+                // lane k gets 0xFFFF.. if bit k of mask == 0, else 0x0000.., then vblendv*(a, b, mask) picks a when bit=1!
+                let m = layout.read_gpr(asm, *mask, Reg::Rax);
+                if m != Reg::Rax { asm.mov_rr(Reg::Rax, m); }
+                asm.alu_ri_w(4, Reg::Rax, if is_64 { 0x0F } else { 0xFF }, false);
+                asm.mov_ri64(Reg::Rcx, 0x0101_0101_0101_0101u64);
+                asm.imul_rr(Reg::Rax, Reg::Rcx, true);
+                asm.mov_ri64(Reg::Rdx, 0x8040_2010_0804_0201u64);
+                asm.and_rr(Reg::Rax, Reg::Rdx);
+                asm.vmovq_x_r(2, Reg::Rax);
+                asm.vpi32_bin_ymm(0xEF, 3, 3, 3); // vpxor ymm3, ymm3, ymm3
+                let ra = layout.read_vec(asm, *a, false, 0);
+                let rb = layout.read_vec(asm, *b, false, 1);
+                let target = layout.xmm_map[*dst as usize].unwrap_or(0);
+                if is_64 {
+                    asm.vpmovzxbq_ymm(2, 2);
+                    asm.vpcmpeqq_ymm(2, 2, 3);
+                    asm.vblendvpd_ymm(target, ra, rb, 2);
+                } else {
+                    asm.vpmovzxbd_ymm(2, 2);
+                    asm.vpcmpeqd_ymm(2, 2, 3);
+                    asm.vblendvps_ymm(target, ra, rb, 2);
+                }
+                if layout.xmm_map[*dst as usize].is_none() {
+                    layout.write_vec(asm, *dst, false, target);
+                }
+            }
+        }
+        MirInst::CpuCaps { dst } => {
+            if features.dispatch {
+                // Lazy-init & cached 6-bit CPUID+XGETBV mask in `.bss[16]` (bit 63 = initialized sentinel).
+                // Works identically in both ET_EXEC (pre-initialized in `_start`) and ET_REL `.o` linked into C/Rust!
+                let lbl_done = asm.new_label();
+                asm.mov_load64_rip_bss(Reg::Rax, 16);
+                asm.test_rr(Reg::Rax, Reg::Rax);
+                asm.jcc(Cond::L, lbl_done); // OF=0 => SF==1 (bit 63 set) => cached!
+                asm.emit_runtime_cpuid_probe();
+                asm.mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000u64);
+                asm.or_rr(Reg::Rcx, Reg::Rax);
+                asm.mov_store64_rip_bss(16, Reg::Rcx);
+                asm.bind_label(lbl_done);
+                asm.alu_ri_w(4, Reg::Rax, 0x3F, false);
+                layout.write_gpr(asm, *dst, Reg::Rax);
+            } else {
+                let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
+                asm.mov_ri64(target, features.hw_bits());
+                if layout.reg_map[*dst as usize].is_none() {
+                    layout.write_gpr(asm, *dst, target);
+                }
+            }
         }
         MirInst::Crc32c { dst, acc, val, is_u64 } => {
             if features.crc32 {
@@ -3441,6 +3853,13 @@ fn lower_inst(
                         let x = layout.read_xmm(asm, fvr, true, 0);
                         asm.movsd_store(Reg::Rbp, f_off, x);
                     }
+                    MirType::Simd(st) => {
+                        let use_zmm = simd_use_zmm(cpu, features, *st, "AggregateMake Simd")?;
+                        *used_avx = true;
+                        let r = layout.read_vec(asm, fvr, use_zmm, 0);
+                        if use_zmm { asm.vmovups_store_disp_zmm(Reg::Rbp, f_off, r); }
+                        else { asm.vmovups_store_disp_ymm(Reg::Rbp, f_off, r); }
+                    }
                     t if is_agg_ty(t, module) => {
                         let bytes = ty_agg_bytes(t, module);
                         emit_memcpy_words(asm, Reg::Rbp, f_off, Reg::Rbp, layout.slot_off[fvr as usize], bytes);
@@ -3471,6 +3890,16 @@ fn lower_inst(
                 MirType::Prim(PrimType::F64) => {
                     asm.movsd_load(0, Reg::Rbp, f_off);
                     layout.write_xmm(asm, *dst, true, 0);
+                }
+                MirType::Simd(st) => {
+                    let use_zmm = simd_use_zmm(cpu, features, *st, "AggregateGet Simd")?;
+                    *used_avx = true;
+                    let target = layout.xmm_map[*dst as usize].unwrap_or(0);
+                    if use_zmm { asm.vmovups_load_disp_zmm(target, Reg::Rbp, f_off); }
+                    else { asm.vmovups_load_disp_ymm(target, Reg::Rbp, f_off); }
+                    if layout.xmm_map[*dst as usize].is_none() {
+                        layout.write_vec(asm, *dst, use_zmm, target);
+                    }
                 }
                 t if is_agg_ty(t, module) => {
                     let bytes = ty_agg_bytes(t, module);
@@ -9960,7 +10389,7 @@ fn emit_pure_scalar_inst(asm: &mut X86Asm, layout: &FnLayout, inst: &MirInst) {
             let s = layout.read_gpr(asm, *src, Reg::Rax);
             layout.write_gpr(asm, *dst, s);
         }
-        MirInst::Unary { dst, op, src, ty } => {
+        MirInst::Unary { dst, op, src, ty, .. } => {
             // Implement every accepted integer Unary op (63a Cycle 3 #2 + R3-5 U8 masking!)
             let w64 = !matches!(ty, PrimType::I32 | PrimType::U32 | PrimType::U8);
             let s = layout.read_gpr(asm, *src, Reg::Rax);
@@ -9976,6 +10405,7 @@ fn emit_pure_scalar_inst(asm: &mut X86Asm, layout: &FnLayout, inst: &MirInst) {
                     if *ty == PrimType::U8 { asm.and_ri32(target, 0xFF); }
                 }
                 UnaryOp::Not => { asm.cmp_ri32(target, 0); asm.setcc(Cond::E, target); }
+                UnaryOp::Sqrt => {}
             }
             if layout.reg_map[*dst as usize].is_none() { layout.write_gpr(asm, *dst, target); }
         }

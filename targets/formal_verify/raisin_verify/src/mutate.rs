@@ -316,7 +316,7 @@ fn mut_drop_bitnot(m: &mut MirModule) -> bool {
     for f in &mut m.funcs {
         for bb in &mut f.blocks {
             for inst in &mut bb.insts {
-                if let MirInst::Unary { dst, op: UnaryOp::BitNot, src, ty } = *inst {
+                if let MirInst::Unary { dst, op: UnaryOp::BitNot, src, ty, .. } = *inst {
                     *inst = MirInst::Copy { dst, src, ty: raisin_core::MirType::Prim(ty) };
                     touched = true;
                 }
@@ -1165,13 +1165,13 @@ fn caller(a: inout MutSlice<u32>, b: Slice<u32>) -> u32
     // MUT-80 (S2+S2-ext2): Mutant binding aliased/mutated call args or struct-field inout in ensures
     let k80 = {
         let alias_bad = "module mut80a; fn sneak(a: inout u64, b: u64) -> u64 effect(pure) requires(b == 0) ensures(result == 0) ensures(result == b) { a = 1000000u64; return b; } fn f(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) { let mut x: u64 = 0u64; let _r: u64 = sneak(x, x); return buf[x]; }";
-        let sf_bad = "module mut80b; struct Box { v: u64 } fn bad(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return b.v; }";
+        let sf_bad = "module mut80b; struct Box { v: u64 } fn bad(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return 0u64; }";
         let e1 = compile_to_mir(alias_bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
         let e2 = compile_to_mir(sf_bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
         if matches!(e1, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"))
-            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_CONTRACT_UNSUPPORTED"))
+            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"))
         {
-            Some("v0.10 S2 excludes mutated VRegs & rejects struct-field inout in ensures".into())
+            Some("v0.10 S2 + v0.11 #23 excludes aliased mutated VRegs & rejects false struct-field inout ensures".into())
         } else { None }
     };
     push(&mut results, "MUT-80", "v010_prover", "v010_aliasing_inout_and_extern_inout_stale_fact_mutant", k80);
@@ -1248,6 +1248,183 @@ fn scan() -> u64 effect(pure) {
         } else { None }
     };
     push(&mut results, "MUT-84", "v010_prover_core", "v010_p04_sub_diff_and_p06_eq_mask_ctz64_mutant", k84);
+
+    // ========================================================================
+    // Wave-12 v0.11 BLAS, Prover Hardening & Runtime Dispatch Mutants (MUT-85..MUT-92)
+    // ========================================================================
+
+    // MUT-85 (#43): Mutant disabling contract constant-folding overflow range check (2^62 * 4 wraps to 0)
+    let k85 = match compile_to_mir("module mut85; fn f(x: u64) -> u64 effect(pure) requires(x < 4611686018427387904 * 4) { return x; }") {
+        Err(es) if es.iter().any(|d| d.code == "E_LIT_OVERFLOW") => {
+            Some("v0.11 #43 rejects 2^62*4 contract constant overflow with E_LIT_OVERFLOW".into())
+        }
+        _ => None,
+    };
+    push(&mut results, "MUT-85", "v011_mir", "v011_issue43_contract_const_mul_overflow_mutant", k85);
+
+    // MUT-86 (#32/#48): Mutant treating signed i32 widen as non-negative or dropping dominator back-edge check
+    let k86 = {
+        let ok_u32 = "module mut86_ok; fn f(s: Slice<u64>, i: u32) -> u64 effect(pure) { let idx: u64 = i as u64; if idx < s.len { return s[idx]; } return 0u64; }";
+        let bad_i32 = "module mut86_bad; fn f(s: Slice<u64>, i: i32) -> u64 effect(pure) requires(s.len >= 16) { let idx: i64 = i as i64; if idx < 16i64 { return s[idx as u64]; } return 0u64; }";
+        let p_ok = compile_to_mir(ok_u32).and_then(|mut m| prove_module(&mut m).map(|s| s.unproven_ops == 0)).unwrap_or(false);
+        let p_bad = compile_to_mir(bad_i32).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if p_ok && matches!(p_bad, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN")) {
+            Some("v0.11 #32/#48 proves u32->u64 non-neg and rejects signed i32 negative widen OOB".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-86", "v011_prover", "v011_issue32_48_unsigned_widen_and_signed_oob_mutant", k86);
+
+    // MUT-87 (#23/#42): Mutant accepting false inout post-state or false returned-struct slice len ensures
+    let k87 = {
+        let bad_io = "module mut87a; fn bad(x: inout u64, n: u64) -> void effect(pure) requires(n >= 1) ensures(x < n) { x = n; }";
+        let bad_st = "module mut87b; struct H { v: Slice<u64> } fn bad(s: Slice<u64>) -> H effect(pure) requires(s.len >= 4) ensures(result.v.len >= 16) { return H { v: s }; }";
+        let e1 = compile_to_mir(bad_io).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        let e2 = compile_to_mir(bad_st).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if matches!(e1, Err(ref es) if es.iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"))
+            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"))
+        {
+            Some("v0.11 #23/#42 rejects false inout post-state & returned-struct len ensures".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-87", "v011_prover", "v011_issue23_42_inout_poststate_and_ret_struct_ensures_mutant", k87);
+
+    // MUT-88 (#26/#31/#33): Mutant collapsing multi-slice ProductBound or dropping interval intersection
+    let k88 = {
+        let ok = "module mut88_ok; fn f(a: Slice<u64>, b: Slice<u64>, m: u64, n: u64, r: u64, c: u64) -> u64 effect(pure) requires(m <= 64 && n <= 64 && r < m && c < n && a.len >= m * n && b.len >= m * n) { return a[r *% n +% c] +% b[r *% n +% c]; }";
+        let bad = "module mut88_bad; fn f(a: Slice<u64>, b: Slice<u64>, m: u64, n: u64, r: u64, c: u64) -> u64 effect(pure) requires(m <= 64 && n <= 64 && r < m && c < n && a.len >= m * n) { return a[r *% n +% c] +% b[r *% n +% c]; }";
+        let p_ok = compile_to_mir(ok).and_then(|mut m| prove_module(&mut m).map(|s| s.unproven_ops == 0)).unwrap_or(false);
+        let p_bad = compile_to_mir(bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if p_ok && matches!(p_bad, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN")) {
+            Some("v0.11 #26/#31/#33 proves independent multi-slice ProductBound and rejects unguarded 2nd slice".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-88", "v011_prover", "v011_issue26_31_33_multi_product_and_interval_mutant", k88);
+
+    // MUT-89 (#37/#38): Mutant breaking v4f64 cmp (`>`, `>=`, `!=`), `simd::select`, or `sqrt` RefEval parity
+    let k89 = {
+        let src = r#"
+module mut89;
+fn calc(a: Slice<f64>, b: Slice<f64>) -> f64 effect(pure) requires(a.len >= 4 && b.len >= 4) {
+    let va: v4f64 = simd::load::<v4f64>(a, 0u64);
+    let vb: v4f64 = simd::load::<v4f64>(b, 0u64);
+    let sel: v4f64 = simd::select(va > vb, va, vb);
+    return intrinsic::sqrt_f64(simd::hsum(sel));
+}
+fn run() -> u64 effect(pure) {
+    arena ar(4096u64) {
+        let mut a: MutSlice<f64> = ar.alloc_slice::<f64>(4u64);
+        let mut b: MutSlice<f64> = ar.alloc_slice::<f64>(4u64);
+        a[0u64] = 1.0; a[1u64] = 9.0; a[2u64] = 3.0; a[3u64] = 3.0;
+        b[0u64] = 4.0; b[1u64] = 2.0; b[2u64] = 0.0; b[3u64] = 0.0;
+        let r: f64 = calc(a, b); // max = [4,9,3,3], sum=19 -> wait [4,9,3,0]=16 -> sqrt(16)=4
+        if r > 4.35 && r < 4.36 { return 0u64; }
+        return 1u64;
+    }
+}
+"#;
+        let mut m0 = compile_to_mir(src).unwrap();
+        let ok_p = prove_module(&mut m0).map(|s| s.unproven_ops == 0).unwrap_or(false);
+        let mut m3 = m0.clone();
+        optimize_module(&mut m3, OptLevel::O3);
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        let r0 = eval_fn(&m0, "run", &[], &mut h0);
+        let r3 = eval_fn(&m3, "run", &[], &mut h3);
+        if ok_p && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)) {
+            Some("v0.11 #37/#38 v4f64 cmp+select+sqrt O0==O3 exact".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-89", "v011_core_simd", "v011_issue37_38_v4f64_cmp_select_sqrt_mutant", k89);
+
+    // MUT-90 (BLAS Prover): Mutant disabling `const_product_bounds` / `check_scaled_bound_entailed` on 12x32 microkernel
+    let k90 = {
+        let ok_src = r#"
+module mut90_ok;
+@verify(strict)
+fn ukernel(kc: u64, ap: Slice<f32>, bp: Slice<f32>) -> f32 effect(pure)
+    requires(kc >= 1 && kc <= 1024 && ap.len >= kc * 12 && bp.len >= kc * 32)
+{
+    let mut s: f32 = 0.0f32;
+    for p in 0..kc {
+        let a_base: u64 = p *% 12u64;
+        let b_base: u64 = p *% 32u64;
+        let vb: v16f32 = simd::load::<v16f32>(bp, b_base +% 16u64);
+        s = s + ap[a_base +% 11u64] + simd::hsum(vb);
+    }
+    return s;
+}
+"#;
+        let bad_src = r#"
+module mut90_bad;
+@verify(strict)
+fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
+    requires(kc >= 1 && kc <= 1024 && ap.len >= kc * 12)
+{
+    let mut s: f32 = 0.0f32;
+    for p in 0..kc {
+        let a_base: u64 = p *% 12u64;
+        s = s + ap[a_base +% 12u64];
+    }
+    return s;
+}
+"#;
+        let p_ok = compile_to_mir(ok_src).and_then(|mut m| prove_module(&mut m).map(|ps| ps.unproven_ops == 0 && ps.static_proven_ops >= 2)).unwrap_or(false);
+        let p_bad = compile_to_mir(bad_src).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if p_ok && matches!(p_bad, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN")) {
+            Some("v0.11 BLAS const_product_bounds proves p*12+11 & v16f32(p*32+16) and rejects p*12+12".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-90", "v011_prover_blas", "v011_drop_blas_const_product_bounds_slack_mutant", k90);
+
+    // MUT-91 (BLAS Opt): Mutant disabling SIMD `coalesce_single_def_copies` in `opt.rs`
+    let k91 = {
+        let blas_path = repo_root.join("stdlib/blas.rsn");
+        let std_dir = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&blas_path, Some(&std_dir)) {
+            Ok((mut m, _)) => {
+                prove_module(&mut m).ok();
+                optimize_module(&mut m, OptLevel::O3);
+                let copies: usize = m
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == "sgemm_ukernel_12x32_avx512")
+                    .map_or(99, |f| {
+                        f.blocks
+                            .iter()
+                            .flat_map(|b| &b.insts)
+                            .filter(|i| matches!(i, MirInst::Copy { ty: raisin_core::MirType::Simd(_), .. }))
+                            .count()
+                    });
+                if copies == 0 {
+                    Some("v0.11 opt.rs SIMD copy-coalescing achieves 0 Simd Copy in 12x32 AVX-512 microkernel".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-91", "v011_opt_simd", "v011_disable_simd_copy_coalescing_mutant", k91);
+
+    // MUT-92 (#7 Runtime Dispatch): Mutant stripping `MirInst::CpuCaps` runtime dispatch from BLAS/DataFrame
+    let k92 = {
+        let blas_path = repo_root.join("stdlib/blas.rsn");
+        let std_dir = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&blas_path, Some(&std_dir)) {
+            Ok((m, _)) => {
+                let caps_cnt: usize = m
+                    .funcs
+                    .iter()
+                    .flat_map(|f| f.blocks.iter())
+                    .flat_map(|b| b.insts.iter())
+                    .filter(|i| matches!(i, MirInst::CpuCaps { .. }))
+                    .count();
+                if caps_cnt >= 2 {
+                    Some(format!("v0.11 #7 runtime dispatch embeds {} MirInst::CpuCaps probes in stdlib::blas", caps_cnt))
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-92", "v011_dispatch", "v011_strip_runtime_cpu_caps_dispatch_mutant", k92);
 
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
@@ -1450,6 +1627,21 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "granlund_div10_exact_all_u64",
         "eq_mask_avx2_split_matches_64b",
         "ctz64_exact_boundaries",
+        "dominator_backedge_preserves_invariant",
+        "unsigned_widen_u32_to_u64_nonneg",
+        "buggy_signed_widen_negative_oob",
+        "licm_hoisted_preheader_no_bypass_sound",
+        "buggy_empty_preheader_bypass_stale_reg",
+        "contract_const_mul_no_overflow_sound",
+        "buggy_contract_const_mul_wraps_2pow62_times_4",
+        "inout_poststate_ensures_sound",
+        "returned_struct_slice_len_ensures_sound",
+        "scaled_const_product_bound_slack_sound",
+        "jedec_skew_stride_f32_avoids_4k_alias",
+        "jedec_skew_stride_f64_avoids_4k_alias",
+        "pack_a_panel_bijective_bounds",
+        "cpuid_dispatch_avx512_requires_osxsave_and_xcr0",
+        "buggy_unguarded_avx512_without_xcr0_sigill",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

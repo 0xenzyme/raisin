@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v011::twins::v011_issue44_ret_slice_prov_ok;
+
+fn alloc_outer(a: inout Arena) -> MutSlice<u64> effect(pure)
+    ensures(result.len == 4)
+{
+    return a.alloc_slice::<u64>(4u64);
+}
+
+fn use_outer_safe() -> u64 effect(pure) {
+    let mut v: u64 = 0u64;
+    arena a(4096u64) {
+        let mut s: MutSlice<u64> = alloc_outer(a);
+        s[0u64] = 42u64;
+        v = s[0u64];
+    }
+    return v;
+}

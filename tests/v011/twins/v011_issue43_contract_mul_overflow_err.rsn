@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_LIT_OVERFLOW")
+module tests::v011::twins::v011_issue43_contract_mul_overflow_err;
+
+fn overflow_contract_const_mul(x: u64) -> u64 effect(pure)
+    requires(x < 4611686018427387904 * 4)
+{
+    return x;
+}

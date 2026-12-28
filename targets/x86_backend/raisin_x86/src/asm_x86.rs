@@ -43,6 +43,9 @@ pub struct CpuFeatures {
     pub pclmul: bool,
     pub vpclmul: bool,
     pub crc32: bool,
+    /// v0.11 (#7): Portable multi-version runtime dispatch via CPUID+XGETBV (`.bss[16]`).
+    /// Keeps unguarded code baseline x86-64 SSE2 while allowing explicit SIMD YMM/ZMM inside runtime-guarded kernels.
+    pub dispatch: bool,
 }
 
 impl CpuFeatures {
@@ -55,6 +58,7 @@ impl CpuFeatures {
                 pclmul: false,
                 vpclmul: false,
                 crc32: false,
+                dispatch: false,
             },
             CpuTarget::Avx2 => Self {
                 avx2: true,
@@ -63,6 +67,7 @@ impl CpuFeatures {
                 pclmul: true,
                 vpclmul: false,
                 crc32: true,
+                dispatch: false,
             },
             CpuTarget::Avx512 => Self {
                 avx2: true,
@@ -71,7 +76,21 @@ impl CpuFeatures {
                 pclmul: true,
                 vpclmul: true,
                 crc32: true,
+                dispatch: false,
             },
+        }
+    }
+
+    /// v0.11 (#7): Single portable ELF binary dispatching Scalar / AVX2 / AVX-512 via runtime `CPUID`+`XGETBV`.
+    pub const fn dispatch() -> Self {
+        Self {
+            avx2: false,
+            avx512: false,
+            sha_ni: false,
+            pclmul: false,
+            vpclmul: false,
+            crc32: false,
+            dispatch: true,
         }
     }
 
@@ -92,6 +111,12 @@ impl CpuFeatures {
             | ((self.pclmul as u32) << 3)
             | ((self.vpclmul as u32) << 4)
             | ((self.crc32 as u32) << 5)
+            | ((self.dispatch as u32) << 6)
+    }
+
+    /// 6-bit hardware ISA mask returned by `cpu::runtime_caps()` (bits 0..5).
+    pub const fn hw_bits(self) -> u64 {
+        (self.bits() & 0x3F) as u64
     }
 
     pub fn apply_spec(&mut self, spec: &str) -> Result<(), String> {
@@ -189,6 +214,7 @@ impl CpuFeatures {
                 pclmul: has_pclmul,
                 vpclmul: avx512 && has_vpclmul,
                 crc32: has_sse42,
+                dispatch: false,
             };
             return (feats.effective_target(), feats);
         }
@@ -197,11 +223,19 @@ impl CpuFeatures {
     }
 
     pub fn format_summary(self) -> String {
-        format!(
-            "avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={}",
-            self.avx512 as u8, self.avx2 as u8, self.sha_ni as u8,
-            self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8
-        )
+        if self.dispatch {
+            format!(
+                "dispatch=1 avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={}",
+                self.avx512 as u8, self.avx2 as u8, self.sha_ni as u8,
+                self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8
+            )
+        } else {
+            format!(
+                "avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={}",
+                self.avx512 as u8, self.avx2 as u8, self.sha_ni as u8,
+                self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8
+            )
+        }
     }
 }
 
@@ -1251,6 +1285,133 @@ impl X86Asm {
     pub fn subsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x5C, dst, src); }
     pub fn mulsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x59, dst, src); }
     pub fn divsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x5E, dst, src); }
+    pub fn sqrtsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x51, dst, src); }
+
+    /// `cpuid` (`0F A2`) — queries hardware ISA flags (`eax`/`ecx` in -> `eax,ebx,ecx,edx` out).
+    pub fn cpuid(&mut self) {
+        self.emit(0x0F);
+        self.emit(0xA2);
+    }
+
+    /// `xgetbv` (`0F 01 D0`) — reads OS-enabled extended state `XCR0` (`ecx = 0` -> `edx:eax`).
+    /// MUST ONLY be executed after verifying `CPUID(1).ECX[27]` (`OSXSAVE`)!
+    pub fn xgetbv(&mut self) {
+        self.emit(0x0F);
+        self.emit(0x01);
+        self.emit(0xD0);
+    }
+
+    /// v0.11 (#7): Self-contained runtime `CPUID` + `XGETBV` probe returning 6-bit ISA bitmask in `rax`:
+    ///   bit 0: AVX2 + FMA + OSXSAVE(XMM|YMM)
+    ///   bit 1: AVX-512(F+BW+VL+BMI2) + OSXSAVE(OPMASK|ZMM)
+    ///   bit 2: SHA-NI
+    ///   bit 3: PCLMULQDQ
+    ///   bit 4: VPCLMULQDQ (with AVX-512 + PCLMUL)
+    ///   bit 5: SSE4.2 / CRC32C
+    /// Preserves every GPR except permanently reserved scratch regs `rax, rcx, rdx`.
+    pub fn emit_runtime_cpuid_probe(&mut self) {
+        let lbl_done = self.new_label();
+        let lbl_no_pclmul = self.new_label();
+        let lbl_no_crc = self.new_label();
+        let lbl_skip_xgetbv = self.new_label();
+        let lbl_no_sha = self.new_label();
+        let lbl_no_avx2 = self.new_label();
+        let lbl_no_avx512 = self.new_label();
+        let lbl_no_vpclmul = self.new_label();
+
+        self.push(Reg::Rbx);
+        self.push(Reg::R8);
+        self.push(Reg::R9);
+        self.xor_rr32(Reg::R8, Reg::R8);   // r8 = accumulated 6-bit hw cap mask
+        self.xor_rr32(Reg::Rax, Reg::Rax); // leaf 0
+        self.xor_rr32(Reg::Rcx, Reg::Rcx);
+        self.cpuid();
+        self.mov_rr32(Reg::R9, Reg::Rax);  // r9d = max_leaf (upper 32 bits = 0 = XCR0)
+        self.cmp_ri32_w(Reg::R9, 1, false);
+        self.jcc(Cond::B, lbl_done);
+
+        // Leaf 1: PCLMUL (ECX[1]), CRC32/SSE4.2 (ECX[20]), OSXSAVE|AVX|FMA (ECX[27|28|12])
+        self.mov_ri64(Reg::Rax, 1);
+        self.xor_rr32(Reg::Rcx, Reg::Rcx);
+        self.cpuid();
+        // ECX[1]: PCLMULQDQ
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 1, false); // and edx, 2
+        self.jcc(Cond::E, lbl_no_pclmul);
+        self.alu_ri_w(1, Reg::R8, 8, true);        // or r8, 8
+        self.bind_label(lbl_no_pclmul);
+        // ECX[20]: SSE4.2 / CRC32C
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 20, false);
+        self.jcc(Cond::E, lbl_no_crc);
+        self.alu_ri_w(1, Reg::R8, 32, true);       // or r8, 32
+        self.bind_label(lbl_no_crc);
+        // Check OSXSAVE (27) + AVX (28) + FMA (12) = 0x1800_1000 before executing XGETBV!
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 0x1800_1000u32 as i32, false);
+        self.cmp_ri32_w(Reg::Rdx, 0x1800_1000u32 as i32, false);
+        self.jcc(Cond::Ne, lbl_skip_xgetbv);
+        self.xor_rr32(Reg::Rcx, Reg::Rcx);
+        self.xgetbv(); // eax = XCR0[31:0]
+        self.mov_rr32(Reg::Rax, Reg::Rax); // zero-extend eax into rax
+        self.shift_imm(4, Reg::Rax, 32, true); // shl rax, 32
+        self.or_rr(Reg::R9, Reg::Rax);         // r9[63:32] = XCR0, r9[31:0] = max_leaf
+        self.bind_label(lbl_skip_xgetbv);
+
+        // Leaf 7, subleaf 0 (only if max_leaf >= 7)
+        self.cmp_ri32_w(Reg::R9, 7, false);
+        self.jcc(Cond::B, lbl_done);
+        self.mov_ri64(Reg::Rax, 7);
+        self.xor_rr32(Reg::Rcx, Reg::Rcx);
+        self.cpuid();
+        // EBX[29]: SHA-NI (independent of AVX/XCR0)
+        self.mov_rr32(Reg::Rdx, Reg::Rbx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 29, false);
+        self.jcc(Cond::E, lbl_no_sha);
+        self.alu_ri_w(1, Reg::R8, 4, true);        // or r8, 4
+        self.bind_label(lbl_no_sha);
+
+        // Extract XCR0 = r9 >> 32 into rax
+        self.mov_rr(Reg::Rax, Reg::R9);
+        self.shift_imm(5, Reg::Rax, 32, true);
+        // AVX2: XCR0 & 0x06 == 0x06 (XMM+YMM OS state) && EBX[5] (AVX2)
+        self.mov_rr32(Reg::Rdx, Reg::Rax);
+        self.alu_ri_w(4, Reg::Rdx, 0x06, false);
+        self.cmp_ri32_w(Reg::Rdx, 0x06, false);
+        self.jcc(Cond::Ne, lbl_no_avx2);
+        self.mov_rr32(Reg::Rdx, Reg::Rbx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 5, false);
+        self.jcc(Cond::E, lbl_no_avx2);
+        self.alu_ri_w(1, Reg::R8, 1, true);        // or r8, 1 (AVX2)
+        self.bind_label(lbl_no_avx2);
+
+        // AVX-512: XCR0 & 0xE6 == 0xE6 (OPMASK+ZMM OS state) && EBX has F(16)+BW(30)+VL(31)+BMI2(8)
+        self.mov_rr32(Reg::Rdx, Reg::Rax);
+        self.alu_ri_w(4, Reg::Rdx, 0xE6, false);
+        self.cmp_ri32_w(Reg::Rdx, 0xE6, false);
+        self.jcc(Cond::Ne, lbl_no_avx512);
+        self.mov_rr32(Reg::Rdx, Reg::Rbx);
+        self.alu_ri_w(4, Reg::Rdx, 0xC001_0100u32 as i32, false);
+        self.cmp_ri32_w(Reg::Rdx, 0xC001_0100u32 as i32, false);
+        self.jcc(Cond::Ne, lbl_no_avx512);
+        self.alu_ri_w(1, Reg::R8, 3, true);        // or r8, 3 (AVX2 | AVX512)
+        // VPCLMULQDQ: ECX[10] && PCLMUL (r8 & 8)
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 10, false);
+        self.jcc(Cond::E, lbl_no_vpclmul);
+        self.mov_rr32(Reg::Rdx, Reg::R8);
+        self.alu_ri_w(4, Reg::Rdx, 8, false);
+        self.jcc(Cond::E, lbl_no_vpclmul);
+        self.alu_ri_w(1, Reg::R8, 16, true);       // or r8, 16 (VPCLMUL)
+        self.bind_label(lbl_no_vpclmul);
+        self.bind_label(lbl_no_avx512);
+
+        self.bind_label(lbl_done);
+        self.mov_rr(Reg::Rax, Reg::R8);
+        self.pop(Reg::R9);
+        self.pop(Reg::R8);
+        self.pop(Reg::Rbx);
+    }
     pub fn ucomiss(&mut self, a: u8, b: u8) {
         self.rex(false, (a >> 3) & 1, 0, (b >> 3) & 1);
         self.emit(0x0F); self.emit(0x2E);
@@ -2265,5 +2426,214 @@ impl X86Asm {
         self.vex3(1, 2, false, false, xmm, 0, 0, base as u8);
         self.emit(0x7F);
         self.emit_mem_disp(xmm & 7, base, disp);
+    }
+
+    // ---- v0.11 (X86-013 / #37 / BLAS): AVX-512 & AVX2 `f64` + Compare + Blend + ZMM Reg-Move ----
+
+    /// AVX-512 register-register move: `vmovaps zmm_dst, zmm_src` (`EVEX.512.0F.W0 28 /r`)
+    pub fn vmovaps_rr_zmm(&mut self, dst: u8, src: u8) {
+        if dst == src { return; }
+        self.evex_reg(1, 0, 2, false, dst, 0, src, 0, false);
+        self.emit(0x28);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    /// AVX-512 masked `f64` move: `vmovapd zmm_dst{k}, zmm_src` (`EVEX.512.66.0F.W1 28 /r`)
+    pub fn vmovapd_masked_zmm(&mut self, dst: u8, src: u8, opmask: u8) {
+        self.evex_reg(1, 1, 2, true, dst, 0, src, opmask, false);
+        self.emit(0x28);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    /// `vbroadcastsd zmm, xmm` (`EVEX.512.66.0F38.W1 19 /r`)
+    pub fn vbroadcastsd_zmm(&mut self, dst_zmm: u8, src_xmm: u8) {
+        self.evex_reg(2, 1, 2, true, dst_zmm, 0, src_xmm, 0, false);
+        self.emit(0x19);
+        self.emit(0xC0 | ((dst_zmm & 7) << 3) | (src_xmm & 7));
+    }
+
+    /// 3-operand AVX-512F `f64` op: `vaddpd(0x58)`, `vsubpd(0x5C)`, `vmulpd(0x59)`, `vdivpd(0x5E)`, `vminpd(0x5D)`, `vmaxpd(0x5F)`
+    pub fn vpd_bin_zmm(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// AVX-512 `f64` FMA (`EVEX.512.66.0F38.W1 opc /r`)
+    pub fn vfma_pd_zmm(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(2, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    pub fn vfmadd231pd_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_pd_zmm(0xB8, dst, src1, src2); }
+
+    /// `vsqrtpd zmm_dst, zmm_src` (`EVEX.512.66.0F.W1 51 /r`)
+    pub fn vsqrtpd_zmm(&mut self, dst: u8, src: u8) {
+        self.evex_reg(1, 1, 2, true, dst, 0, src, 0, false);
+        self.emit(0x51);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    /// `vcmppd k_dst, zmm1, zmm2, imm8` (`EVEX.512.66.0F.W1 C2 /r ib`)
+    pub fn vcmppd_k_zmm(&mut self, k_dst: u8, src1: u8, src2: u8, imm8: u8) {
+        self.evex_reg(1, 1, 2, true, k_dst & 7, src1, src2, 0, false);
+        self.emit(0xC2);
+        self.emit(0xC0 | ((k_dst & 7) << 3) | (src2 & 7));
+        self.emit(imm8);
+    }
+
+    /// `vbroadcastsd ymm, xmm` (`VEX.256.66.0F38.W0 19 /r`)
+    pub fn vbroadcastsd_ymm(&mut self, dst_ymm: u8, src_xmm: u8) {
+        self.vex3(2, 1, true, false, dst_ymm, 0, 0, src_xmm);
+        self.emit(0x19);
+        self.emit(0xC0 | ((dst_ymm & 7) << 3) | (src_xmm & 7));
+    }
+
+    /// 3-operand AVX2 `f64` op (`VEX.256.66.0F.WIG opc /r`)
+    pub fn vpd_bin_ymm(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, true, false, dst, src1, 0, src2);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// AVX2 `f64` FMA (`VEX.256.66.0F38.W1 opc /r`)
+    pub fn vfma_pd_ymm(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, true, true, dst, src1, 0, src2);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    pub fn vfmadd231pd_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_pd_ymm(0xB8, dst, src1, src2); }
+
+    /// `vsqrtpd ymm_dst, ymm_src` (`VEX.256.66.0F.WIG 51 /r`)
+    pub fn vsqrtpd_ymm(&mut self, dst: u8, src: u8) {
+        self.vex3(1, 1, true, false, dst, 0, 0, src);
+        self.emit(0x51);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    /// v0.11 (#37): AVX2 `vcmpps ymm_dst, ymm1, ymm2, imm8` (`VEX.256.0F.WIG C2 /r ib`)
+    pub fn vcmpps_ymm(&mut self, dst: u8, src1: u8, src2: u8, imm8: u8) {
+        self.vex3(1, 0, true, false, dst, src1, 0, src2);
+        self.emit(0xC2);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit(imm8);
+    }
+
+    /// v0.11 (#37): AVX2 `vmovmskps r32, ymm_src` (`VEX.256.0F.WIG 50 /r`, zero-extends to r64!)
+    pub fn vmovmskps_ymm(&mut self, dst: Reg, src_ymm: u8) {
+        self.vex3(1, 0, true, false, dst as u8, 0, 0, src_ymm);
+        self.emit(0x50);
+        self.emit(0xC0 | (dst.lo() << 3) | (src_ymm & 7));
+    }
+
+    /// v0.11 (#37): AVX2 `vcmppd ymm_dst, ymm1, ymm2, imm8` (`VEX.256.66.0F.WIG C2 /r ib`)
+    pub fn vcmppd_ymm(&mut self, dst: u8, src1: u8, src2: u8, imm8: u8) {
+        self.vex3(1, 1, true, false, dst, src1, 0, src2);
+        self.emit(0xC2);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit(imm8);
+    }
+
+    /// v0.11 (#37): AVX2 `vmovmskpd r32, ymm_src` (`VEX.256.66.0F.WIG 50 /r`, zero-extends to r64!)
+    pub fn vmovmskpd_ymm(&mut self, dst: Reg, src_ymm: u8) {
+        self.vex3(1, 1, true, false, dst as u8, 0, 0, src_ymm);
+        self.emit(0x50);
+        self.emit(0xC0 | (dst.lo() << 3) | (src_ymm & 7));
+    }
+
+    /// AVX2 `vpmovzxbd ymm_dst, xmm_src` (`VEX.256.66.0F38.WIG 31 /r`)
+    pub fn vpmovzxbd_ymm(&mut self, dst: u8, src_xmm: u8) {
+        self.vex3(2, 1, true, false, dst, 0, 0, src_xmm);
+        self.emit(0x31);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src_xmm & 7));
+    }
+    /// AVX2 `vpmovzxbq ymm_dst, xmm_src` (`VEX.256.66.0F38.WIG 32 /r`)
+    pub fn vpmovzxbq_ymm(&mut self, dst: u8, src_xmm: u8) {
+        self.vex3(2, 1, true, false, dst, 0, 0, src_xmm);
+        self.emit(0x32);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src_xmm & 7));
+    }
+    /// AVX2 `vpcmpeqd ymm_dst, ymm1, ymm2` (`VEX.256.66.0F.WIG 76 /r`)
+    pub fn vpcmpeqd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x76);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX2 `vpcmpeqq ymm_dst, ymm1, ymm2` (`VEX.256.66.0F38.WIG 29 /r`)
+    pub fn vpcmpeqq_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x29);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX2 `vblendvps ymm_dst, ymm1, ymm2, ymm3` (`VEX.256.66.0F3A.W0 4A /r /is4`)
+    pub fn vblendvps_ymm(&mut self, dst: u8, src1: u8, src2: u8, mask_ymm: u8) {
+        self.vex3(3, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x4A);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit((mask_ymm & 0xF) << 4);
+    }
+    /// AVX2 `vblendvpd ymm_dst, ymm1, ymm2, ymm3` (`VEX.256.66.0F3A.W0 4B /r /is4`)
+    pub fn vblendvpd_ymm(&mut self, dst: u8, src1: u8, src2: u8, mask_ymm: u8) {
+        self.vex3(3, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x4B);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit((mask_ymm & 0xF) << 4);
+    }
+
+    pub fn vaddpd_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, false, false, dst, src1, 0, src2);
+        self.emit(0x58);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    pub fn vmaxpd_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, false, false, dst, src1, 0, src2);
+        self.emit(0x5F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    pub fn vunpckhpd_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, false, false, dst, src1, 0, src2);
+        self.emit(0x15);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// Horizontal sum of 4-lane `f64` YMM matching `ref_eval::hsum_f64_exact` bit-for-bit: `(v0+v2)+(v1+v3)`.
+    pub fn hsum_f64_ymm(&mut self, dst_xmm: u8, src_ymm: u8, tmp_xmm: u8) {
+        self.vextractf128(dst_xmm, src_ymm, 0);
+        self.vextractf128(tmp_xmm, src_ymm, 1);
+        self.vaddpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vunpckhpd_xmm(tmp_xmm, dst_xmm, dst_xmm);
+        self.vaddpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+    }
+    /// Horizontal max of 4-lane `f64` YMM matching `ref_eval::hmax_f64_exact` bit-for-bit.
+    pub fn hmax_f64_ymm(&mut self, dst_xmm: u8, src_ymm: u8, tmp_xmm: u8) {
+        self.vextractf128(dst_xmm, src_ymm, 0);
+        self.vextractf128(tmp_xmm, src_ymm, 1);
+        self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vunpckhpd_xmm(tmp_xmm, dst_xmm, dst_xmm);
+        self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+    }
+    /// Horizontal sum of 8-lane `f64` ZMM matching `ref_eval::hsum_f64_exact` bit-for-bit (pure AVX-512F!).
+    pub fn hsum_f64_zmm(&mut self, dst_xmm: u8, src_zmm: u8, tmp_xmm: u8, tmp2_xmm: u8) {
+        self.vextractf32x4(dst_xmm, src_zmm, 0);
+        self.vextractf32x4(tmp_xmm, src_zmm, 2);
+        self.vaddpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vextractf32x4(tmp_xmm, src_zmm, 1);
+        self.vextractf32x4(tmp2_xmm, src_zmm, 3);
+        self.vaddpd_xmm(tmp_xmm, tmp_xmm, tmp2_xmm);
+        self.vaddpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vunpckhpd_xmm(tmp_xmm, dst_xmm, dst_xmm);
+        self.vaddpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+    }
+    /// Horizontal max of 8-lane `f64` ZMM matching `ref_eval::hmax_f64_exact` bit-for-bit (pure AVX-512F!).
+    pub fn hmax_f64_zmm(&mut self, dst_xmm: u8, src_zmm: u8, tmp_xmm: u8, tmp2_xmm: u8) {
+        self.vextractf32x4(dst_xmm, src_zmm, 0);
+        self.vextractf32x4(tmp_xmm, src_zmm, 2);
+        self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vextractf32x4(tmp_xmm, src_zmm, 1);
+        self.vextractf32x4(tmp2_xmm, src_zmm, 3);
+        self.vmaxpd_xmm(tmp_xmm, tmp_xmm, tmp2_xmm);
+        self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vunpckhpd_xmm(tmp_xmm, dst_xmm, dst_xmm);
+        self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
     }
 }

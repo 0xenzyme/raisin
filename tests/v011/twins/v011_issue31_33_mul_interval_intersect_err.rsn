@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v011::twins::v011_issue31_33_mul_interval_intersect_err;
+
+fn mul_intersect_oob(buf: Slice<u64>, a: u64, b: u64) -> u64 effect(pure)
+    requires(buf.len >= 64)
+{
+    if a < 16u64 && b < 8u64 {
+        let idx: u64 = a *% b;
+        return buf[idx];
+    }
+    return 0u64;
+}

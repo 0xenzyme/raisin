@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v011::twins::v011_issue32_dominator_backedge_err;
+
+fn oob_while_backedge(buf: Slice<u64>, n: u64) -> u64 effect(pure)
+    requires(buf.len >= 1)
+{
+    let mut i: u64 = 0u64;
+    let mut acc: u64 = 0u64;
+    while i < n {
+        acc = acc +% buf[i];
+        i = i +% 1u64;
+    }
+    return acc;
+}

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v011::twins::v011_issue48_unsigned_widen_ok;
+
+fn widen_u32_to_u64_safe(buf: Slice<u64>, i: u32) -> u64 effect(pure)
+    requires(buf.len >= 1)
+{
+    let idx: u64 = i as u64;
+    if idx < buf.len {
+        return buf[idx];
+    }
+    return 0u64;
+}

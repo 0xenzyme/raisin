@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_POSTCONDITION_UNPROVEN")
+module tests::v011::twins::v011_issue23_inout_poststate_ensures_err;
+
+fn bad_set_bounded(x: inout u64, n: u64) -> void effect(pure)
+    requires(n >= 1)
+    ensures(x < n)
+{
+    x = n;
+}

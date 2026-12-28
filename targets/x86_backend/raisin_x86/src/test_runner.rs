@@ -164,6 +164,7 @@ fn intersect_host(base: CpuFeatures, host: CpuFeatures) -> CpuFeatures {
         pclmul: base.pclmul && host.pclmul,
         vpclmul: base.vpclmul && host.vpclmul,
         crc32: base.crc32 && host.crc32,
+        dispatch: base.dispatch,
     }
 }
 
@@ -178,6 +179,7 @@ fn detect_host_cpus(mode: &str, specs: &[String]) -> Result<Vec<(CpuTarget, CpuF
     let (_, host) = CpuFeatures::detect_host();
     let mut raw: Vec<CpuFeatures> = match mode {
         "scalar" => vec![CpuFeatures::from_target(CpuTarget::Scalar)],
+        "dispatch" => vec![CpuFeatures::dispatch()],
         "avx2" => {
             if host.avx2 { vec![intersect_host(CpuFeatures::from_target(CpuTarget::Avx2), host)] }
             else { vec![CpuFeatures::from_target(CpuTarget::Scalar)] }

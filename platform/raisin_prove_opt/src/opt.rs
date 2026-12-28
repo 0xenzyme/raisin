@@ -589,7 +589,7 @@ fn optimize_fn(
                     touched.push(di);
                     out.push(MirInst::Copy { dst, src, ty });
                 }
-                MirInst::Unary { dst, op, src, ty } => {
+                MirInst::Unary { dst, op, src, ty, span } => {
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
@@ -614,9 +614,9 @@ fn optimize_fn(
                             }
                         }
                     }
-                    out.push(MirInst::Unary { dst, op, src, ty });
+                    out.push(MirInst::Unary { dst, op, src, ty, span });
                 }
-                MirInst::Cast { dst, src, from, to } => {
+                MirInst::Cast { dst, src, from, to, span } => {
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
@@ -641,9 +641,9 @@ fn optimize_fn(
                             continue;
                         }
                     }
-                    out.push(MirInst::Cast { dst, src, from, to });
+                    out.push(MirInst::Cast { dst, src, from, to, span });
                 }
-                MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven } => {
+                MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven, span } => {
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
@@ -725,7 +725,7 @@ fn optimize_fn(
                                     touched.push(sh as usize);
                                     stats.strength_reduced += 1;
                                     out.push(MirInst::ConstInt { dst: sh, ty, val: rv.trailing_zeros() as u64 });
-                                    out.push(MirInst::Binary { dst, op: BinOp::Shl, lhs, rhs: sh, ty, no_overflow_proven });
+                                    out.push(MirInst::Binary { dst, op: BinOp::Shl, lhs, rhs: sh, ty, no_overflow_proven, span });
                                     continue;
                                 }
                                 BinOp::Div if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 && rv.trailing_zeros() < bit_w => {
@@ -742,7 +742,7 @@ fn optimize_fn(
                                     touched.push(sh as usize);
                                     stats.strength_reduced += 1;
                                     out.push(MirInst::ConstInt { dst: sh, ty, val: rv.trailing_zeros() as u64 });
-                                    out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs, rhs: sh, ty, no_overflow_proven: true });
+                                    out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs, rhs: sh, ty, no_overflow_proven: true, span });
                                     continue;
                                 }
                                 BinOp::Div if ty == PrimType::U64 && rv >= 3 && !rv.is_power_of_two() && rv < (1u64 << 63) => {
@@ -772,23 +772,23 @@ fn optimize_fn(
                                         } else {
                                             let sh_reg = alloc_u64(Some(post_sh as u64));
                                             out.push(MirInst::ConstInt { dst: sh_reg, ty: PrimType::U64, val: post_sh as u64 });
-                                            out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs: hi_reg, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                            out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs: hi_reg, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                         }
                                     } else {
                                         let diff_r = alloc_u64(None);
                                         let one_r = alloc_u64(Some(1));
                                         let half_r = alloc_u64(None);
                                         let sum_r = alloc_u64(None);
-                                        out.push(MirInst::Binary { dst: diff_r, op: BinOp::SubWrap, lhs, rhs: hi_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                        out.push(MirInst::Binary { dst: diff_r, op: BinOp::SubWrap, lhs, rhs: hi_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                         out.push(MirInst::ConstInt { dst: one_r, ty: PrimType::U64, val: 1 });
-                                        out.push(MirInst::Binary { dst: half_r, op: BinOp::Shr, lhs: diff_r, rhs: one_r, ty: PrimType::U64, no_overflow_proven: true });
-                                        out.push(MirInst::Binary { dst: sum_r, op: BinOp::AddWrap, lhs: hi_reg, rhs: half_r, ty: PrimType::U64, no_overflow_proven: true });
+                                        out.push(MirInst::Binary { dst: half_r, op: BinOp::Shr, lhs: diff_r, rhs: one_r, ty: PrimType::U64, no_overflow_proven: true, span });
+                                        out.push(MirInst::Binary { dst: sum_r, op: BinOp::AddWrap, lhs: hi_reg, rhs: half_r, ty: PrimType::U64, no_overflow_proven: true, span });
                                         if post_sh == 0 {
                                             out.push(MirInst::Copy { dst, src: sum_r, ty: MirType::Prim(PrimType::U64) });
                                         } else {
                                             let sh_reg = alloc_u64(Some(post_sh as u64));
                                             out.push(MirInst::ConstInt { dst: sh_reg, ty: PrimType::U64, val: post_sh as u64 });
-                                            out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs: sum_r, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                            out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs: sum_r, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                         }
                                     }
                                     stats.strength_reduced += 1;
@@ -822,7 +822,7 @@ fn optimize_fn(
                                             let sh_reg = alloc_u64(Some(post_sh as u64));
                                             let qr = alloc_u64(None);
                                             out.push(MirInst::ConstInt { dst: sh_reg, ty: PrimType::U64, val: post_sh as u64 });
-                                            out.push(MirInst::Binary { dst: qr, op: BinOp::Shr, lhs: hi_reg, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                            out.push(MirInst::Binary { dst: qr, op: BinOp::Shr, lhs: hi_reg, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                             qr
                                         }
                                     } else {
@@ -830,25 +830,25 @@ fn optimize_fn(
                                         let one_r = alloc_u64(Some(1));
                                         let half_r = alloc_u64(None);
                                         let sum_r = alloc_u64(None);
-                                        out.push(MirInst::Binary { dst: diff_r, op: BinOp::SubWrap, lhs, rhs: hi_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                        out.push(MirInst::Binary { dst: diff_r, op: BinOp::SubWrap, lhs, rhs: hi_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                         out.push(MirInst::ConstInt { dst: one_r, ty: PrimType::U64, val: 1 });
-                                        out.push(MirInst::Binary { dst: half_r, op: BinOp::Shr, lhs: diff_r, rhs: one_r, ty: PrimType::U64, no_overflow_proven: true });
-                                        out.push(MirInst::Binary { dst: sum_r, op: BinOp::AddWrap, lhs: hi_reg, rhs: half_r, ty: PrimType::U64, no_overflow_proven: true });
+                                        out.push(MirInst::Binary { dst: half_r, op: BinOp::Shr, lhs: diff_r, rhs: one_r, ty: PrimType::U64, no_overflow_proven: true, span });
+                                        out.push(MirInst::Binary { dst: sum_r, op: BinOp::AddWrap, lhs: hi_reg, rhs: half_r, ty: PrimType::U64, no_overflow_proven: true, span });
                                         if post_sh == 0 {
                                             sum_r
                                         } else {
                                             let sh_reg = alloc_u64(Some(post_sh as u64));
                                             let qr = alloc_u64(None);
                                             out.push(MirInst::ConstInt { dst: sh_reg, ty: PrimType::U64, val: post_sh as u64 });
-                                            out.push(MirInst::Binary { dst: qr, op: BinOp::Shr, lhs: sum_r, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                            out.push(MirInst::Binary { dst: qr, op: BinOp::Shr, lhs: sum_r, rhs: sh_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                             qr
                                         }
                                     };
                                     let d_reg = alloc_u64(Some(rv));
                                     let qd_reg = alloc_u64(None);
                                     out.push(MirInst::ConstInt { dst: d_reg, ty: PrimType::U64, val: rv });
-                                    out.push(MirInst::Binary { dst: qd_reg, op: BinOp::MulWrap, lhs: q_reg, rhs: d_reg, ty: PrimType::U64, no_overflow_proven: true });
-                                    out.push(MirInst::Binary { dst, op: BinOp::SubWrap, lhs, rhs: qd_reg, ty: PrimType::U64, no_overflow_proven: true });
+                                    out.push(MirInst::Binary { dst: qd_reg, op: BinOp::MulWrap, lhs: q_reg, rhs: d_reg, ty: PrimType::U64, no_overflow_proven: true, span });
+                                    out.push(MirInst::Binary { dst, op: BinOp::SubWrap, lhs, rhs: qd_reg, ty: PrimType::U64, no_overflow_proven: true, span });
                                     stats.strength_reduced += 1;
                                     continue;
                                 }
@@ -866,14 +866,14 @@ fn optimize_fn(
                                     touched.push(mk as usize);
                                     stats.strength_reduced += 1;
                                     out.push(MirInst::ConstInt { dst: mk, ty, val: rv - 1 });
-                                    out.push(MirInst::Binary { dst, op: BinOp::BitAnd, lhs, rhs: mk, ty, no_overflow_proven: true });
+                                    out.push(MirInst::Binary { dst, op: BinOp::BitAnd, lhs, rhs: mk, ty, no_overflow_proven: true, span });
                                     continue;
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    out.push(MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven });
+                    out.push(MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven, span });
                 }
                 MirInst::BitRot { dst, val, count, is_left, is_u64 } => {
                     let di = dst as usize;
@@ -1115,6 +1115,7 @@ fn optimize_fn(
                 | MirInst::BitRot { .. }
                 | MirInst::MulHiU64 { .. }
                 | MirInst::BitCtz64 { .. }
+                | MirInst::CpuCaps { .. }
                 | MirInst::RodataSlice { .. }
                 | MirInst::AggregateMake { .. }
                 | MirInst::AggregateGet { .. } => true,
@@ -1234,7 +1235,7 @@ fn for_each_inst_use_opt(inst: &MirInst, mut mark: impl FnMut(VReg)) {
         MirInst::InoutWriteBack { param, val, .. } => { mark(*param); mark(*val); }
         MirInst::LoopHint { iv, start, end, .. } => { mark(*iv); mark(*start); mark(*end); }
         MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. }
-        | MirInst::RodataSlice { .. } => {}
+        | MirInst::RodataSlice { .. } | MirInst::CpuCaps { .. } => {}
     }
 }
 
@@ -1247,7 +1248,7 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
         | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
         | MirInst::ByteLoadLe { dst, .. } | MirInst::ByteLoadBe { dst, .. }
-        | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::BitCtz64 { dst, .. }
+        | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::BitCtz64 { dst, .. } | MirInst::CpuCaps { dst }
         | MirInst::SimdEqMaskU8 { dst, .. } | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. } | MirInst::ChaCha20Xor { dst, .. } | MirInst::Poly1305Blocks { dst, .. }
         | MirInst::Crc32Slice { dst, .. } | MirInst::AeadChaCha20Poly1305 { dst, .. }
@@ -1349,6 +1350,9 @@ fn count_defs_and_uses_exhaustive(
                 }
                 MirInst::BitCtz64 { dst, src } => {
                     inc(&mut defs, *dst); inc(&mut uses, *src);
+                }
+                MirInst::CpuCaps { dst } => {
+                    inc(&mut defs, *dst);
                 }
                 MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *byte_off); inc(&mut uses, *needle);
@@ -1507,7 +1511,7 @@ fn coalesce_single_def_copies(
                     && defs[ti] == 1
                     && uses[ti] == 1
                     && !is_last_arm_copy
-                    && matches!(f.vreg_types[xi], MirType::Prim(_))
+                    && matches!(f.vreg_types[xi], MirType::Prim(_) | MirType::Simd(_))
                     && f.vreg_types[ti] == f.vreg_types[xi];
                 if ok_scalar {
                     let rewritten = match &cur {
@@ -1519,19 +1523,42 @@ fn coalesce_single_def_copies(
                                 bounds: *bounds, align: *align, alias: *alias, span: *span,
                             })
                         }
-                        MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven }
+                        MirInst::SimdLoad { dst, base, index, col, ty, bounds, align, alias, span }
+                            if *dst == t && *base != x && *index != x =>
+                        {
+                            Some(MirInst::SimdLoad {
+                                dst: x, base: *base, index: *index, col: *col, ty: *ty,
+                                bounds: *bounds, align: *align, alias: *alias, span: *span,
+                            })
+                        }
+                        MirInst::SimdBroadcast { dst, scalar, ty } if *dst == t && *scalar != x => {
+                            Some(MirInst::SimdBroadcast { dst: x, scalar: *scalar, ty: *ty })
+                        }
+                        MirInst::SimdFma { dst, a, b, c, ty } if *dst == t => {
+                            Some(MirInst::SimdFma { dst: x, a: *a, b: *b, c: *c, ty: *ty })
+                        }
+                        MirInst::SimdBin { dst, op, lhs, rhs, ty } if *dst == t => {
+                            Some(MirInst::SimdBin { dst: x, op: *op, lhs: *lhs, rhs: *rhs, ty: *ty })
+                        }
+                        MirInst::SimdUnary { dst, op, src, ty } if *dst == t => {
+                            Some(MirInst::SimdUnary { dst: x, op: *op, src: *src, ty: *ty })
+                        }
+                        MirInst::SimdSelect { dst, mask, a, b, ty } if *dst == t && *mask != x => {
+                            Some(MirInst::SimdSelect { dst: x, mask: *mask, a: *a, b: *b, ty: *ty })
+                        }
+                        MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven, span }
                             if *dst == t && *rhs != x =>
                         {
                             Some(MirInst::Binary {
                                 dst: x, op: *op, lhs: *lhs, rhs: *rhs, ty: *ty,
-                                no_overflow_proven: *no_overflow_proven,
+                                no_overflow_proven: *no_overflow_proven, span: *span,
                             })
                         }
-                        MirInst::Unary { dst, op, src, ty } if *dst == t => {
-                            Some(MirInst::Unary { dst: x, op: *op, src: *src, ty: *ty })
+                        MirInst::Unary { dst, op, src, ty, span } if *dst == t => {
+                            Some(MirInst::Unary { dst: x, op: *op, src: *src, ty: *ty, span: *span })
                         }
-                        MirInst::Cast { dst, src, from, to } if *dst == t && *src != x => {
-                            Some(MirInst::Cast { dst: x, src: *src, from: *from, to: *to })
+                        MirInst::Cast { dst, src, from, to, span } if *dst == t && *src != x => {
+                            Some(MirInst::Cast { dst: x, src: *src, from: *from, to: *to, span: *span })
                         }
                         MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span }
                             if *dst == t && *base != x && *byte_off != x =>
@@ -1842,7 +1869,7 @@ fn analyze_inline_candidate(
 fn visit_inst_uses(inst: &MirInst, mut f: impl FnMut(VReg)) {
     match inst {
         MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. }
-        | MirInst::RodataSlice { .. } => {}
+        | MirInst::RodataSlice { .. } | MirInst::CpuCaps { .. } => {}
         MirInst::Copy { src, .. } | MirInst::Unary { src, .. } | MirInst::Cast { src, .. }
         | MirInst::SliceLen { slice: src, .. } | MirInst::SimdBroadcast { scalar: src, .. }
         | MirInst::SimdUnary { src, .. } | MirInst::SimdReduce { src, .. }
@@ -1913,11 +1940,11 @@ fn remap_inlined_inst(
             let s = m(*src);
             if d == s { None } else { Some(MirInst::Copy { dst: d, src: s, ty: ty.clone() }) }
         }
-        MirInst::Unary { dst, op, src, ty } => Some(MirInst::Unary { dst: m(*dst), op: *op, src: m(*src), ty: *ty }),
-        MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven } => Some(MirInst::Binary {
-            dst: m(*dst), op: *op, lhs: m(*lhs), rhs: m(*rhs), ty: *ty, no_overflow_proven: *no_overflow_proven,
+        MirInst::Unary { dst, op, src, ty, span } => Some(MirInst::Unary { dst: m(*dst), op: *op, src: m(*src), ty: *ty, span: *span }),
+        MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven, span } => Some(MirInst::Binary {
+            dst: m(*dst), op: *op, lhs: m(*lhs), rhs: m(*rhs), ty: *ty, no_overflow_proven: *no_overflow_proven, span: *span,
         }),
-        MirInst::Cast { dst, src, from, to } => Some(MirInst::Cast { dst: m(*dst), src: m(*src), from: *from, to: *to }),
+        MirInst::Cast { dst, src, from, to, span } => Some(MirInst::Cast { dst: m(*dst), src: m(*src), from: *from, to: *to, span: *span }),
         MirInst::SliceLen { dst, slice } => Some(MirInst::SliceLen { dst: m(*dst), slice: m(*slice) }),
         // Soundness: reset inlined NoAlias(id) to MayAlias so callee param IDs never collide with caller param IDs!
         MirInst::Load { dst, base, index, elem, col, bounds, align, span, .. } => Some(MirInst::Load {
@@ -1988,6 +2015,7 @@ fn remap_inlined_inst(
         MirInst::BitCtz64 { dst, src } => Some(MirInst::BitCtz64 {
             dst: m(*dst), src: m(*src),
         }),
+        MirInst::CpuCaps { dst } => Some(MirInst::CpuCaps { dst: m(*dst) }),
         MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, bounds, span } => Some(MirInst::SimdEqMaskU8 {
             dst: m(*dst), base: m(*base), byte_off: m(*byte_off), needle: m(*needle), bounds: *bounds, span: *span,
         }),

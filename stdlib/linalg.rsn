@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::linalg;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.11 1:1 SciPy `scipy.linalg` Linear Algebra Suite (f64)
+// Layered directly atop `stdlib::blas` (zero external LAPACK/C/Fortran deps!):
+//   - Norms: `norm_l2`, `norm_fro`
+//   - Triangular: `solve_triangular`
+//   - SPD Cholesky: `cholesky`, `cho_solve`
+//   - Partial-Pivoting LU: `lu_factor`, `lu_solve`, `solve`, `det`, `inv`
+//   - Orthogonal Decomposition: `qr` (Modified Gram-Schmidt QR)
+// ============================================================================
+
+fn norm_l2(x: Slice<f64>) -> f64 effect(pure) {
+    return blas::dnrm2(x.len, x);
+}
+
+@verify(checked)
+fn norm_fro(m: u64, n: u64, a: Slice<f64>, lda: u64) -> f64 effect(pure) {
+    let mut ssq: f64 = 0.0;
+    for i in 0..m {
+        let ro: u64 = i *% lda;
+        for j in 0..n {
+            let v: f64 = a[ro +% j];
+            ssq = ssq + v * v;
+        }
+    }
+    return math::sqrt_f64(ssq);
+}
+
+/// Solve `op(A) * x = b` where `A` is triangular (`lower = true` => lower triangular).
+@verify(checked)
+fn solve_triangular(
+    lower: bool, trans: bool, unit_diag: bool,
+    n: u64, a: Slice<f64>, lda: u64, b: inout MutSlice<f64>
+) -> void effect(pure) {
+    blas::dtrsv(!lower, trans, unit_diag, n, a, lda, b);
+}
+
+/// Lower-triangular Cholesky factorization `A = L * L^T` for symmetric positive-definite `A` (in-place in `l_out`).
+/// Returns `0` on success, or `k + 1` (1-based) if the leading minor `k` is not positive definite.
+@verify(checked)
+fn cholesky(n: u64, a: Slice<f64>, lda: u64, l_out: inout MutSlice<f64>, ldl: u64) -> u64 effect(pure) {
+    for i in 0..n {
+        let lo_i: u64 = i *% ldl;
+        for j in 0..n { l_out[lo_i +% j] = 0.0; }
+    }
+    for i in 0..n {
+        let lo_i: u64 = i *% ldl;
+        for j in 0..(i +% 1u64) {
+            let lo_j: u64 = j *% ldl;
+            let mut sum: f64 = a[i *% lda +% j];
+            for k in 0..j {
+                sum = sum - l_out[lo_i +% k] * l_out[lo_j +% k];
+            }
+            if i == j {
+                if sum <= 0.0 { return i +% 1u64; }
+                l_out[lo_i +% j] = math::sqrt_f64(sum);
+            } else {
+                l_out[lo_i +% j] = sum / l_out[lo_j +% j];
+            }
+        }
+    }
+    return 0u64;
+}
+
+/// Solve `A * x = b` given lower Cholesky factor `L` (`A = L * L^T`), overwriting `b` with `x`.
+@verify(checked)
+fn cho_solve(n: u64, l: Slice<f64>, ldl: u64, b: inout MutSlice<f64>) -> void effect(pure) {
+    // Forward solve: L * y = b
+    blas::dtrsv(false, false, false, n, l, ldl, b);
+    // Backward solve: L^T * x = y
+    blas::dtrsv(false, true, false, n, l, ldl, b);
+}
+
+/// Partial-pivoting LU factorization `P * A = L * U` (in-place compact storage in `lu`, row swaps in `piv`).
+/// Returns `0` on success, or `k + 1` if pivot `k` is singular; writes permutation sign (`+1`/`-1`) to `sign`.
+@verify(checked)
+fn lu_factor(
+    n: u64, lu: inout MutSlice<f64>, ldl: u64, piv: inout MutSlice<u64>, sign: inout i64
+) -> u64 effect(pure) {
+    sign = 1i64;
+    for i in 0..n { piv[i] = i; }
+    for k in 0..n {
+        let mut best_r: u64 = k;
+        let mut best_v: f64 = math::abs_f64(lu[k *% ldl +% k]);
+        for r in (k +% 1u64)..n {
+            let v: f64 = math::abs_f64(lu[r *% ldl +% k]);
+            if v > best_v {
+                best_v = v;
+                best_r = r;
+            }
+        }
+        if best_v == 0.0 { return k +% 1u64; }
+        if best_r != k {
+            let tp: u64 = piv[k];
+            piv[k] = piv[best_r];
+            piv[best_r] = tp;
+            sign = -sign;
+            let rk: u64 = k *% ldl;
+            let rb: u64 = best_r *% ldl;
+            for j in 0..n {
+                let tmp: f64 = lu[rk +% j];
+                lu[rk +% j] = lu[rb +% j];
+                lu[rb +% j] = tmp;
+            }
+        }
+        let diag: f64 = lu[k *% ldl +% k];
+        let rk: u64 = k *% ldl;
+        for i in (k +% 1u64)..n {
+            let ri: u64 = i *% ldl;
+            let mult: f64 = lu[ri +% k] / diag;
+            lu[ri +% k] = mult;
+            for j in (k +% 1u64)..n {
+                lu[ri +% j] = lu[ri +% j] - mult * lu[rk +% j];
+            }
+        }
+    }
+    return 0u64;
+}
+
+/// Solve `A * x = b` from precomputed `(lu, piv)` (writes solution `x` into `x_out`).
+@verify(checked)
+fn lu_solve(
+    n: u64, lu: Slice<f64>, ldl: u64, piv: Slice<u64>,
+    b: Slice<f64>, x_out: inout MutSlice<f64>
+) -> void effect(pure) {
+    for i in 0..n {
+        x_out[i] = b[piv[i]];
+    }
+    // Forward solve: unit lower L * y = P * b
+    blas::dtrsv(false, false, true, n, lu, ldl, x_out);
+    // Backward solve: upper U * x = y
+    blas::dtrsv(true, false, false, n, lu, ldl, x_out);
+}
+
+/// One-shot linear system solver `A * x = b` (`scipy.linalg.solve`), returns `0` on success.
+@verify(checked)
+fn solve(n: u64, a: Slice<f64>, lda: u64, b: Slice<f64>, x_out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let cap: u64 = (n *% n *% 8u64) +% (n *% 8u64) +% 4096u64;
+    arena work(cap) {
+        let mut lu: MutSlice<f64> = work.alloc_slice::<f64>(n *% n);
+        let mut piv: MutSlice<u64> = work.alloc_slice::<u64>(n);
+        for i in 0..n {
+            for j in 0..n { lu[i *% n +% j] = a[i *% lda +% j]; }
+        }
+        let mut sign: i64 = 1i64;
+        let rc: u64 = lu_factor(n, lu, n, piv, sign);
+        if rc != 0u64 { return rc; }
+        lu_solve(n, lu, n, piv, b, x_out);
+    }
+    return 0u64;
+}
+
+/// Matrix determinant `det(A)` via partial-pivoting LU (`scipy.linalg.det`).
+@verify(checked)
+fn det(n: u64, a: Slice<f64>, lda: u64) -> f64 effect(pure) {
+    if n == 0u64 { return 1.0; }
+    let mut res: f64 = 0.0;
+    let cap: u64 = (n *% n *% 8u64) +% (n *% 8u64) +% 4096u64;
+    arena work(cap) {
+        let mut lu: MutSlice<f64> = work.alloc_slice::<f64>(n *% n);
+        let mut piv: MutSlice<u64> = work.alloc_slice::<u64>(n);
+        for i in 0..n {
+            for j in 0..n { lu[i *% n +% j] = a[i *% lda +% j]; }
+        }
+        let mut sign: i64 = 1i64;
+        let rc: u64 = lu_factor(n, lu, n, piv, sign);
+        if rc != 0u64 { return 0.0; }
+        let mut prod: f64 = sign as f64;
+        for i in 0..n { prod = prod * lu[i *% n +% i]; }
+        res = prod;
+    }
+    return res;
+}
+
+/// Matrix inverse `A^{-1}` (`scipy.linalg.inv`) via LU + `n` triangular solves. Returns `0` on success.
+@verify(checked)
+fn inv(n: u64, a: Slice<f64>, lda: u64, a_inv: inout MutSlice<f64>, ldi: u64) -> u64 effect(pure) {
+    let cap: u64 = (n *% n *% 8u64) +% (n *% 24u64) +% 4096u64;
+    arena work(cap) {
+        let mut lu: MutSlice<f64> = work.alloc_slice::<f64>(n *% n);
+        let mut piv: MutSlice<u64> = work.alloc_slice::<u64>(n);
+        let mut e_col: MutSlice<f64> = work.alloc_slice::<f64>(n);
+        let mut x_col: MutSlice<f64> = work.alloc_slice::<f64>(n);
+        for i in 0..n {
+            for j in 0..n { lu[i *% n +% j] = a[i *% lda +% j]; }
+        }
+        let mut sign: i64 = 1i64;
+        let rc: u64 = lu_factor(n, lu, n, piv, sign);
+        if rc != 0u64 { return rc; }
+        for col in 0..n {
+            for i in 0..n {
+                if i == col { e_col[i] = 1.0; } else { e_col[i] = 0.0; }
+            }
+            lu_solve(n, lu, n, piv, e_col, x_col);
+            for i in 0..n { a_inv[i *% ldi +% col] = x_col[i]; }
+        }
+    }
+    return 0u64;
+}
+
+/// Reduced QR decomposition `A (m x n, m >= n) = Q (m x n) * R (n x n)` via Modified Gram-Schmidt
+/// with re-orthogonalization for full double-precision orthogonality (`||Q^T Q - I|| < 1e-14`).
+@verify(checked)
+fn qr(
+    m: u64, n: u64, a: Slice<f64>, lda: u64,
+    q_out: inout MutSlice<f64>, ldq: u64,
+    r_out: inout MutSlice<f64>, ldr: u64
+) -> void effect(pure) {
+    for i in 0..m {
+        for j in 0..n { q_out[i *% ldq +% j] = a[i *% lda +% j]; }
+    }
+    for i in 0..n {
+        for j in 0..n { r_out[i *% ldr +% j] = 0.0; }
+    }
+    for k in 0..n {
+        // Two-pass Modified Gram-Schmidt against previous orthonormal columns 0..k
+        for _pass in 0..2u64 {
+            for j in 0..k {
+                let mut dot: f64 = 0.0;
+                for i in 0..m { dot = dot + q_out[i *% ldq +% j] * q_out[i *% ldq +% k]; }
+                r_out[j *% ldr +% k] = r_out[j *% ldr +% k] + dot;
+                for i in 0..m {
+                    q_out[i *% ldq +% k] = q_out[i *% ldq +% k] - dot * q_out[i *% ldq +% j];
+                }
+            }
+        }
+        let mut ssq: f64 = 0.0;
+        for i in 0..m {
+            let v: f64 = q_out[i *% ldq +% k];
+            ssq = ssq + v * v;
+        }
+        let nrm: f64 = math::sqrt_f64(ssq);
+        r_out[k *% ldr +% k] = nrm;
+        if nrm > 0.0 {
+            let inv_nrm: f64 = 1.0 / nrm;
+            for i in 0..m { q_out[i *% ldq +% k] = q_out[i *% ldq +% k] * inv_nrm; }
+        }
+    }
+}
+
+@test
+fn test_linalg_cholesky_lu_solve_det_inv_and_qr() -> u64 effect(pure) {
+    arena a(131072u64) {
+        // SPD matrix A = [[4, 12, -16], [12, 37, -43], [-16, -43, 98]]
+        // Exact Cholesky L = [[2, 0, 0], [6, 1, 0], [-8, 5, 3]], det(A) = (2*1*3)^2 = 36
+        let mut ma: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        ma[0u64] = 4.0;   ma[1u64] = 12.0;  ma[2u64] = -16.0;
+        ma[3u64] = 12.0;  ma[4u64] = 37.0;  ma[5u64] = -43.0;
+        ma[6u64] = -16.0; ma[7u64] = -43.0; ma[8u64] = 98.0;
+
+        let mut ml: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        if cholesky(3u64, ma, 3u64, ml, 3u64) != 0u64 { return 1u64; }
+        if math::abs_f64(ml[0u64] - 2.0) > 1.0e-12 || math::abs_f64(ml[8u64] - 3.0) > 1.0e-12 || math::abs_f64(ml[7u64] - 5.0) > 1.0e-12 { return 2u64; }
+
+        let mut b: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        // True x = [1, 2, -1] => A*x = [4+24+16, 12+74+43, -16-86-98] = [44, 129, -200]
+        b[0u64] = 44.0; b[1u64] = 129.0; b[2u64] = -200.0;
+        let mut x_lu: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        if solve(3u64, ma, 3u64, b, x_lu) != 0u64 { return 3u64; }
+        if math::abs_f64(x_lu[0u64] - 1.0) > 1.0e-11 || math::abs_f64(x_lu[1u64] - 2.0) > 1.0e-11 || math::abs_f64(x_lu[2u64] + 1.0) > 1.0e-11 { return 4u64; }
+
+        cho_solve(3u64, ml, 3u64, b);
+        if math::abs_f64(b[0u64] - 1.0) > 1.0e-11 || math::abs_f64(b[1u64] - 2.0) > 1.0e-11 || math::abs_f64(b[2u64] + 1.0) > 1.0e-11 { return 5u64; }
+
+        let d: f64 = det(3u64, ma, 3u64);
+        if math::abs_f64(d - 36.0) > 1.0e-11 { return 6u64; }
+
+        let mut ainv: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        let mut prod: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        if inv(3u64, ma, 3u64, ainv, 3u64) != 0u64 { return 7u64; }
+        blas::dgemm(false, false, 3u64, 3u64, 3u64, 1.0, ma, 3u64, ainv, 3u64, 0.0, prod, 3u64);
+        if math::abs_f64(prod[0u64] - 1.0) > 1.0e-11 || math::abs_f64(prod[1u64]) > 1.0e-11 || math::abs_f64(prod[8u64] - 1.0) > 1.0e-11 { return 8u64; }
+
+        // QR factorization: Q * R == A and Q^T * Q == I
+        let mut mq: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        let mut mr: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        qr(3u64, 3u64, ma, 3u64, mq, 3u64, mr, 3u64);
+        let mut rec: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        blas::dgemm(false, false, 3u64, 3u64, 3u64, 1.0, mq, 3u64, mr, 3u64, 0.0, rec, 3u64);
+        for idx in 0..9u64 {
+            if math::abs_f64(rec[idx] - ma[idx]) > 1.0e-10 { return 9u64; }
+        }
+        let mut qtq: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        blas::dgemm(true, false, 3u64, 3u64, 3u64, 1.0, mq, 3u64, mq, 3u64, 0.0, qtq, 3u64);
+        if math::abs_f64(qtq[0u64] - 1.0) > 1.0e-12 || math::abs_f64(qtq[1u64]) > 1.0e-12 || math::abs_f64(qtq[8u64] - 1.0) > 1.0e-12 { return 10u64; }
+    }
+    return 0u64;
+}

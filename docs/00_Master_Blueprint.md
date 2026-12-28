@@ -28,6 +28,7 @@ DECIDE sota_perf_envelope=linear_scan_regalloc_plus_dense_compile_plus_b1_to_b10
 DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_syscalls_and_impl_generics because real external .rsn programs (interactive TUI/games, multi-module apps, builders/FSMs/Result-Option) require cross-module const/fn/struct/enum hygiene, CWD-independent --stdlib discovery, true scalar/enum/field inout write-back with prover/opt invalidation, strict nonzero @test failure, freestanding clock_gettime/nanosleep/ppoll/ioctl syscalls, and zero-cost impl methods + generic Option/Result + loop/or-patterns; else silent miscompiles and toy single-file ergonomics
 DECIDE v09_issue_refactor_hardening=short_circuit_cfg_strict_const_orthogonal_isa_avx2_4block_rfc8489_20b_stun_and_prover_contracts because community issues #6-#18 expose critical soundness (eager &&/||, unchecked const, missing-main ET_EXEC), portability (Avx512-coupled SHA-NI SIGILL, AVX2 scalar ChaCha20), interop (20B Chromium STUN rejected), and prover/DX gaps (contract folding, callee ensures, monotone a*w+b, RefEval depth 64, v0.4 cache salt, trap diagnostics) locked via 1-round Carbon Grill (docs/grills/carbon_grill_v09_refactor.md)
 DECIDE v010_minimalist_core=single_point_invariants_plus_six_pareto_cuts because 7 single-point invariants seal all 24 live-verified P0 soundness/codegen/ABI/frontend bugs and 6 minimalist compiler cuts (0 new MirType, 0 regalloc rewrite) deliver 5x-15x large-module compile speedups, universal STLF-free prologues, MulHiU64 constant div/rem, natural-loop LICM, memory-operand bounds checks, and u64-bitmask byte-SIMD/ctz/prefetch without LLVM/13-GPR/io_uring complexity
+DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwarf_plus_20_issues because unifying all 6 P0 fixes (#47/#43/#32/#48/#37/#46), 13 Prover/Contract P1s (#23/#26/#27/#29/#30/#31/#33/#34/#35/#36/#40/#41/#42/#44), #7 runtime --cpu dispatch, #9 minimal DWARF .debug_line, YMM/ZMM vector regalloc, and f64 SIMD parity directly powers a complete JEDEC-aware OpenBLAS/MKL/cuBLAS superset + 1:1 NumPy/SciPy/Pandas pure-.rsn stack while cleanly keeping strictly non-BLAS work (#7 AES-NI, #8 [T;N]/threads, #9 ET_DYN, #24 ARM64, #25 daemon syscalls, #39) OPEN
 ```
 
 ## Checklist
@@ -129,4 +130,15 @@ DECIDE v010_minimalist_core=single_point_invariants_plus_six_pareto_cuts because
   - budget: loc<1800
   - est_loc: 920
   - estimate_basis: wave11_v010_silicon.json OFAT silicon receipt (~220 LOC) + verified unified per-column medal GRAND_TABLE_V010.md (~160 LOC) + README.md & docs/GUIDE.md v0.10 updates (~420 LOC) + M-012.sh chaining PLT-012/X86-012/VER-012/M-011 & b3ehive validate (~120 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-013] Wave-12 `v0.11` Complete JEDEC-Aware BLAS (OpenBLAS/MKL/cuBLAS Superset), 1:1 NumPy/SciPy/Pandas Ergonomics, YMM/ZMM Vector Regalloc, Runtime `--cpu dispatch`, DWARF `.debug_line` & A+C 20-Issue Closure (`docs/V011_BLAS_BLUEPRINT.md`, `docs/learn/blas_numpy_scipy_pandas_jedec_1to1.md`): Execute Full v0.11 Stack (`plt#PLT-013` + `x86#X86-013` + `ver#VER-013`), Run Differential & Numerical Benchmark Suite (BLAS L1/L2/L3 `SGEMM`/`DGEMM`/Strided-Batched/Packed/Bias+Act, Contiguous Broadcast & JEDEC Skew-Stride Packing, SciPy `linalg` LU/Cholesky/QR/TRSM, Pandas/Polars Columnar Filter+GroupBy, `0`-Error Parity Across `RefEval` & `Scalar`/`AVX2`/`AVX-512`/`Dispatch`), Record `verify/waves/wave12_v011_blas.json`, Render & Mechanically Lint Unified Per-Column Medal `verify/GRAND_TABLE_V011.md` & `README.md` (`raisin table --lint-file`), Update `docs/GUIDE.md`, Preserve `M-001.sh`–`M-012.sh` / `VER-007.sh`–`VER-012.sh` / `formal/coverage_obligations.json` Untouched & Green (`0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`), and Certify Full `b3ehive` Stack
+  - layer: L29
+  - depends_on: [M-012, x86#X86-013, ver#VER-013]
+  - owned_paths: verify/waves/wave12_v011_blas.json, verify/GRAND_TABLE_V011.md, README.md, docs/GUIDE.md, verify/gates/M-013.sh
+  - oracle: verify/gates/M-013.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 960
+  - estimate_basis: wave12_v011_blas.json verification & benchmark receipt (~240 LOC) + verified unified per-column medal GRAND_TABLE_V011.md (~180 LOC) + README.md & docs/GUIDE.md v0.11 BLAS/NumPy/SciPy/Pandas/FFI updates (~420 LOC) + M-013.sh chaining PLT-013/X86-013/VER-013/M-012 & b3ehive validate (~120 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

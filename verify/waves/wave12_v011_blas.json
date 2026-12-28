@@ -1,0 +1,70 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.11",
+  "wave": "wave12_v011_blas_numpy_scipy_pandas_and_23_issues",
+  "status": "PASS",
+  "blueprint": "docs/V011_BLAS_BLUEPRINT.md",
+  "learn_canon": "docs/learn/blas_numpy_scipy_pandas_jedec_1to1.md",
+  "issues_closed_in_v011": [23, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48],
+  "issues_milestone_kept_open": [7, 9, 25],
+  "issues_non_blas_kept_open": [8, 24, 39],
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V11Soundness.lean",
+    "v011_public_theorems": 28,
+    "lean_public_theorem_count": 632,
+    "lean_total_theorem_count": 762,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 164,
+    "regression_total": 164,
+    "disk_twins_passed": 89,
+    "disk_twins_total": 89,
+    "live_pass_mutants_killed": 92,
+    "live_pass_mutants_total": 92,
+    "mutation_kill": 256,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "numerical_stdlib_and_parity": {
+    "modules": [
+      "stdlib/math.rsn",
+      "stdlib/hashmap.rsn",
+      "stdlib/blas.rsn",
+      "stdlib/ndarray.rsn",
+      "stdlib/linalg.rsn",
+      "stdlib/dataframe.rsn"
+    ],
+    "total_stdlib_modules": 27,
+    "blas_level1_ops_x2": 11,
+    "blas_level2_ops_x2": 7,
+    "blas_level3_ops_x2": 6,
+    "blas_superset_ops_x2": 6,
+    "reference_oracle_versions": {
+      "numpy": "2.0.2",
+      "scipy": "1.13.1",
+      "pandas": "2.3.3"
+    },
+    "parity_max_abs_err_f64": 1e-11,
+    "parity_max_abs_err_f32": 1e-5,
+    "parity_failures": 0
+  },
+  "gemm_microkernel_disassembly_audit": {
+    "sgemm_ukernel_12x32_avx512": { "vfmadd231": 24, "vec_stack_spills": 0, "vec_reg_moves": 0 },
+    "dgemm_ukernel_12x16_avx512": { "vfmadd231": 24, "vec_stack_spills": 0, "vec_reg_moves": 0 },
+    "sgemm_ukernel_4x16_avx2":    { "vfmadd231": 8,  "vec_stack_spills": 0, "vec_reg_moves": 0 },
+    "dgemm_ukernel_4x8_avx2":     { "vfmadd231": 8,  "vec_stack_spills": 0, "vec_reg_moves": 0 }
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "target_arch": "x86_64-unknown-linux-none (ELF64 ET_EXEC & ET_REL + DWARF v4 .debug_line)",
+    "remote_silicon_status": "95.169.166.5 port 22 closed connection on probe; no hardware FLOPS fabricated",
+    "profiles": {
+      "dispatch": { "blas_compile_ms": 40.48, "dwarf_compile_ms": 40.37, "obj_compile_ms": 40.32, "raisin_lean_compile_ms": 98.48, "elf_kib": 32.0, "elf_dwarf_kib": 35.1, "obj_dwarf_kib": 25.6, "peak_fmas_per_k_iter": 24, "k_loop_spills": 0, "k_loop_vec_moves": 0 },
+      "avx512":   { "blas_compile_ms": 40.45, "dwarf_compile_ms": 40.33, "obj_compile_ms": 40.00, "raisin_lean_compile_ms": 99.25, "elf_kib": 24.0, "elf_dwarf_kib": 26.8, "obj_dwarf_kib": 18.4, "peak_fmas_per_k_iter": 24, "k_loop_spills": 0, "k_loop_vec_moves": 0 },
+      "avx2":     { "blas_compile_ms": 39.93, "dwarf_compile_ms": 39.76, "obj_compile_ms": 39.91, "raisin_lean_compile_ms": 98.97, "elf_kib": 24.0, "elf_dwarf_kib": 26.4, "obj_dwarf_kib": 15.6, "peak_fmas_per_k_iter": 8,  "k_loop_spills": 0, "k_loop_vec_moves": 0 },
+      "scalar":   { "blas_compile_ms": 40.10, "dwarf_compile_ms": 40.18, "obj_compile_ms": 40.01, "raisin_lean_compile_ms": 99.82, "elf_kib": 20.0, "elf_dwarf_kib": 22.1, "obj_dwarf_kib": 11.3, "peak_fmas_per_k_iter": 1,  "k_loop_spills": 0, "k_loop_vec_moves": 0 }
+    }
+  }
+}

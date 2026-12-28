@@ -17,8 +17,15 @@ pub const ALLOC_GPR_POOL: [Reg; 11] = [
     Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::Rsi, Reg::Rdi,
 ];
 
-/// Allocatable scalar FP / XMM pool (`xmm4..xmm15`; `xmm0..xmm3` reserved as lowering scratch & ABI return).
+/// Allocatable scalar FP / YMM pool (`xmm4..xmm15` / `ymm4..ymm15`; `0..3` reserved as lowering scratch & ABI return).
 pub const ALLOC_XMM_POOL: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// v0.11 (X86-013): Allocatable 512-bit ZMM pool (`zmm16..zmm31` preferred FIRST so `4..15` stay uncontended
+/// for legacy SSE scalar FP & VEX YMM values, followed by `zmm4..zmm15` = 28 total ZMM registers!).
+pub const ALLOC_ZMM_POOL: [u8; 28] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
 
 #[inline]
 pub const fn reg_bit(r: Reg) -> u16 {
@@ -142,6 +149,7 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::MulHiU64 { dst, .. }
         | MirInst::BitCtz64 { dst, .. }
         | MirInst::SimdEqMaskU8 { dst, .. }
+        | MirInst::CpuCaps { dst }
         | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. }
         | MirInst::ChaCha20Xor { dst, .. }
@@ -170,7 +178,8 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::ConstInt { .. }
         | MirInst::ConstFloat { .. }
         | MirInst::ConstBool { .. }
-        | MirInst::RodataSlice { .. } => {}
+        | MirInst::RodataSlice { .. }
+        | MirInst::CpuCaps { .. } => {}
         MirInst::Copy { src, .. }
         | MirInst::Unary { src, .. }
         | MirInst::Cast { src, .. }
@@ -567,6 +576,7 @@ pub fn allocate_registers(
     let mut clobbers: Vec<ClobberPoint> = Vec::new();
     // Map `dst -> candidate_lhs` for safe in-place 2-operand coalescing when `iv_end[lhs] == iv_start[dst]`
     let mut coalesce_cand: HashMap<usize, usize> = HashMap::new();
+    let mut coalesce_xmm_cand: HashMap<usize, usize> = HashMap::new();
 
     let extend = |iv_s: &mut [u32], iv_e: &mut [u32], v: usize, pos: u32| {
         if v < iv_s.len() {
@@ -672,21 +682,44 @@ pub fn allocate_registers(
                         && !pins.no_coalesce.contains(lhs)
                     {
                         coalesce_cand.insert(*dst as usize, *lhs as usize);
+                    } else if matches!(ty, PrimType::F32 | PrimType::F64)
+                        && !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                        && lhs != rhs
+                        && !pins.no_coalesce.contains(lhs)
+                    {
+                        coalesce_xmm_cand.insert(*dst as usize, *lhs as usize);
                     }
                 }
                 MirInst::Unary { dst, src, ty, .. } if ty.is_int() && !pins.no_coalesce.contains(src) => {
                     coalesce_cand.insert(*dst as usize, *src as usize);
                 }
-                MirInst::Cast { dst, src, from, to }
+                MirInst::Cast { dst, src, from, to, .. }
                     if from.is_int() && to.is_int() && !pins.no_coalesce.contains(src) =>
                 {
                     coalesce_cand.insert(*dst as usize, *src as usize);
                 }
-                MirInst::Copy { dst, src, ty }
+                MirInst::Copy { dst, src, ty } => {
                     if matches!(ty, MirType::Prim(p) if p.is_int() || matches!(p, PrimType::Bool))
-                        && !pins.no_coalesce.contains(src) =>
+                        && !pins.no_coalesce.contains(src)
+                    {
+                        coalesce_cand.insert(*dst as usize, *src as usize);
+                    } else if matches!(ty, MirType::Simd(_) | MirType::Prim(PrimType::F32 | PrimType::F64))
+                        && !pins.no_coalesce.contains(src)
+                    {
+                        coalesce_xmm_cand.insert(*dst as usize, *src as usize);
+                    }
+                }
+                MirInst::SimdFma { dst, c, .. } if !pins.no_coalesce.contains(c) => {
+                    coalesce_xmm_cand.insert(*dst as usize, *c as usize);
+                }
+                MirInst::SimdBin { dst, op, lhs, .. }
+                    if !matches!(op, SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe)
+                        && !pins.no_coalesce.contains(lhs) =>
                 {
-                    coalesce_cand.insert(*dst as usize, *src as usize);
+                    coalesce_xmm_cand.insert(*dst as usize, *lhs as usize);
+                }
+                MirInst::SimdUnary { dst, src, .. } if !pins.no_coalesce.contains(src) => {
+                    coalesce_xmm_cand.insert(*dst as usize, *src as usize);
                 }
                 MirInst::BitRot { dst, val, count, .. } => {
                     if const_imm.get(*count as usize).copied().flatten().is_none() {
@@ -873,18 +906,22 @@ pub fn allocate_registers(
         }
     }
 
-    // 4. Linear-scan scalar FP (F32 / F64) allocation into `xmm4..xmm15` (non-call-crossing intervals)
+    // 4. Unified linear-scan vector + scalar FP allocation (`xmm4..15`, `ymm4..15`, `zmm4..31`!).
+    //    Legacy SSE scalar `F32`/`F64` and VEX 256-bit YMM (`total_bytes == 32`) are strictly constrained
+    //    to `4..=15`; EVEX 512-bit ZMM (`total_bytes == 64`) allocates from `16..=31` FIRST then `4..=15`.
     let mut xmm_intervals: Vec<(u32, u32, u64, usize)> = (0..n)
         .filter(|&i| {
             if iv_start[i] == u32::MAX || weights[i] == 0 { return false; }
-            matches!(f.vreg_types[i], MirType::Prim(PrimType::F32 | PrimType::F64))
-                && forbid_xmm[i] == 0
+            matches!(
+                f.vreg_types[i],
+                MirType::Prim(PrimType::F32 | PrimType::F64) | MirType::Simd(_)
+            ) && forbid_xmm[i] == 0
         })
         .map(|i| (iv_start[i], iv_end[i], weights[i], i))
         .collect();
     xmm_intervals.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
 
-    let mut active_x: Vec<(u32, u64, usize, u8)> = Vec::with_capacity(ALLOC_XMM_POOL.len());
+    let mut active_x: Vec<(u32, u64, usize, u8)> = Vec::with_capacity(ALLOC_ZMM_POOL.len());
     let mut used_x = 0u32;
     for &(s, e, w, vr) in &xmm_intervals {
         let mut i = 0;
@@ -896,13 +933,31 @@ pub fn allocate_registers(
                 i += 1;
             }
         }
-        if let Some(&xr) = ALLOC_XMM_POOL.iter().find(|&&x| (used_x & (1u32 << x)) == 0) {
+        let allow_zmm_hi = matches!(f.vreg_types[vr], MirType::Simd(st) if st.total_bytes() == 64);
+
+        // Dead-operand coalescing for FMA accumulator / SIMD / scalar FP chains
+        if let Some(&src_vr) = coalesce_xmm_cand.get(&vr) {
+            if iv_end[src_vr] == s {
+                if let Some(ai) = active_x.iter().position(|a| a.2 == src_vr) {
+                    let xr = active_x[ai].3;
+                    if allow_zmm_hi || xr < 16 {
+                        xmm_map[vr] = Some(xr);
+                        active_x[ai] = (e, w, vr, xr);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let pool: &[u8] = if allow_zmm_hi { &ALLOC_ZMM_POOL } else { &ALLOC_XMM_POOL };
+        if let Some(&xr) = pool.iter().find(|&&x| (used_x & (1u32 << x)) == 0) {
             xmm_map[vr] = Some(xr);
             used_x |= 1u32 << xr;
             active_x.push((e, w, vr, xr));
         } else if let Some((vi, &(ve, vw, vvr, vxr))) = active_x
             .iter()
             .enumerate()
+            .filter(|(_, a)| allow_zmm_hi || a.3 < 16)
             .min_by(|(_, a), (_, b)| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
         {
             if w > vw || (w == vw && e < ve) {

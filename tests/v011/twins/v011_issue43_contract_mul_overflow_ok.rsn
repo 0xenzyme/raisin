@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v011::twins::v011_issue43_contract_mul_overflow_ok;
+
+fn safe_contract_const_mul(x: u64) -> u64 effect(pure)
+    requires(x < 1024 * 4)
+{
+    return x;
+}

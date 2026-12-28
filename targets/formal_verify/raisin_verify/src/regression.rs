@@ -593,7 +593,7 @@ fn m45() -> MutationResult {
             MirInst::Copy { dst: 2, src: 1, ty: MirType::Prim(PrimType::U32) },
             MirInst::ConstInt { dst: 0, ty: PrimType::U32, val: 99 },
             MirInst::ConstInt { dst: 4, ty: PrimType::U32, val: 1 },
-            MirInst::Binary { dst: 3, op: BinOp::AddWrap, lhs: 2, rhs: 4, ty: PrimType::U32, no_overflow_proven: true },
+            MirInst::Binary { dst: 3, op: BinOp::AddWrap, lhs: 2, rhs: 4, ty: PrimType::U32, no_overflow_proven: true, span: raisin_core::Span::default() },
         ],
         term: MirTerm::Return(Some(3)),
     }];
@@ -2161,10 +2161,10 @@ fn m137() -> MutationResult {
     );
     let r_inout = check_twin_rejects(
         137,
-        "v09_inout_in_ensures_rejected",
-        "module m137b_ok; fn f(x: u64) -> u64 effect(pure) ensures(result == x) { return x; }",
-        "module m137b_err; fn f(x: inout u64) -> u64 effect(pure) ensures(result == x) { x = x +% 1u64; return x; }",
-        "E_CONTRACT_UNSUPPORTED",
+        "v011_inout_poststate_ensures",
+        "module m137b_ok; fn f(x: inout u64) -> u64 effect(pure) ensures(result == x) { x = x +% 1u64; return x; }",
+        "module m137b_err; fn f(x: inout u64) -> u64 effect(pure) ensures(result == x) { x = x +% 1u64; return 0u64; }",
+        "E_POSTCONDITION_UNPROVEN",
     );
     let r_wrap = check_twin_rejects(
         137,
@@ -2342,10 +2342,10 @@ fn m146() -> MutationResult {
     );
     let r_sf = check_twin_rejects(
         146,
-        "v010_s2_struct_field_inout_ensures",
-        "module m146c_ok; struct Box { v: u64 } fn ok(b: Box) -> u64 effect(pure) ensures(result == b.v) { return b.v; }",
-        "module m146c_err; struct Box { v: u64 } fn bad(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return b.v; }",
-        "E_CONTRACT_UNSUPPORTED",
+        "v011_s2_struct_field_inout_poststate_ensures",
+        "module m146c_ok; struct Box { v: u64 } fn ok(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return b.v; }",
+        "module m146c_err; struct Box { v: u64 } fn bad(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return 0u64; }",
+        "E_POSTCONDITION_UNPROVEN",
     );
     MutationResult {
         id: 146,
@@ -2589,6 +2589,278 @@ fn scan64() -> u64 effect(pure) {
     MutationResult { id: 152, name: "v010_p04_p06_prover_algebra_and_eq_mask_ctz64_prefetch", killed, detail }
 }
 
+// ============================================================================
+// Wave-12 v0.11 BLAS, NumPy/SciPy/Pandas & 23-Issue Remediation (M153..M164)
+// ============================================================================
+
+fn m153() -> MutationResult {
+    // #23: Post-state `inout` `ensures` soundness + caller transfer + false postcond rejected!
+    let r = check_twin_rejects(
+        153,
+        "v011_issue23_inout_poststate_ensures",
+        "module m153_ok; fn set_b(x: inout u64, n: u64) -> void effect(pure) requires(n >= 1) ensures(x < n) { x = n -% 1u64; } fn use_ok(buf: Slice<u64>) -> u64 effect(pure) requires(buf.len >= 1) { let mut i: u64 = 99u64; set_b(i, buf.len); return buf[i]; }",
+        "module m153_err; fn set_b(x: inout u64, n: u64) -> void effect(pure) requires(n >= 1) ensures(x < n) { x = n; }",
+        "E_POSTCONDITION_UNPROVEN",
+    );
+    MutationResult { id: 153, name: "v011_issue23_inout_poststate_ensures_and_caller_transfer", killed: r.killed, detail: r.detail }
+}
+
+fn m154() -> MutationResult {
+    // #26 multi-slice ProductBound + #28 slice.len equality + #29 3-hop transitive chain
+    let r = check_twin_rejects(
+        154,
+        "v011_issue26_28_29_multi_product_eq_transitive",
+        "module m154_ok; fn f(a: Slice<u64>, b: Slice<u64>, m: u64, n: u64, r: u64, c: u64, k: u64) -> u64 effect(pure) requires(m <= 64 && n <= 64 && r < m && c < n && a.len >= m * n && b.len == a.len && c < k && k <= b.len) { return a[r *% n +% c] +% b[r *% n +% c] +% b[c]; }",
+        "module m154_err; fn f(a: Slice<u64>, b: Slice<u64>, m: u64, n: u64, r: u64, c: u64) -> u64 effect(pure) requires(m <= 64 && n <= 64 && r < m && c < n && a.len >= m * n) { return a[r *% n +% c] +% b[r *% n +% c]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult { id: 154, name: "v011_issue26_28_29_multi_slice_product_eq_and_transitive", killed: r.killed, detail: r.detail }
+}
+
+fn m155() -> MutationResult {
+    // #35 negated guard `if !(i < len) { return; }` + #40 match `_` narrowing
+    let r_neg = check_twin_rejects(
+        155,
+        "v011_issue35_negated_guard",
+        "module m155a_ok; fn f(s: Slice<u64>, i: u64) -> u64 effect(pure) { if !(i < s.len) { return 0u64; } return s[i]; }",
+        "module m155a_err; fn f(s: Slice<u64>, i: u64) -> u64 effect(pure) { if !(i <= s.len) { return 0u64; } return s[i]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_mat = check_twin_rejects(
+        155,
+        "v011_issue40_match_wildcard_narrowing",
+        "module m155b_ok; fn f(x: u64, d: u64) -> u64 effect(pure) { match d { 0u64 => { return 0u64; } _ => { return x / d; } } }",
+        "module m155b_err; fn f(x: u64, d: u64) -> u64 effect(pure) { match d { 1u64 => { return x; } _ => { return x / d; } } }",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    );
+    MutationResult {
+        id: 155,
+        name: "v011_issue35_40_negated_guard_and_match_wildcard_narrowing",
+        killed: r_neg.killed && r_mat.killed,
+        detail: format!("neg=({}) mat=({})", r_neg.detail, r_mat.detail),
+    }
+}
+
+fn m156() -> MutationResult {
+    // #31 interval-based Mul + #33 branch interval intersection tightening
+    let r = check_twin_rejects(
+        156,
+        "v011_issue31_33_mul_interval_intersect",
+        "module m156_ok; fn f(s: Slice<u64>, a: u64, b: u64) -> u64 effect(pure) requires(s.len >= 64) { if a < 16u64 { if a < 8u64 && b < 8u64 { return s[a *% b]; } } return 0u64; }",
+        "module m156_err; fn f(s: Slice<u64>, a: u64, b: u64) -> u64 effect(pure) requires(s.len >= 64) { if a < 16u64 && b < 8u64 { return s[a *% b]; } return 0u64; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult { id: 156, name: "v011_issue31_33_mul_interval_and_branch_intersection", killed: r.killed, detail: r.detail }
+}
+
+fn m157() -> MutationResult {
+    // #32 dominator back-edge + #48 unsigned widen >= 0 vs signed negative widen OOB
+    let r = check_twin_rejects(
+        157,
+        "v011_issue32_48_dominator_unsigned_widen",
+        "module m157_ok; fn f(s: Slice<u64>, lim: u32) -> u64 effect(pure) requires(s.len >= 16) { let mut i: u32 = 0u32; let mut acc: u64 = 0u64; while i < lim && (i as u64) < s.len { acc = acc +% s[i as u64]; i = i +% 1u32; } return acc; }",
+        "module m157_err; fn f(s: Slice<u64>, i: i32) -> u64 effect(pure) requires(s.len >= 16) { let x: i64 = i as i64; if x < 16i64 { return s[x as u64]; } return 0u64; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult { id: 157, name: "v011_issue32_48_dominator_backedge_and_unsigned_widen", killed: r.killed, detail: r.detail }
+}
+
+fn m158() -> MutationResult {
+    // #43 contract constant-folding overflow rejected with E_LIT_OVERFLOW
+    let r = check_twin_rejects(
+        158,
+        "v011_issue43_contract_const_mul_overflow",
+        "module m158_ok; fn f(x: u64) -> u64 effect(pure) requires(x < 1024 * 4) { return x; }",
+        "module m158_err; fn f(x: u64) -> u64 effect(pure) requires(x < 4611686018427387904 * 4) { return x; }",
+        "E_LIT_OVERFLOW",
+    );
+    MutationResult { id: 158, name: "v011_issue43_contract_const_mul_overflow_check", killed: r.killed, detail: r.detail }
+}
+
+fn m159() -> MutationResult {
+    // #42 returned struct field `result.data.len` ensures + #44 returned arena slice escape rejection
+    let r_struct = check_twin_rejects(
+        159,
+        "v011_issue42_ret_struct_ensures",
+        "module m159a_ok; struct H { v: Slice<u64> } fn mk(s: Slice<u64>) -> H effect(pure) requires(s.len >= 8) ensures(result.v.len >= 8) { return H { v: s }; }",
+        "module m159a_err; struct H { v: Slice<u64> } fn mk(s: Slice<u64>) -> H effect(pure) requires(s.len >= 4) ensures(result.v.len >= 8) { return H { v: s }; }",
+        "E_POSTCONDITION_UNPROVEN",
+    );
+    let r_esc = check_twin_rejects(
+        159,
+        "v011_issue44_arena_escape",
+        "module m159b_ok; fn alloc_ok(a: inout Arena) -> MutSlice<u64> effect(pure) ensures(result.len == 4) { return a.alloc_slice::<u64>(4u64); }",
+        "module m159b_err; fn alloc_bad() -> MutSlice<u64> effect(pure) { arena inner(4096u64) { let s: MutSlice<u64> = inner.alloc_slice::<u64>(4u64); return s; } }",
+        "E_ARENA_ESCAPE",
+    );
+    MutationResult {
+        id: 159,
+        name: "v011_issue42_44_returned_struct_ensures_and_arena_escape",
+        killed: r_struct.killed && r_esc.killed,
+        detail: format!("struct=({}) esc=({})", r_struct.detail, r_esc.detail),
+    }
+}
+
+fn m160() -> MutationResult {
+    // #37 SIMD f64 compares (`>`, `>=`, `!=`) & `simd::select` + #38 `stdlib/math.rsn` sqrt/transcendentals O0==O3!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let math_path = manifest_dir.join("../../../stdlib/math.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let mut killed = false;
+    let detail: String;
+    match compile_file_to_mir_with_stdlib(&math_path, Some(&std_dir)) {
+        Ok((mut m0, _)) => match prove_module(&mut m0) {
+            Ok(ps) => {
+                let mut m3 = m0.clone();
+                optimize_module(&mut m3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&m0, "test_math_v011_transcendentals_and_sqrt", &[], &mut h0);
+                let r3 = eval_fn(&m3, "test_math_v011_transcendentals_and_sqrt", &[], &mut h3);
+                killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("unproven={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3);
+            }
+            Err(es) => detail = format!("prove math.rsn failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile math.rsn failed: {:?}", es),
+    }
+    MutationResult { id: 160, name: "v011_issue37_38_stdlib_math_sqrt_transcendentals_o0_o3", killed, detail }
+}
+
+fn m161() -> MutationResult {
+    // #45 stdlib/hashmap.rsn + stdlib/dataframe.rsn (SIMD filter, groupby, rolling, corr, argsort) O0==O3!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let df_path = manifest_dir.join("../../../stdlib/dataframe.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let mut killed = false;
+    let detail: String;
+    match compile_file_to_mir_with_stdlib(&df_path, Some(&std_dir)) {
+        Ok((mut m0, _)) => match prove_module(&mut m0) {
+            Ok(ps) => {
+                let mut m3 = m0.clone();
+                optimize_module(&mut m3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&m0, "test_dataframe_filter_groupby_rolling_corr_and_argsort", &[], &mut h0);
+                let r3 = eval_fn(&m3, "test_dataframe_filter_groupby_rolling_corr_and_argsort", &[], &mut h3);
+                killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("unproven={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3);
+            }
+            Err(es) => detail = format!("prove dataframe.rsn failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile dataframe.rsn failed: {:?}", es),
+    }
+    MutationResult { id: 161, name: "v011_issue45_hashmap_and_dataframe_simd_filter_groupby_o0_o3", killed, detail }
+}
+
+fn m162() -> MutationResult {
+    // stdlib/blas.rsn: Level 1/2/3 + GotoBLAS/BLIS microkernels + JEDEC skew @verify(strict) 0-unproven & O0==O3!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let blas_path = manifest_dir.join("../../../stdlib/blas.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let mut killed = false;
+    let detail: String;
+    match compile_file_to_mir_with_stdlib(&blas_path, Some(&std_dir)) {
+        Ok((mut m0, _)) => match prove_module(&mut m0) {
+            Ok(ps) => {
+                let mut m3 = m0.clone();
+                optimize_module(&mut m3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&m0, "test_blas_level3_gemm_trsm_syrk_and_superset", &[], &mut h0);
+                let r3 = eval_fn(&m3, "test_blas_level3_gemm_trsm_syrk_and_superset", &[], &mut h3);
+                let simd_copies: usize = m3
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == "sgemm_ukernel_12x32_avx512")
+                    .map_or(99, |f| {
+                        f.blocks
+                            .iter()
+                            .flat_map(|b| &b.insts)
+                            .filter(|i| matches!(i, MirInst::Copy { ty: MirType::Simd(_), .. }))
+                            .count()
+                    });
+                killed = ps.unproven_ops == 0 && simd_copies == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("unproven={} simd_copies={} O0={:?} O3={:?}", ps.unproven_ops, simd_copies, r0, r3);
+            }
+            Err(es) => detail = format!("prove blas.rsn failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile blas.rsn failed: {:?}", es),
+    }
+    MutationResult { id: 162, name: "v011_stdlib_blas_strict_0_unproven_0_simd_copy_o0_o3", killed, detail }
+}
+
+fn m163() -> MutationResult {
+    // stdlib/ndarray.rsn + stdlib/linalg.rsn (Cholesky, LU, Solve, Det, Inv, QR) O0==O3 parity!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let nd_path = manifest_dir.join("../../../stdlib/ndarray.rsn");
+    let la_path = manifest_dir.join("../../../stdlib/linalg.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let mut killed = false;
+    let detail: String;
+    match (
+        compile_file_to_mir_with_stdlib(&nd_path, Some(&std_dir)),
+        compile_file_to_mir_with_stdlib(&la_path, Some(&std_dir)),
+    ) {
+        (Ok((mut nd0, _)), Ok((mut la0, _))) => match (prove_module(&mut nd0), prove_module(&mut la0)) {
+            (Ok(pnd), Ok(pla)) => {
+                let mut nd3 = nd0.clone();
+                let mut la3 = la0.clone();
+                optimize_module(&mut nd3, OptLevel::O3);
+                optimize_module(&mut la3, OptLevel::O3);
+                let mut h1 = EvalHeap::default();
+                let mut h2 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let mut h4 = EvalHeap::default();
+                let r_nd0 = eval_fn(&nd0, "test_ndarray_broadcast_reduce_transpose_and_matmul", &[], &mut h1);
+                let r_nd3 = eval_fn(&nd3, "test_ndarray_broadcast_reduce_transpose_and_matmul", &[], &mut h2);
+                let r_la0 = eval_fn(&la0, "test_linalg_cholesky_lu_solve_det_inv_and_qr", &[], &mut h3);
+                let r_la3 = eval_fn(&la3, "test_linalg_cholesky_lu_solve_det_inv_and_qr", &[], &mut h4);
+                killed = pnd.unproven_ops == 0
+                    && pla.unproven_ops == 0
+                    && r_nd0 == Ok(Val::Int(0))
+                    && r_nd3 == Ok(Val::Int(0))
+                    && r_la0 == Ok(Val::Int(0))
+                    && r_la3 == Ok(Val::Int(0));
+                detail = format!("nd_unp={} la_unp={} nd=({:?},{:?}) la=({:?},{:?})", pnd.unproven_ops, pla.unproven_ops, r_nd0, r_nd3, r_la0, r_la3);
+            }
+            (e1, e2) => detail = format!("prove failed: {:?} / {:?}", e1.err(), e2.err()),
+        },
+        (e1, e2) => detail = format!("compile failed: {:?} / {:?}", e1.err(), e2.err()),
+    }
+    MutationResult { id: 163, name: "v011_stdlib_ndarray_and_linalg_o0_o3_parity", killed, detail }
+}
+
+fn m164() -> MutationResult {
+    // End-to-end tests/v011/pos_v011_blas_and_issues.rsn O0==O3 parity across all 23 issues + full stack!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let test_path = manifest_dir.join("../../../tests/v011/pos_v011_blas_and_issues.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let mut killed = false;
+    let detail: String;
+    match compile_file_to_mir_with_stdlib(&test_path, Some(&std_dir)) {
+        Ok((mut m0, _)) => match prove_module(&mut m0) {
+            Ok(_) => {
+                let mut m3 = m0.clone();
+                optimize_module(&mut m3, OptLevel::O3);
+                let mut h1 = EvalHeap::default();
+                let mut h2 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let mut h4 = EvalHeap::default();
+                let a0 = eval_fn(&m0, "test_v011_all_prover_and_backend_issues", &[], &mut h1);
+                let a3 = eval_fn(&m3, "test_v011_all_prover_and_backend_issues", &[], &mut h2);
+                let b0 = eval_fn(&m0, "test_v011_end_to_end_blas_ndarray_linalg_dataframe", &[], &mut h3);
+                let b3 = eval_fn(&m3, "test_v011_end_to_end_blas_ndarray_linalg_dataframe", &[], &mut h4);
+                killed = a0 == Ok(Val::Int(0)) && a3 == Ok(Val::Int(0)) && b0 == Ok(Val::Int(0)) && b3 == Ok(Val::Int(0));
+                detail = format!("issues=({:?},{:?}) e2e=({:?},{:?})", a0, a3, b0, b3);
+            }
+            Err(es) => detail = format!("prove failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile failed: {:?}", es),
+    }
+    MutationResult { id: 164, name: "v011_pos_v011_blas_and_23_issues_e2e_o0_o3", killed, detail }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -2742,6 +3014,18 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 150, name: "v010_b3_b4_b5_and_minimalist_cuts_suite_o0_o3", run: m150 },
     RegressionCase { id: 151, name: "v010_p03_granlund_const_div_rem_mulhiu64_parity", run: m151 },
     RegressionCase { id: 152, name: "v010_p04_p06_prover_algebra_and_eq_mask_ctz64_prefetch", run: m152 },
+    RegressionCase { id: 153, name: "v011_issue23_inout_poststate_ensures_and_caller_transfer", run: m153 },
+    RegressionCase { id: 154, name: "v011_issue26_28_29_multi_slice_product_eq_and_transitive", run: m154 },
+    RegressionCase { id: 155, name: "v011_issue35_40_negated_guard_and_match_wildcard_narrowing", run: m155 },
+    RegressionCase { id: 156, name: "v011_issue31_33_mul_interval_and_branch_intersection", run: m156 },
+    RegressionCase { id: 157, name: "v011_issue32_48_dominator_backedge_and_unsigned_widen", run: m157 },
+    RegressionCase { id: 158, name: "v011_issue43_contract_const_mul_overflow_check", run: m158 },
+    RegressionCase { id: 159, name: "v011_issue42_44_returned_struct_ensures_and_arena_escape", run: m159 },
+    RegressionCase { id: 160, name: "v011_issue37_38_stdlib_math_sqrt_transcendentals_o0_o3", run: m160 },
+    RegressionCase { id: 161, name: "v011_issue45_hashmap_and_dataframe_simd_filter_groupby_o0_o3", run: m161 },
+    RegressionCase { id: 162, name: "v011_stdlib_blas_strict_0_unproven_0_simd_copy_o0_o3", run: m162 },
+    RegressionCase { id: 163, name: "v011_stdlib_ndarray_and_linalg_o0_o3_parity", run: m163 },
+    RegressionCase { id: 164, name: "v011_pos_v011_blas_and_23_issues_e2e_o0_o3", run: m164 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {
@@ -2909,7 +3193,7 @@ pub fn run_regression(id_filter: Option<&str>, tests_dir: Option<&Path>) -> Resu
             .filter(|c| num_opt == Some(c.id) || c.name == norm)
             .collect();
         if matches.is_empty() {
-            return Err(format!("unknown regression id `{}` (expected M01..M152 or case name)", raw));
+            return Err(format!("unknown regression id `{}` (expected M01..M164 or case name)", raw));
         }
         matches
     } else {
