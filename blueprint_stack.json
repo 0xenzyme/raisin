@@ -41,7 +41,10 @@
     "L32",
     "L33",
     "L34",
-    "L35"
+    "L35",
+    "L36",
+    "L37",
+    "L38"
   ],
   "blueprints": [
     {
@@ -94,7 +97,8 @@
     "raisin_v010_minimalist_platform",
     "raisin_v011_blas_prover_simd_platform",
     "raisin_v012_complete_4prefix_blas_libm_rodata_slices",
-    "raisin_v013_threads_atomics_parallel_blas_ai_gemm"
+    "raisin_v013_threads_atomics_parallel_blas_ai_gemm",
+    "raisin_v014_complete_core_lapack"
   ],
   "boundaries": {
     "platform_root": "platform",

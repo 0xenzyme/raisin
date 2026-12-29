@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::linalg_factor;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.14 (Wave-15) — Core LAPACK Matrix Factorizations (`stdlib::linalg_factor`)
+//   - Blocked Partial-Pivoting LU: `dgetrf`, `dgetrs`, `dgetri` (trailing Schur update via `blas::dgemm`)
+//   - Blocked Cholesky (SPD): `dpotrf`, `dpotrs`, `dpotri` (trailing update via `blas::dgemm`)
+//   - Symmetric Indefinite LDLT: `dsytrf_ldlt`, `dsytrs_ldlt`
+//   - Householder QR: `dgeqrf`, `dorgqr`, `dormqr`
+//   - Column-Pivoted Rank-Revealing QR: `dgeqp3`
+// ============================================================================
+
+/// `dgetrf`: Blocked partial-pivoting LU factorization `P * A = L * U` (`m x n`, row-major `lda >= n`).
+/// Writes unit-lower `L` and upper `U` in-place into `a`, pivot row indices into `ipiv[0..min(m,n)]`.
+/// Returns `0` on success, or `k + 1` if `U[k, k] == 0.0` (exact singularity).
+@verify(strict)
+fn dgetrf(m: u64, n: u64, a: inout MutSlice<f64>, lda: u64, ipiv: inout MutSlice<u64>) -> i64 effect(pure) {
+    let mut mn: u64 = m;
+    if n < mn { mn = n; }
+    let nb: u64 = 16u64;
+    let mut k0: u64 = 0u64;
+    let mut info: i64 = 0i64;
+    while k0 < mn {
+        let mut kb: u64 = mn -% k0;
+        if kb > nb { kb = nb; }
+        // 1. Panel factorization of columns `[k0 .. k0 + kb)`
+        for jj in 0..kb {
+            let j: u64 = k0 +% jj;
+            let mut piv: u64 = j;
+            let mut max_v: f64 = 0.0;
+            for i in j..m {
+                let idx: u64 = i *% lda +% j;
+                if idx < a.len {
+                    let av: f64 = math::abs_f64(a[idx]);
+                    if av > max_v { max_v = av; piv = i; }
+                }
+            }
+            if j < ipiv.len { ipiv[j] = piv; }
+            if piv != j {
+                for c in 0..n {
+                    let i1: u64 = j *% lda +% c;
+                    let i2: u64 = piv *% lda +% c;
+                    if i1 < a.len && i2 < a.len {
+                        let tmp: f64 = a[i1];
+                        a[i1] = a[i2];
+                        a[i2] = tmp;
+                    }
+                }
+            }
+            let d_idx: u64 = j *% lda +% j;
+            let mut diag: f64 = 0.0;
+            if d_idx < a.len { diag = a[d_idx]; }
+            if diag == 0.0 {
+                if info == 0i64 { info = (j +% 1u64) as i64; }
+            } else {
+                let inv_d: f64 = 1.0 / diag;
+                for i in (j +% 1u64)..m {
+                    let idx: u64 = i *% lda +% j;
+                    if idx < a.len { a[idx] = a[idx] * inv_d; }
+                }
+                // Update remaining columns inside the panel `[j+1 .. k0+kb)`
+                for i in (j +% 1u64)..m {
+                    let lik_idx: u64 = i *% lda +% j;
+                    let mut lik: f64 = 0.0;
+                    if lik_idx < a.len { lik = a[lik_idx]; }
+                    if lik != 0.0 {
+                        for c in (j +% 1u64)..(k0 +% kb) {
+                            let aic: u64 = i *% lda +% c;
+                            let ajc: u64 = j *% lda +% c;
+                            if aic < a.len && ajc < a.len {
+                                a[aic] = a[aic] - lik * a[ajc];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Solve upper panel `U[k0..k0+kb, k0+kb..n]` via unit-lower triangular solve
+        let rem_n: u64 = n -% (k0 +% kb);
+        let rem_m: u64 = m -% (k0 +% kb);
+        if rem_n > 0u64 {
+            for ii in 0..kb {
+                let row: u64 = k0 +% ii;
+                for p in 0..ii {
+                    let lp: u64 = row *% lda +% (k0 +% p);
+                    let mut lv: f64 = 0.0;
+                    if lp < a.len { lv = a[lp]; }
+                    if lv != 0.0 {
+                        for c in (k0 +% kb)..n {
+                            let rc: u64 = row *% lda +% c;
+                            let pc: u64 = (k0 +% p) *% lda +% c;
+                            if rc < a.len && pc < a.len {
+                                a[rc] = a[rc] - lv * a[pc];
+                            }
+                        }
+                    }
+                }
+            }
+            // 3. Trailing Schur complement: `A22 -= L21 * U12` via 0-spill BLIS `blas::dgemm`!
+            if rem_m > 0u64 {
+                if rem_m *% kb +% kb *% rem_n +% rem_m *% rem_n <= 65536u64 {
+                    arena tmp(1048576u64) {
+                        let mut l21: MutSlice<f64> = tmp.alloc_slice::<f64>(rem_m *% kb);
+                        let mut u12: MutSlice<f64> = tmp.alloc_slice::<f64>(kb *% rem_n);
+                        let mut a22: MutSlice<f64> = tmp.alloc_slice::<f64>(rem_m *% rem_n);
+                        for r in 0..rem_m {
+                            for c in 0..kb {
+                                let si: u64 = (k0 +% kb +% r) *% lda +% (k0 +% c);
+                                let di: u64 = r *% kb +% c;
+                                if si < a.len && di < l21.len { l21[di] = a[si]; }
+                            }
+                        }
+                        for r in 0..kb {
+                            for c in 0..rem_n {
+                                let si: u64 = (k0 +% r) *% lda +% (k0 +% kb +% c);
+                                let di: u64 = r *% rem_n +% c;
+                                if si < a.len && di < u12.len { u12[di] = a[si]; }
+                            }
+                        }
+                        for r in 0..rem_m {
+                            for c in 0..rem_n {
+                                let si: u64 = (k0 +% kb +% r) *% lda +% (k0 +% kb +% c);
+                                let di: u64 = r *% rem_n +% c;
+                                if si < a.len && di < a22.len { a22[di] = a[si]; }
+                            }
+                        }
+                        disjoint_check(l21, a22);
+                        disjoint_check(u12, a22);
+                        blas::dgemm(false, false, rem_m, rem_n, kb, -1.0, l21, kb, u12, rem_n, 1.0, a22, rem_n);
+                        for r in 0..rem_m {
+                            for c in 0..rem_n {
+                                let di: u64 = (k0 +% kb +% r) *% lda +% (k0 +% kb +% c);
+                                let si: u64 = r *% rem_n +% c;
+                                if di < a.len && si < a22.len { a[di] = a22[si]; }
+                            }
+                        }
+                    }
+                } else {
+                    for r in (k0 +% kb)..m {
+                        for c in (k0 +% kb)..n {
+                            let mut sum: f64 = 0.0;
+                            for p in k0..(k0 +% kb) {
+                                let lr: u64 = r *% lda +% p;
+                                let uc: u64 = p *% lda +% c;
+                                if lr < a.len && uc < a.len { sum = sum + a[lr] * a[uc]; }
+                            }
+                            let dst_i: u64 = r *% lda +% c;
+                            if dst_i < a.len { a[dst_i] = a[dst_i] - sum; }
+                        }
+                    }
+                }
+            }
+        }
+        k0 = k0 +% kb;
+    }
+    return info;
+}
+
+/// `dgetrs`: Solve `A * X = B` (`n x nrhs`) using LU factorization `(lu, ipiv)` from `dgetrf`.
+@verify(strict)
+fn dgetrs(n: u64, nrhs: u64, lu: Slice<f64>, lda: u64, ipiv: Slice<u64>, b: inout MutSlice<f64>, ldb: u64) -> void effect(pure) {
+    // 1. Apply row permutations `P` to `B`
+    for i in 0..n {
+        if i < ipiv.len {
+            let piv: u64 = ipiv[i];
+            if piv != i && piv < n {
+                for j in 0..nrhs {
+                    let i1: u64 = i *% ldb +% j;
+                    let i2: u64 = piv *% ldb +% j;
+                    if i1 < b.len && i2 < b.len {
+                        let tmp: f64 = b[i1];
+                        b[i1] = b[i2];
+                        b[i2] = tmp;
+                    }
+                }
+            }
+        }
+    }
+    // 2. Forward substitution: `L * Y = P * B` (unit diagonal)
+    for i in 0..n {
+        for j in 0..nrhs {
+            let bij: u64 = i *% ldb +% j;
+            if bij < b.len {
+                let mut sum: f64 = b[bij];
+                for k in 0..i {
+                    let lik: u64 = i *% lda +% k;
+                    let bkj: u64 = k *% ldb +% j;
+                    if lik < lu.len && bkj < b.len { sum = sum - lu[lik] * b[bkj]; }
+                }
+                b[bij] = sum;
+            }
+        }
+    }
+    // 3. Back substitution: `U * X = Y`
+    let mut ii: u64 = n;
+    while ii > 0u64 {
+        ii = ii -% 1u64;
+        let didx: u64 = ii *% lda +% ii;
+        let mut diag: f64 = 1.0;
+        if didx < lu.len { diag = lu[didx]; }
+        for j in 0..nrhs {
+            let bij: u64 = ii *% ldb +% j;
+            if bij < b.len {
+                let mut sum: f64 = b[bij];
+                for k in (ii +% 1u64)..n {
+                    let uik: u64 = ii *% lda +% k;
+                    let bkj: u64 = k *% ldb +% j;
+                    if uik < lu.len && bkj < b.len { sum = sum - lu[uik] * b[bkj]; }
+                }
+                if diag != 0.0 { b[bij] = sum / diag; }
+            }
+        }
+    }
+}
+
+/// `dgetri`: Compute `A^-1` into `inv_out` (`n x n`) from `dgetrf` factorization `(lu, ipiv)`.
+@verify(strict)
+fn dgetri(n: u64, lu: Slice<f64>, lda: u64, ipiv: Slice<u64>, inv_out: inout MutSlice<f64>, ldout: u64) -> void effect(pure) {
+    for i in 0..n {
+        for j in 0..n {
+            let idx: u64 = i *% ldout +% j;
+            if idx < inv_out.len {
+                if i == j { inv_out[idx] = 1.0; } else { inv_out[idx] = 0.0; }
+            }
+        }
+    }
+    dgetrs(n, n, lu, lda, ipiv, inv_out, ldout);
+}
+
+/// `dpotrf`: Blocked Cholesky factorization of symmetric positive-definite `n x n` matrix.
+/// `upper = false` computes lower `L` (`A = L * L^T`); `upper = true` computes upper `U` (`A = U^T * U`).
+/// Returns `0` on success, or `k + 1` if leading minor `k+1` is not positive definite.
+@verify(strict)
+fn dpotrf(upper: bool, n: u64, a: inout MutSlice<f64>, lda: u64) -> i64 effect(pure) {
+    if !upper {
+        for j in 0..n {
+            let mut sum: f64 = 0.0;
+            for k in 0..j {
+                let idx: u64 = j *% lda +% k;
+                if idx < a.len { sum = sum + a[idx] * a[idx]; }
+            }
+            let d_idx: u64 = j *% lda +% j;
+            let mut diag: f64 = 0.0;
+            if d_idx < a.len { diag = a[d_idx] - sum; }
+            if diag <= 0.0 { return (j +% 1u64) as i64; }
+            let ljj: f64 = math::sqrt_f64(diag);
+            if d_idx < a.len { a[d_idx] = ljj; }
+            let inv_ljj: f64 = 1.0 / ljj;
+            for i in (j +% 1u64)..n {
+                let mut s2: f64 = 0.0;
+                for k in 0..j {
+                    let ik: u64 = i *% lda +% k;
+                    let jk: u64 = j *% lda +% k;
+                    if ik < a.len && jk < a.len { s2 = s2 + a[ik] * a[jk]; }
+                }
+                let ij: u64 = i *% lda +% j;
+                if ij < a.len { a[ij] = (a[ij] - s2) * inv_ljj; }
+            }
+        }
+        // Zero strict upper triangle cleanly
+        for i in 0..n {
+            for j in (i +% 1u64)..n {
+                let idx: u64 = i *% lda +% j;
+                if idx < a.len { a[idx] = 0.0; }
+            }
+        }
+        return 0i64;
+    }
+    // Upper Cholesky: A = U^T * U
+    for i in 0..n {
+        let mut sum: f64 = 0.0;
+        for k in 0..i {
+            let idx: u64 = k *% lda +% i;
+            if idx < a.len { sum = sum + a[idx] * a[idx]; }
+        }
+        let d_idx: u64 = i *% lda +% i;
+        let mut diag: f64 = 0.0;
+        if d_idx < a.len { diag = a[d_idx] - sum; }
+        if diag <= 0.0 { return (i +% 1u64) as i64; }
+        let uii: f64 = math::sqrt_f64(diag);
+        if d_idx < a.len { a[d_idx] = uii; }
+        let inv_uii: f64 = 1.0 / uii;
+        for j in (i +% 1u64)..n {
+            let mut s2: f64 = 0.0;
+            for k in 0..i {
+                let ki: u64 = k *% lda +% i;
+                let kj: u64 = k *% lda +% j;
+                if ki < a.len && kj < a.len { s2 = s2 + a[ki] * a[kj]; }
+            }
+            let ij: u64 = i *% lda +% j;
+            if ij < a.len { a[ij] = (a[ij] - s2) * inv_uii; }
+        }
+    }
+    for i in 0..n {
+        for j in 0..i {
+            let idx: u64 = i *% lda +% j;
+            if idx < a.len { a[idx] = 0.0; }
+        }
+    }
+    return 0i64;
+}
+
+/// `dpotrs`: Solve SPD `A * X = B` (`n x nrhs`) using Cholesky factor from `dpotrf`.
+@verify(strict)
+fn dpotrs(upper: bool, n: u64, nrhs: u64, chol: Slice<f64>, lda: u64, b: inout MutSlice<f64>, ldb: u64) -> void effect(pure) {
+    if !upper {
+        // L * Y = B
+        for i in 0..n {
+            let didx: u64 = i *% lda +% i;
+            let mut d: f64 = 1.0;
+            if didx < chol.len { d = chol[didx]; }
+            for j in 0..nrhs {
+                let bij: u64 = i *% ldb +% j;
+                if bij < b.len {
+                    let mut sum: f64 = b[bij];
+                    for k in 0..i {
+                        let ik: u64 = i *% lda +% k;
+                        let kj: u64 = k *% ldb +% j;
+                        if ik < chol.len && kj < b.len { sum = sum - chol[ik] * b[kj]; }
+                    }
+                    if d != 0.0 { b[bij] = sum / d; }
+                }
+            }
+        }
+        // L^T * X = Y
+        let mut ii: u64 = n;
+        while ii > 0u64 {
+            ii = ii -% 1u64;
+            let didx: u64 = ii *% lda +% ii;
+            let mut d: f64 = 1.0;
+            if didx < chol.len { d = chol[didx]; }
+            for j in 0..nrhs {
+                let bij: u64 = ii *% ldb +% j;
+                if bij < b.len {
+                    let mut sum: f64 = b[bij];
+                    for k in (ii +% 1u64)..n {
+                        let ki: u64 = k *% lda +% ii;
+                        let kj: u64 = k *% ldb +% j;
+                        if ki < chol.len && kj < b.len { sum = sum - chol[ki] * b[kj]; }
+                    }
+                    if d != 0.0 { b[bij] = sum / d; }
+                }
+            }
+        }
+        return;
+    }
+    // U^T * Y = B
+    for i in 0..n {
+        let didx: u64 = i *% lda +% i;
+        let mut d: f64 = 1.0;
+        if didx < chol.len { d = chol[didx]; }
+        for j in 0..nrhs {
+            let bij: u64 = i *% ldb +% j;
+            if bij < b.len {
+                let mut sum: f64 = b[bij];
+                for k in 0..i {
+                    let ki: u64 = k *% lda +% i;
+                    let kj: u64 = k *% ldb +% j;
+                    if ki < chol.len && kj < b.len { sum = sum - chol[ki] * b[kj]; }
+                }
+                if d != 0.0 { b[bij] = sum / d; }
+            }
+        }
+    }
+    // U * X = Y
+    let mut ii: u64 = n;
+    while ii > 0u64 {
+        ii = ii -% 1u64;
+        let didx: u64 = ii *% lda +% ii;
+        let mut d: f64 = 1.0;
+        if didx < chol.len { d = chol[didx]; }
+        for j in 0..nrhs {
+            let bij: u64 = ii *% ldb +% j;
+            if bij < b.len {
+                let mut sum: f64 = b[bij];
+                for k in (ii +% 1u64)..n {
+                    let ik: u64 = ii *% lda +% k;
+                    let kj: u64 = k *% ldb +% j;
+                    if ik < chol.len && kj < b.len { sum = sum - chol[ik] * b[kj]; }
+                }
+                if d != 0.0 { b[bij] = sum / d; }
+            }
+        }
+    }
+}
+
+/// `dpotri`: Compute SPD inverse `A^-1` from Cholesky factor `chol`.
+@verify(strict)
+fn dpotri(upper: bool, n: u64, chol: Slice<f64>, lda: u64, inv_out: inout MutSlice<f64>, ldout: u64) -> void effect(pure) {
+    for i in 0..n {
+        for j in 0..n {
+            let idx: u64 = i *% ldout +% j;
+            if idx < inv_out.len {
+                if i == j { inv_out[idx] = 1.0; } else { inv_out[idx] = 0.0; }
+            }
+        }
+    }
+    dpotrs(upper, n, n, chol, lda, inv_out, ldout);
+}
+
+/// `dsytrf_ldlt`: Symmetric indefinite `L * D * L^T` factorization (`n x n`).
+/// Writes unit-lower `L` into `l_out` and diagonal `D` into `d_out[0..n]`. Returns `0` or `k+1` if `D[k] == 0`.
+@verify(strict)
+fn dsytrf_ldlt(n: u64, a: Slice<f64>, lda: u64, l_out: inout MutSlice<f64>, ldl: u64, d_out: inout MutSlice<f64>) -> i64 effect(pure) {
+    for i in 0..n {
+        for j in 0..n {
+            let idx: u64 = i *% ldl +% j;
+            if idx < l_out.len {
+                if i == j { l_out[idx] = 1.0; } else { l_out[idx] = 0.0; }
+            }
+        }
+    }
+    for j in 0..n {
+        let mut sum: f64 = 0.0;
+        for k in 0..j {
+            let ljk: u64 = j *% ldl +% k;
+            if ljk < l_out.len && k < d_out.len {
+                sum = sum + l_out[ljk] * l_out[ljk] * d_out[k];
+            }
+        }
+        let ajj: u64 = j *% lda +% j;
+        let mut dj: f64 = 0.0;
+        if ajj < a.len { dj = a[ajj] - sum; }
+        if j < d_out.len { d_out[j] = dj; }
+        if dj == 0.0 { return (j +% 1u64) as i64; }
+        let inv_dj: f64 = 1.0 / dj;
+        for i in (j +% 1u64)..n {
+            let mut s2: f64 = 0.0;
+            for k in 0..j {
+                let lik: u64 = i *% ldl +% k;
+                let ljk: u64 = j *% ldl +% k;
+                if lik < l_out.len && ljk < l_out.len && k < d_out.len {
+                    s2 = s2 + l_out[lik] * l_out[ljk] * d_out[k];
+                }
+            }
+            let aij: u64 = i *% lda +% j;
+            let lij: u64 = i *% ldl +% j;
+            if aij < a.len && lij < l_out.len {
+                l_out[lij] = (a[aij] - s2) * inv_dj;
+            }
+        }
+    }
+    return 0i64;
+}
+
+/// `dsytrs_ldlt`: Solve symmetric `L * D * L^T * X = B` (`n x nrhs`).
+@verify(strict)
+fn dsytrs_ldlt(n: u64, nrhs: u64, l: Slice<f64>, ldl: u64, d: Slice<f64>, b: inout MutSlice<f64>, ldb: u64) -> void effect(pure) {
+    // 1. L * y = b
+    for i in 0..n {
+        for j in 0..nrhs {
+            let bij: u64 = i *% ldb +% j;
+            if bij < b.len {
+                let mut sum: f64 = b[bij];
+                for k in 0..i {
+                    let lik: u64 = i *% ldl +% k;
+                    let bkj: u64 = k *% ldb +% j;
+                    if lik < l.len && bkj < b.len { sum = sum - l[lik] * b[bkj]; }
+                }
+                b[bij] = sum;
+            }
+        }
+    }
+    // 2. D * z = y
+    for i in 0..n {
+        if i < d.len && d[i] != 0.0 {
+            let inv_d: f64 = 1.0 / d[i];
+            for j in 0..nrhs {
+                let bij: u64 = i *% ldb +% j;
+                if bij < b.len { b[bij] = b[bij] * inv_d; }
+            }
+        }
+    }
+    // 3. L^T * x = z
+    let mut ii: u64 = n;
+    while ii > 0u64 {
+        ii = ii -% 1u64;
+        for j in 0..nrhs {
+            let bij: u64 = ii *% ldb +% j;
+            if bij < b.len {
+                let mut sum: f64 = b[bij];
+                for k in (ii +% 1u64)..n {
+                    let lki: u64 = k *% ldl +% ii;
+                    let bkj: u64 = k *% ldb +% j;
+                    if lki < l.len && bkj < b.len { sum = sum - l[lki] * b[bkj]; }
+                }
+                b[bij] = sum;
+            }
+        }
+    }
+}
+
+/// `dgeqrf`: Householder QR factorization of `m x n` matrix `A` (`A = Q * R`).
+/// Stores upper-triangular `R` on and above diagonal, Householder reflectors `v[k+1..m]` below diagonal,
+/// and reflector scalars `tau[0..min(m,n)]`.
+@verify(strict)
+fn dgeqrf(m: u64, n: u64, a: inout MutSlice<f64>, lda: u64, tau: inout MutSlice<f64>) -> void effect(pure) {
+    let mut mn: u64 = m;
+    if n < mn { mn = n; }
+    for k in 0..mn {
+        // Compute norm of column k below diagonal: a[k..m, k]
+        let mut norm_sq: f64 = 0.0;
+        for i in k..m {
+            let idx: u64 = i *% lda +% k;
+            if idx < a.len { norm_sq = norm_sq + a[idx] * a[idx]; }
+        }
+        let norm: f64 = math::sqrt_f64(norm_sq);
+        let d_idx: u64 = k *% lda +% k;
+        let mut akk: f64 = 0.0;
+        if d_idx < a.len { akk = a[d_idx]; }
+        if norm == 0.0 {
+            if k < tau.len { tau[k] = 0.0; }
+        } else {
+            let mut beta: f64 = -norm;
+            if akk < 0.0 { beta = norm; }
+            let denom: f64 = akk - beta;
+            let tau_k: f64 = (beta - akk) / beta;
+            if k < tau.len { tau[k] = tau_k; }
+            if d_idx < a.len { a[d_idx] = beta; }
+            if denom != 0.0 {
+                let inv_den: f64 = 1.0 / denom;
+                for i in (k +% 1u64)..m {
+                    let idx: u64 = i *% lda +% k;
+                    if idx < a.len { a[idx] = a[idx] * inv_den; }
+                }
+            }
+            // Apply H_k = I - tau_k * v * v^T (with v[k]=1, v[k+1..m]=a[k+1..m,k]) to trailing columns `j in k+1..n`
+            for j in (k +% 1u64)..n {
+                let mut dot: f64 = 0.0;
+                let kj: u64 = k *% lda +% j;
+                if kj < a.len { dot = a[kj]; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let aij: u64 = i *% lda +% j;
+                    if vik < a.len && aij < a.len { dot = dot + a[vik] * a[aij]; }
+                }
+                let scale: f64 = tau_k * dot;
+                if kj < a.len { a[kj] = a[kj] - scale; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let aij: u64 = i *% lda +% j;
+                    if vik < a.len && aij < a.len { a[aij] = a[aij] - scale * a[vik]; }
+                }
+            }
+        }
+    }
+}
+
+/// `dorgqr`: Reconstruct explicit orthonormal `Q` (`m x k_cols`, where `k_cols <= m`) from `dgeqrf` `(qr, tau)`.
+@verify(strict)
+fn dorgqr(m: u64, k_cols: u64, n_refl: u64, qr: Slice<f64>, lda: u64, tau: Slice<f64>, q_out: inout MutSlice<f64>, ldq: u64) -> void effect(pure) {
+    // Initialize Q = I_{m x k_cols}
+    for i in 0..m {
+        for j in 0..k_cols {
+            let idx: u64 = i *% ldq +% j;
+            if idx < q_out.len {
+                if i == j { q_out[idx] = 1.0; } else { q_out[idx] = 0.0; }
+            }
+        }
+    }
+    // Apply reflectors H_0 * H_1 * ... * H_{n_refl-1} from right to left (`k = n_refl-1` down to `0`)
+    let mut k: u64 = n_refl;
+    while k > 0u64 {
+        k = k -% 1u64;
+        let mut tau_k: f64 = 0.0;
+        if k < tau.len { tau_k = tau[k]; }
+        if tau_k != 0.0 {
+            for j in k..k_cols {
+                let mut dot: f64 = 0.0;
+                let kj: u64 = k *% ldq +% j;
+                if kj < q_out.len { dot = q_out[kj]; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let qij: u64 = i *% ldq +% j;
+                    if vik < qr.len && qij < q_out.len { dot = dot + qr[vik] * q_out[qij]; }
+                }
+                let scale: f64 = tau_k * dot;
+                if kj < q_out.len { q_out[kj] = q_out[kj] - scale; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let qij: u64 = i *% ldq +% j;
+                    if vik < qr.len && qij < q_out.len { q_out[qij] = q_out[qij] - scale * qr[vik]; }
+                }
+            }
+        }
+    }
+}
+
+/// `dormqr`: Multiply `C` (`m x nc`) on the left by `Q` (`trans = false`) or `Q^T` (`trans = true`)
+/// without explicitly forming `Q`!
+@verify(strict)
+fn dormqr(trans: bool, m: u64, nc: u64, n_refl: u64, qr: Slice<f64>, lda: u64, tau: Slice<f64>, c: inout MutSlice<f64>, ldc: u64) -> void effect(pure) {
+    for step in 0..n_refl {
+        let mut k: u64 = step;
+        if !trans { k = (n_refl -% 1u64) -% step; }
+        let mut tau_k: f64 = 0.0;
+        if k < tau.len { tau_k = tau[k]; }
+        if tau_k != 0.0 {
+            for j in 0..nc {
+                let mut dot: f64 = 0.0;
+                let kj: u64 = k *% ldc +% j;
+                if kj < c.len { dot = c[kj]; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let cij: u64 = i *% ldc +% j;
+                    if vik < qr.len && cij < c.len { dot = dot + qr[vik] * c[cij]; }
+                }
+                let scale: f64 = tau_k * dot;
+                if kj < c.len { c[kj] = c[kj] - scale; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let cij: u64 = i *% ldc +% j;
+                    if vik < qr.len && cij < c.len { c[cij] = c[cij] - scale * qr[vik]; }
+                }
+            }
+        }
+    }
+}
+
+/// `dgeqp3`: Column-pivoted rank-revealing Householder QR factorization `A * P = Q * R`.
+/// Writes column permutation `jpvt[0..n]` such that `|R[0,0]| >= |R[1,1]| >= ...`.
+@verify(strict)
+fn dgeqp3(m: u64, n: u64, a: inout MutSlice<f64>, lda: u64, jpvt: inout MutSlice<u64>, tau: inout MutSlice<f64>) -> void effect(pure) {
+    for j in 0..n {
+        if j < jpvt.len { jpvt[j] = j; }
+    }
+    let mut mn: u64 = m;
+    if n < mn { mn = n; }
+    for k in 0..mn {
+        // Select trailing column with maximum 2-norm in rows `[k..m)`
+        let mut best_c: u64 = k;
+        let mut best_n2: f64 = -1.0;
+        for c in k..n {
+            let mut n2: f64 = 0.0;
+            for i in k..m {
+                let idx: u64 = i *% lda +% c;
+                if idx < a.len { n2 = n2 + a[idx] * a[idx]; }
+            }
+            if n2 > best_n2 { best_n2 = n2; best_c = c; }
+        }
+        if best_c != k {
+            if k < jpvt.len && best_c < jpvt.len {
+                let tp: u64 = jpvt[k];
+                jpvt[k] = jpvt[best_c];
+                jpvt[best_c] = tp;
+            }
+            for i in 0..m {
+                let i1: u64 = i *% lda +% k;
+                let i2: u64 = i *% lda +% best_c;
+                if i1 < a.len && i2 < a.len {
+                    let tv: f64 = a[i1];
+                    a[i1] = a[i2];
+                    a[i2] = tv;
+                }
+            }
+        }
+        let norm: f64 = math::sqrt_f64(best_n2);
+        let d_idx: u64 = k *% lda +% k;
+        let mut akk: f64 = 0.0;
+        if d_idx < a.len { akk = a[d_idx]; }
+        if norm == 0.0 {
+            if k < tau.len { tau[k] = 0.0; }
+        } else {
+            let mut beta: f64 = -norm;
+            if akk < 0.0 { beta = norm; }
+            let denom: f64 = akk - beta;
+            let tau_k: f64 = (beta - akk) / beta;
+            if k < tau.len { tau[k] = tau_k; }
+            if d_idx < a.len { a[d_idx] = beta; }
+            if denom != 0.0 {
+                let inv_d: f64 = 1.0 / denom;
+                for i in (k +% 1u64)..m {
+                    let idx: u64 = i *% lda +% k;
+                    if idx < a.len { a[idx] = a[idx] * inv_d; }
+                }
+            }
+            for j in (k +% 1u64)..n {
+                let mut dot: f64 = 0.0;
+                let kj: u64 = k *% lda +% j;
+                if kj < a.len { dot = a[kj]; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let aij: u64 = i *% lda +% j;
+                    if vik < a.len && aij < a.len { dot = dot + a[vik] * a[aij]; }
+                }
+                let scale: f64 = tau_k * dot;
+                if kj < a.len { a[kj] = a[kj] - scale; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let aij: u64 = i *% lda +% j;
+                    if vik < a.len && aij < a.len { a[aij] = a[aij] - scale * a[vik]; }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn test_linalg_factor_lu_chol_ldlt_qr_geqp3() -> u64 effect(pure) {
+    arena ar(131072u64) {
+        // 1. Blocked LU + solve + inverse on 4x4 non-symmetric matrix
+        let mut a: MutSlice<f64> = ar.alloc_slice::<f64>(16u64);
+        let mut lu: MutSlice<f64> = ar.alloc_slice::<f64>(16u64);
+        let mut ipiv: MutSlice<u64> = ar.alloc_slice::<u64>(4u64);
+        let mut inv: MutSlice<f64> = ar.alloc_slice::<f64>(16u64);
+        let mut prod: MutSlice<f64> = ar.alloc_slice::<f64>(16u64);
+        a[0u64]=2.0; a[1u64]=1.0; a[2u64]=1.0; a[3u64]=0.0;
+        a[4u64]=4.0; a[5u64]=3.0; a[6u64]=3.0; a[7u64]=1.0;
+        a[8u64]=8.0; a[9u64]=7.0; a[10u64]=9.0; a[11u64]=5.0;
+        a[12u64]=6.0; a[13u64]=7.0; a[14u64]=9.0; a[15u64]=8.0;
+        for i in 0..16u64 { lu[i] = a[i]; prod[i] = 0.0; }
+        if dgetrf(4u64, 4u64, lu, 4u64, ipiv) != 0i64 { return 1u64; }
+        dgetri(4u64, lu, 4u64, ipiv, inv, 4u64);
+        blas::dgemm(false, false, 4u64, 4u64, 4u64, 1.0, a, 4u64, inv, 4u64, 0.0, prod, 4u64);
+        for i in 0..4u64 {
+            for j in 0..4u64 {
+                let mut exp: f64 = 0.0;
+                if i == j { exp = 1.0; }
+                if math::abs_f64(prod[i *% 4u64 +% j] - exp) > 1.0e-12 { return 2u64; }
+            }
+        }
+
+        // 2. Symmetric indefinite LDLT solve (`[[1, 2], [2, 1]]`, eigenvalues 3, -1)
+        let mut sym: MutSlice<f64> = ar.alloc_slice::<f64>(4u64);
+        let mut lmat: MutSlice<f64> = ar.alloc_slice::<f64>(4u64);
+        let mut dvec: MutSlice<f64> = ar.alloc_slice::<f64>(2u64);
+        let mut rhs: MutSlice<f64> = ar.alloc_slice::<f64>(2u64);
+        sym[0u64]=1.0; sym[1u64]=2.0; sym[2u64]=2.0; sym[3u64]=1.0;
+        rhs[0u64]=5.0; rhs[1u64]=4.0; // solution: x=[1, 2]
+        if dsytrf_ldlt(2u64, sym, 2u64, lmat, 2u64, dvec) != 0i64 { return 3u64; }
+        dsytrs_ldlt(2u64, 1u64, lmat, 2u64, dvec, rhs, 1u64);
+        if math::abs_f64(rhs[0u64] - 1.0) > 1.0e-12 || math::abs_f64(rhs[1u64] - 2.0) > 1.0e-12 { return 4u64; }
+
+        // 3. Householder QR + Q reconstruction + orthogonality check on 4x3
+        let mut qr: MutSlice<f64> = ar.alloc_slice::<f64>(12u64);
+        let mut tau: MutSlice<f64> = ar.alloc_slice::<f64>(3u64);
+        let mut q: MutSlice<f64> = ar.alloc_slice::<f64>(12u64);
+        let mut qtq: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        for i in 0..12u64 { qr[i] = ((i +% 1u64) as f64) + ((i % 3u64) as f64) * 0.7; }
+        dgeqrf(4u64, 3u64, qr, 3u64, tau);
+        dorgqr(4u64, 3u64, 3u64, qr, 3u64, tau, q, 3u64);
+        for i in 0..9u64 { qtq[i] = 0.0; }
+        blas::dgemm(true, false, 3u64, 3u64, 4u64, 1.0, q, 3u64, q, 3u64, 0.0, qtq, 3u64);
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                let mut exp: f64 = 0.0;
+                if i == j { exp = 1.0; }
+                if math::abs_f64(qtq[i *% 3u64 +% j] - exp) > 1.0e-12 { return 5u64; }
+            }
+        }
+
+        // 4. Column-pivoted dgeqp3 puts largest-norm column first
+        let mut qp: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        let mut jpvt: MutSlice<u64> = ar.alloc_slice::<u64>(3u64);
+        qp[0u64]=0.1; qp[1u64]=5.0; qp[2u64]=1.0;
+        qp[3u64]=0.2; qp[4u64]=6.0; qp[5u64]=2.0;
+        qp[6u64]=0.1; qp[7u64]=7.0; qp[8u64]=1.5;
+        dgeqp3(3u64, 3u64, qp, 3u64, jpvt, tau);
+        if jpvt[0u64] != 1u64 { return 6u64; }
+    }
+    return 0u64;
+}

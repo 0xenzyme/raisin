@@ -168,3 +168,15 @@ budget_enforcement: empirical
   - estimate_basis: MirInst::Atomic & OsOp thread/futex across core+prover+opt+ref_eval (~420 LOC) + stdlib/sync.rsn (~340 LOC) + stdlib/parallel.rsn (~520 LOC) + stdlib/blas_ai.rsn (~1,150 LOC) + tests/v013/ & PLT-015.sh (~420 LOC)
   - capability: raisin_v013_threads_atomics_parallel_blas_ai_gemm
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-016] Raisin `v0.14` Complete Core LAPACK Pure-`.rsn` Stdlib (`stdlib/linalg_factor.rsn`, `stdlib/linalg_svd.rsn`, `stdlib/linalg_eig.rsn`, `stdlib/linalg_high.rsn`, `tests/v014/`): Execute Wave-15 Core LAPACK per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) `stdlib/linalg_factor.rsn` (blocked `dgetrf`/`dgetrs`/`dgetri`, `dpotrf`/`dpotrs`/`dpotri`, symmetric indefinite `dsytrf`/`dsytrs` LDLT, blocked Householder WY `dgeqrf`/`dorgqr`/`dormqr`, column-pivoted `dgeqp3`); (2) `stdlib/linalg_svd.rsn` (Householder bidiagonal `dgebrd`, Givens/Jacobi/Golub-Kahan `dgesvd`/`dgesdd` thin & full SVD + singular values `svdvals`); (3) `stdlib/linalg_eig.rsn` (symmetric tridiagonal `dsytrd` + implicit QL/QR `dsyevd`/`dsyev`, generalized symmetric `dsygv`, general Hessenberg `dgehrd` + Francis double-shift QR real Schur `dhseqr` + `dgeev` complex/real eigenvalues); (4) `stdlib/linalg_high.rsn` (`lstsq`, `pinv`, `cond`, `matrix_rank`, `null_space`, `orth`, Higham Padé-13 `expm`, inverse scaling & squaring `logm`, Denman-Beavers/Schur `sqrtm`, banded `dgbsv`, tridiagonal `dgtsv`/`dptsv`) + `tests/v014/` & `PLT-016.sh`
+  - layer: L36
+  - depends_on: [PLT-015]
+  - owned_paths: stdlib/, tests/v014/, verify/gates/PLT-016.sh
+  - oracle: verify/gates/PLT-016.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 3800
+  - estimate_basis: stdlib/linalg_factor.rsn (~950 LOC) + stdlib/linalg_svd.rsn (~850 LOC) + stdlib/linalg_eig.rsn (~950 LOC) + stdlib/linalg_high.rsn (~780 LOC) + tests/v014/ & PLT-016.sh (~270 LOC)
+  - capability: raisin_v014_complete_core_lapack
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

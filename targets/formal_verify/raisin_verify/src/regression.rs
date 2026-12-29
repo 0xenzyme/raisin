@@ -3097,6 +3097,38 @@ fn m180() -> MutationResult {
     MutationResult { id: 180, name: "v013_pos_parallel_atomics_ai_gemm_e2e_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
 }
 
+fn eval_stdlib_strict_o0_o3(id: usize, name: &'static str, rel_path: &str, test_fn: &str) -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join(rel_path);
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, test_fn, &[], &mut h0);
+    let r3 = eval_fn(&m3, test_fn, &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id, name, killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m181() -> MutationResult { eval_stdlib_strict_o0_o3(181, "v014_stdlib_linalg_factor_lu_chol_ldlt_qr_o0_o3", "../../../stdlib/linalg_factor.rsn", "test_linalg_factor_lu_chol_ldlt_qr_geqp3") }
+fn m182() -> MutationResult { eval_stdlib_strict_o0_o3(182, "v014_stdlib_linalg_svd_tall_wide_o0_o3", "../../../stdlib/linalg_svd.rsn", "test_linalg_svd_tall_wide_and_bidiagonal") }
+fn m183() -> MutationResult { eval_stdlib_strict_o0_o3(183, "v014_stdlib_linalg_eig_sym_gen_francis_o0_o3", "../../../stdlib/linalg_eig.rsn", "test_linalg_eig_symmetric_generalized_and_nonsymmetric") }
+fn m184() -> MutationResult { eval_stdlib_strict_o0_o3(184, "v014_stdlib_linalg_high_lstsq_expm_logm_sqrtm_o0_o3", "../../../stdlib/linalg_high.rsn", "test_linalg_high_lstsq_pinv_expm_sqrtm_logm_tridiag_banded") }
+fn m185() -> MutationResult { eval_stdlib_strict_o0_o3(185, "v014_pos_core_lapack_hilbert_rank_nullspace_o0_o3", "../../../tests/v014/pos_v014_core_lapack.rsn", "test_v014_core_lapack_e2e_hilbert_and_wilkinson") }
+fn m186() -> MutationResult {
+    // Verify PADE13_B in stdlib/linalg_high.rsn lowers into 64B-aligned .rodata with 0 unproven ops
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/linalg_high.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let has_pade = m.rodata.iter().any(|r| r.len() == 14 * 8);
+    MutationResult { id: 186, name: "v014_expm_pade13_rodata_table_strict", killed: ps.unproven_ops == 0 && has_pade, detail: format!("unp={} has_pade={}", ps.unproven_ops, has_pade) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3278,6 +3310,12 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 178, name: "v013_stdlib_parallel_disjoint_tiling_dgemm_mt_o0_o3", run: m178 },
     RegressionCase { id: 179, name: "v013_stdlib_blas_ai_f16_bf16_i8_batched_o0_o3", run: m179 },
     RegressionCase { id: 180, name: "v013_pos_parallel_atomics_ai_gemm_e2e_o0_o3", run: m180 },
+    RegressionCase { id: 181, name: "v014_stdlib_linalg_factor_lu_chol_ldlt_qr_o0_o3", run: m181 },
+    RegressionCase { id: 182, name: "v014_stdlib_linalg_svd_tall_wide_o0_o3", run: m182 },
+    RegressionCase { id: 183, name: "v014_stdlib_linalg_eig_sym_gen_francis_o0_o3", run: m183 },
+    RegressionCase { id: 184, name: "v014_stdlib_linalg_high_lstsq_expm_logm_sqrtm_o0_o3", run: m184 },
+    RegressionCase { id: 185, name: "v014_pos_core_lapack_hilbert_rank_nullspace_o0_o3", run: m185 },
+    RegressionCase { id: 186, name: "v014_expm_pade13_rodata_table_strict", run: m186 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

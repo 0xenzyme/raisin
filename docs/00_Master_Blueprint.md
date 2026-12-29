@@ -164,3 +164,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 720
   - estimate_basis: wave14_v013_parallel_ai_gemm.json (~180 LOC) + GRAND_TABLE_V013.md (~140 LOC) + README.md update (~260 LOC) + M-015.sh (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-016] Wave-15 `v0.14` Complete Core LAPACK (`stdlib::linalg_factor`, `stdlib::linalg_svd`, `stdlib::linalg_eig`, `stdlib::linalg_high`) (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.14 Stack (`plt#PLT-016` + `x86#X86-016` + `ver#VER-016`), Deliver Complete Pure-`.rsn` Core LAPACK (Blocked LU/Cholesky/LDLT/WY-QR/Column-Pivoted QR, Golub-Kahan Bidiagonal + Implicit QR SVD `gesvd`/`gesdd`, Symmetric Tridiagonal QR/Jacobi Eigen `syevd`/`sygv`, General Hessenberg + Francis Double-Shift QR Schur `gehrd`/`hseqr`/`geev`, `lstsq`/`pinv`/`cond`/`matrix_rank`/`null_space`/`orth`, Matrix Functions `expm` Padé-13/`logm`/`sqrtm`, Banded & Tridiagonal `gbsv`/`gtsv`/`ptsv`), Verify `< 1e-11` Residual & Orthogonality Parity Against `scipy.linalg` / LAPACK 3.12 (`0` Failures), Record `verify/waves/wave15_v014_core_lapack.json`, Render & Lint `verify/GRAND_TABLE_V014.md` & `README.md`, and Certify `b3ehive` Stack
+  - layer: L38
+  - depends_on: [M-015, x86#X86-016, ver#VER-016]
+  - owned_paths: verify/waves/wave15_v014_core_lapack.json, verify/GRAND_TABLE_V014.md, README.md, verify/gates/M-016.sh
+  - oracle: verify/gates/M-016.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 680
+  - estimate_basis: wave15_v014_core_lapack.json (~160 LOC) + GRAND_TABLE_V014.md (~140 LOC) + README.md update (~240 LOC) + M-016.sh (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

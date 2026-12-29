@@ -155,3 +155,14 @@ budget_enforcement: empirical
   - est_loc: 920
   - estimate_basis: formal/Specs/V13Soundness.lean & lakefile.toml (~400 LOC) + raisin_verify M173..M180 & MUT-99..MUT-104 (~380 LOC) + VER-015.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-016] Lean 4.29 `v0.14` Core LAPACK Soundness Proofs — Householder Orthogonality, Givens Norm Preservation, Blocked WY Panel Equivalence, Symmetric Tridiagonal & Banded/Thomas Indexing (`formal/Specs/V14Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V14Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) Householder Reflection Symmetry & Involution (`H^2 = I`, `H^T H = I` over exact rings); (2) Givens 2x2 Rotation Orthogonality (`c^2 + s^2 = 1 => det = 1` & norm invariance `(c*x+s*y)^2 + (-s*x+c*y)^2 = x^2+y^2`); (3) Blocked LU/Cholesky Trailing Schur Complement Index Bounds & Non-Aliasing; (4) Tridiagonal Thomas Forward/Backward Sweep Bounds & Banded `dgbsv` Storage Bounds (`2*kl + ku + 1`); (5) SVD Low-Rank & Pseudoinverse Dimension Contracts; Extend `raisin-verify` Regressions (`>= 186`), Live Pass Mutants (`>= 110`, `0` Survivors, `100.00/100`) + `VER-016.sh`
+  - layer: L37
+  - depends_on: [VER-015, plt#PLT-016]
+  - owned_paths: formal/Specs/V14Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-016.sh
+  - oracle: verify/gates/VER-016.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: formal/Specs/V14Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M181..M186 & MUT-105..MUT-110 (~360 LOC) + VER-016.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

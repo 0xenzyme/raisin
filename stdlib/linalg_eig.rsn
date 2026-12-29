@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::linalg_eig;
+
+import stdlib::math;
+import stdlib::blas;
+import stdlib::linalg_factor;
+
+// ============================================================================
+// Raisin v0.14 (Wave-15) — Core LAPACK Eigenvalue Solvers (`stdlib::linalg_eig`)
+//   - `dsytrd`: Householder symmetric tridiagonal reduction `A = Q * T * Q^T`
+//   - `dsteqr`: Wilkinson-shifted implicit QL/QR symmetric tridiagonal eigensolver
+//   - `dsyevd` / `dsyev`: Complete symmetric eigensolver `A = V * diag(w) * V^T` (ascending)
+//   - `dsygv`: Generalized symmetric-definite eigensolver `A x = lambda B x` (B SPD)
+//   - `dgehrd`: Householder upper Hessenberg reduction `A = Q * H * Q^T`
+//   - `dhseqr` / `dgeev`: Francis double-shift implicit QR real Schur form + real & complex eigenvalues!
+// ============================================================================
+
+/// `dsytrd`: Reduce symmetric `n x n` matrix `A` to symmetric tridiagonal `T` (`d[0..n]`, `e[0..n-1]`)
+/// and accumulate orthogonal transformation `Q` (`A = Q * T * Q^T`) into `q_out`.
+@verify(strict)
+fn dsytrd(n: u64, a: Slice<f64>, lda: u64, d: inout MutSlice<f64>, e: inout MutSlice<f64>, q_out: inout MutSlice<f64>, ldq: u64) -> void effect(pure) {
+    if n == 0u64 { return; }
+    for i in 0..n {
+        for j in 0..n {
+            let si: u64 = i *% lda +% j;
+            let di: u64 = i *% ldq +% j;
+            if si < a.len && di < q_out.len { q_out[di] = a[si]; }
+        }
+    }
+    // Householder tridiagonalization (Tred2 algorithm from EISPACK/LAPACK)
+    let mut i: u64 = n;
+    while i > 1u64 {
+        i = i -% 1u64;
+        let l: u64 = i -% 1u64;
+        let mut h: f64 = 0.0;
+        let mut scale: f64 = 0.0;
+        if l > 0u64 {
+            for k in 0..(l +% 1u64) {
+                let ik: u64 = i *% ldq +% k;
+                if ik < q_out.len { scale = scale + math::abs_f64(q_out[ik]); }
+            }
+            if scale == 0.0 {
+                let il: u64 = i *% ldq +% l;
+                if i < e.len && il < q_out.len { e[i] = q_out[il]; }
+            } else {
+                for k in 0..(l +% 1u64) {
+                    let ik: u64 = i *% ldq +% k;
+                    if ik < q_out.len {
+                        q_out[ik] = q_out[ik] / scale;
+                        h = h + q_out[ik] * q_out[ik];
+                    }
+                }
+                let il: u64 = i *% ldq +% l;
+                let mut f: f64 = 0.0;
+                if il < q_out.len { f = q_out[il]; }
+                let mut g: f64 = math::sqrt_f64(h);
+                if f > 0.0 { g = -g; }
+                if i < e.len { e[i] = scale * g; }
+                h = h - f * g;
+                if il < q_out.len { q_out[il] = f - g; }
+                let mut f_acc: f64 = 0.0;
+                for j in 0..(l +% 1u64) {
+                    let ji: u64 = j *% ldq +% i;
+                    let ij: u64 = i *% ldq +% j;
+                    if ji < q_out.len && ij < q_out.len { q_out[ji] = q_out[ij] / h; }
+                    let mut gv: f64 = 0.0;
+                    for k in 0..(j +% 1u64) {
+                        let jk: u64 = j *% ldq +% k;
+                        let ik: u64 = i *% ldq +% k;
+                        if jk < q_out.len && ik < q_out.len { gv = gv + q_out[jk] * q_out[ik]; }
+                    }
+                    for k in (j +% 1u64)..(l +% 1u64) {
+                        let kj: u64 = k *% ldq +% j;
+                        let ik: u64 = i *% ldq +% k;
+                        if kj < q_out.len && ik < q_out.len { gv = gv + q_out[kj] * q_out[ik]; }
+                    }
+                    if j < e.len { e[j] = gv / h; }
+                    if j < e.len && ij < q_out.len { f_acc = f_acc + e[j] * q_out[ij]; }
+                }
+                let hh: f64 = f_acc / (h + h);
+                for j in 0..(l +% 1u64) {
+                    let ij: u64 = i *% ldq +% j;
+                    let mut fv: f64 = 0.0;
+                    if ij < q_out.len { fv = q_out[ij]; }
+                    let mut gv: f64 = 0.0;
+                    if j < e.len { gv = e[j] - hh * fv; e[j] = gv; }
+                    for k in 0..(j +% 1u64) {
+                        let jk: u64 = j *% ldq +% k;
+                        let ik: u64 = i *% ldq +% k;
+                        if jk < q_out.len && ik < q_out.len && k < e.len {
+                            q_out[jk] = q_out[jk] - (fv * e[k] + gv * q_out[ik]);
+                        }
+                    }
+                }
+            }
+        } else {
+            let il: u64 = i *% ldq +% l;
+            if i < e.len && il < q_out.len { e[i] = q_out[il]; }
+        }
+        if i < d.len { d[i] = h; }
+    }
+    if d.len > 0u64 { d[0u64] = 0.0; }
+    if e.len > 0u64 { e[0u64] = 0.0; }
+    // Accumulate orthogonal Q
+    for ii in 0..n {
+        if ii < d.len && d[ii] != 0.0 {
+            for j in 0..ii {
+                let mut g: f64 = 0.0;
+                for k in 0..ii {
+                    let ik: u64 = ii *% ldq +% k;
+                    let kj: u64 = k *% ldq +% j;
+                    if ik < q_out.len && kj < q_out.len { g = g + q_out[ik] * q_out[kj]; }
+                }
+                for k in 0..ii {
+                    let ki: u64 = k *% ldq +% ii;
+                    let kj: u64 = k *% ldq +% j;
+                    if ki < q_out.len && kj < q_out.len { q_out[kj] = q_out[kj] - g * q_out[ki]; }
+                }
+            }
+        }
+        let ii_diag: u64 = ii *% ldq +% ii;
+        if ii < d.len && ii_diag < q_out.len { d[ii] = q_out[ii_diag]; }
+        if ii_diag < q_out.len { q_out[ii_diag] = 1.0; }
+        for j in 0..ii {
+            let ji: u64 = j *% ldq +% ii;
+            let ij: u64 = ii *% ldq +% j;
+            if ji < q_out.len { q_out[ji] = 0.0; }
+            if ij < q_out.len { q_out[ij] = 0.0; }
+        }
+    }
+}
+
+/// `dsteqr`: Wilkinson-shifted implicit QL algorithm for symmetric tridiagonal matrix `(d[0..n], e[1..n])`
+/// with eigenvector accumulation into `z` (`n x n`). Sorts eigenvalues ascending!
+@verify(strict)
+fn dsteqr(n: u64, d: inout MutSlice<f64>, e_in: inout MutSlice<f64>, z: inout MutSlice<f64>, ldz: u64) -> i64 effect(pure) {
+    if n <= 1u64 { return 0i64; }
+    // Shift `e` down by 1 so `e[0..n-1]` holds off-diagonal and `e[n-1] = 0`
+    for i in 1..n {
+        if i < e_in.len { e_in[i -% 1u64] = e_in[i]; }
+    }
+    if n -% 1u64 < e_in.len { e_in[n -% 1u64] = 0.0; }
+    for l in 0..n {
+        let mut iter: u64 = 0u64;
+        while iter < 60u64 {
+            let mut m: u64 = l;
+            while m +% 1u64 < n {
+                let mut dd: f64 = 0.0;
+                if m < d.len && m +% 1u64 < d.len {
+                    dd = math::abs_f64(d[m]) + math::abs_f64(d[m +% 1u64]);
+                }
+                if m < e_in.len && (math::abs_f64(e_in[m]) + dd == dd || math::abs_f64(e_in[m]) <= 1.0e-15 * dd) {
+                    break;
+                }
+                m = m +% 1u64;
+            }
+            if m == l { break; }
+            iter = iter +% 1u64;
+            if iter >= 60u64 { return (l +% 1u64) as i64; }
+            // Wilkinson shift
+            let mut g: f64 = 0.0;
+            if l < d.len && l +% 1u64 < d.len && l < e_in.len {
+                g = (d[l +% 1u64] - d[l]) / (2.0 * e_in[l]);
+            }
+            let r: f64 = math::hypot_f64(g, 1.0);
+            let mut sr: f64 = r;
+            if g < 0.0 { sr = -r; }
+            if m < d.len && l < d.len && l < e_in.len {
+                g = d[m] - d[l] + e_in[l] / (g + sr);
+            }
+            let mut s: f64 = 1.0;
+            let mut c: f64 = 1.0;
+            let mut p: f64 = 0.0;
+            let mut ii: u64 = m;
+            let mut early_break: bool = false;
+            while ii > l {
+                ii = ii -% 1u64;
+                let mut f: f64 = 0.0;
+                let mut b: f64 = 0.0;
+                if ii < e_in.len {
+                    f = s * e_in[ii];
+                    b = c * e_in[ii];
+                }
+                let rr: f64 = math::hypot_f64(f, g);
+                if ii +% 1u64 < e_in.len { e_in[ii +% 1u64] = rr; }
+                if rr == 0.0 {
+                    if ii +% 1u64 < d.len { d[ii +% 1u64] = d[ii +% 1u64] - p; }
+                    if m < e_in.len { e_in[m] = 0.0; }
+                    early_break = true;
+                    break;
+                }
+                s = f / rr;
+                c = g / rr;
+                let mut di1: f64 = 0.0;
+                let mut di0: f64 = 0.0;
+                if ii +% 1u64 < d.len { di1 = d[ii +% 1u64]; }
+                if ii < d.len { di0 = d[ii]; }
+                g = di1 - p;
+                let rr2: f64 = (di0 - g) * s + 2.0 * c * b;
+                p = s * rr2;
+                if ii +% 1u64 < d.len { d[ii +% 1u64] = g + p; }
+                g = c * rr2 - b;
+                // Accumulate Givens rotation into Z
+                for k in 0..n {
+                    let ki1: u64 = k *% ldz +% (ii +% 1u64);
+                    let ki0: u64 = k *% ldz +% ii;
+                    if ki1 < z.len && ki0 < z.len {
+                        let fz: f64 = z[ki1];
+                        z[ki1] = s * z[ki0] + c * fz;
+                        z[ki0] = c * z[ki0] - s * fz;
+                    }
+                }
+            }
+            if !early_break {
+                if l < d.len { d[l] = d[l] - p; }
+                if l < e_in.len { e_in[l] = g; }
+                if m < e_in.len { e_in[m] = 0.0; }
+            }
+        }
+    }
+    // Sort eigenvalues ascending & permute eigenvector columns
+    for i in 0..n {
+        let mut best: u64 = i;
+        let mut bv: f64 = 0.0;
+        if i < d.len { bv = d[i]; }
+        for j in (i +% 1u64)..n {
+            if j < d.len && d[j] < bv { bv = d[j]; best = j; }
+        }
+        if best != i {
+            if i < d.len && best < d.len {
+                let td: f64 = d[i]; d[i] = d[best]; d[best] = td;
+            }
+            for k in 0..n {
+                let i1: u64 = k *% ldz +% i;
+                let i2: u64 = k *% ldz +% best;
+                if i1 < z.len && i2 < z.len {
+                    let tz: f64 = z[i1]; z[i1] = z[i2]; z[i2] = tz;
+                }
+            }
+        }
+    }
+    return 0i64;
+}
+
+/// `dsyevd` / `dsyev`: Complete symmetric eigenvalue decomposition `A = V * diag(w) * V^T`.
+@verify(strict)
+fn dsyevd(n: u64, a: Slice<f64>, lda: u64, w: inout MutSlice<f64>, v_out: inout MutSlice<f64>, ldv: u64) -> i64 effect(pure) {
+    if n == 0u64 { return 0i64; }
+    arena tmp(262144u64) {
+        let mut e: MutSlice<f64> = tmp.alloc_slice::<f64>(n);
+        for i in 0..n { e[i] = 0.0; }
+        disjoint_check(a, w);
+        disjoint_check(a, e);
+        disjoint_check(a, v_out);
+        dsytrd(n, a, lda, w, e, v_out, ldv);
+        return dsteqr(n, w, e, v_out, ldv);
+    }
+}
+
+/// `dsygv`: Generalized symmetric-definite eigenproblem `A * X = B * X * diag(w)` (`B` SPD).
+/// Reduces via Cholesky `B = L * L^T` to `C = L^-1 A L^-T`, solves `dsyevd`, then back-transforms `X = L^-T * Y`.
+@verify(strict)
+fn dsygv(n: u64, a: Slice<f64>, lda: u64, b: Slice<f64>, ldb: u64, w: inout MutSlice<f64>, x_out: inout MutSlice<f64>, ldx: u64) -> i64 effect(pure) {
+    let nn: u64 = n *% n;
+    arena tmp(524288u64) {
+        let mut l: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+        let mut linv: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+        let mut t1: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+        let mut cmat: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+        for i in 0..n {
+            for j in 0..n {
+                let si: u64 = i *% ldb +% j;
+                let di: u64 = i *% n +% j;
+                if si < b.len && di < l.len { l[di] = b[si]; }
+                if di < linv.len {
+                    if i == j { linv[di] = 1.0; } else { linv[di] = 0.0; }
+                }
+            }
+        }
+        let info: i64 = linalg_factor::dpotrf(false, n, l, n);
+        if info != 0i64 { return info; }
+        // Compute L^-1 via lower triangular forward solve
+        for col in 0..n {
+            for row in 0..n {
+                let mut sum: f64 = 0.0;
+                if row == col { sum = 1.0; }
+                for k in 0..row {
+                    let rk: u64 = row *% n +% k;
+                    let kc: u64 = k *% n +% col;
+                    if rk < l.len && kc < linv.len { sum = sum - l[rk] * linv[kc]; }
+                }
+                let rr: u64 = row *% n +% row;
+                let rc: u64 = row *% n +% col;
+                if rr < l.len && rc < linv.len && l[rr] != 0.0 { linv[rc] = sum / l[rr]; }
+            }
+        }
+        // C = L^-1 * A * L^-T
+        for i in 0..nn { t1[i] = 0.0; cmat[i] = 0.0; }
+        disjoint_check(linv, t1);
+        disjoint_check(a, t1);
+        blas::dgemm(false, false, n, n, n, 1.0, linv, n, a, lda, 0.0, t1, n);
+        disjoint_check(t1, cmat);
+        disjoint_check(linv, cmat);
+        blas::dgemm(false, true, n, n, n, 1.0, t1, n, linv, n, 0.0, cmat, n);
+        let mut y: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+        let einfo: i64 = dsyevd(n, cmat, n, w, y, n);
+        if einfo != 0i64 { return einfo; }
+        // X = L^-T * Y
+        for i in 0..n {
+            for j in 0..n {
+                let di: u64 = i *% ldx +% j;
+                if di < x_out.len { x_out[di] = 0.0; }
+            }
+        }
+        disjoint_check(linv, x_out);
+        disjoint_check(y, x_out);
+        blas::dgemm(true, false, n, n, n, 1.0, linv, n, y, n, 0.0, x_out, ldx);
+        return 0i64;
+    }
+}
+
+/// `dgehrd`: Reduce general real `n x n` matrix `A` to upper Hessenberg `H` in-place (`H = Q^T * A * Q`).
+@verify(strict)
+fn dgehrd(n: u64, h: inout MutSlice<f64>, ldh: u64) -> void effect(pure) {
+    if n <= 2u64 { return; }
+    for k in 0..(n -% 2u64) {
+        let k1: u64 = k +% 1u64;
+        let mut scale: f64 = 0.0;
+        for i in k1..n {
+            let idx: u64 = i *% ldh +% k;
+            if idx < h.len { scale = scale + math::abs_f64(h[idx]); }
+        }
+        if scale > 0.0 {
+            let mut nsq: f64 = 0.0;
+            for i in k1..n {
+                let idx: u64 = i *% ldh +% k;
+                if idx < h.len {
+                    let v: f64 = h[idx] / scale;
+                    nsq = nsq + v * v;
+                }
+            }
+            let norm: f64 = scale * math::sqrt_f64(nsq);
+            let k1k: u64 = k1 *% ldh +% k;
+            let mut hk1k: f64 = 0.0;
+            if k1k < h.len { hk1k = h[k1k]; }
+            let mut beta: f64 = -norm;
+            if hk1k < 0.0 { beta = norm; }
+            let denom: f64 = hk1k - beta;
+            let tau: f64 = (beta - hk1k) / beta;
+            if denom != 0.0 {
+                // Store v in temporary arena slice so H remains clean
+                arena tmp(65536u64) {
+                    let mut v: MutSlice<f64> = tmp.alloc_slice::<f64>(n);
+                    for i in 0..n { v[i] = 0.0; }
+                    v[k1] = 1.0;
+                    for i in (k1 +% 1u64)..n {
+                        let idx: u64 = i *% ldh +% k;
+                        if idx < h.len { v[i] = h[idx] / denom; }
+                    }
+                    // Left multiply: H[k1..n, k..n] -= tau * v * (v^T * H[k1..n, k..n])
+                    for j in k..n {
+                        let mut dot: f64 = 0.0;
+                        for i in k1..n {
+                            let ij: u64 = i *% ldh +% j;
+                            if ij < h.len { dot = dot + v[i] * h[ij]; }
+                        }
+                        let sc: f64 = tau * dot;
+                        for i in k1..n {
+                            let ij: u64 = i *% ldh +% j;
+                            if ij < h.len { h[ij] = h[ij] - sc * v[i]; }
+                        }
+                    }
+                    // Right multiply: H[0..n, k1..n] -= tau * (H[0..n, k1..n] * v) * v^T
+                    for i in 0..n {
+                        let mut dot: f64 = 0.0;
+                        for j in k1..n {
+                            let ij: u64 = i *% ldh +% j;
+                            if ij < h.len { dot = dot + h[ij] * v[j]; }
+                        }
+                        let sc: f64 = tau * dot;
+                        for j in k1..n {
+                            let ij: u64 = i *% ldh +% j;
+                            if ij < h.len { h[ij] = h[ij] - sc * v[j]; }
+                        }
+                    }
+                    // Zero strict sub-Hessenberg entries cleanly
+                    for i in (k1 +% 1u64)..n {
+                        let idx: u64 = i *% ldh +% k;
+                        if idx < h.len { h[idx] = 0.0; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@verify(strict)
+fn hget(h: Slice<f64>, n: u64, r: u64, c: u64) -> f64 effect(pure) {
+    let idx: u64 = r *% n +% c;
+    if idx < h.len { return h[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn hset(h: inout MutSlice<f64>, n: u64, r: u64, c: u64, v: f64) -> void effect(pure) {
+    let idx: u64 = r *% n +% c;
+    if idx < h.len { h[idx] = v; }
+}
+
+/// `dhseqr` / `dgeev`: General real matrix eigenvalues `(wr[0..n], wi[0..n])` via upper Hessenberg reduction
+/// + Francis double-shift implicit QR algorithm (extracting both real roots and complex conjugate pairs!).
+@verify(strict)
+fn dgeev_eigvals(n: u64, a: Slice<f64>, lda: u64, wr: inout MutSlice<f64>, wi: inout MutSlice<f64>) -> i64 effect(pure) {
+    if n == 0u64 { return 0i64; }
+    let nn: u64 = n *% n;
+    arena tmp(524288u64) {
+        let mut h: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+        for i in 0..n {
+            for j in 0..n {
+                let si: u64 = i *% lda +% j;
+                if si < a.len { hset(h, n, i, j, a[si]); }
+            }
+        }
+        dgehrd(n, h, n);
+        let mut hi: u64 = n;
+        let eps: f64 = 1.0e-15;
+        let mut total_iter: u64 = 0u64;
+        while hi > 0u64 {
+            let m: u64 = hi -% 1u64;
+            if m == 0u64 {
+                if 0u64 < wr.len { wr[0u64] = hget(h, n, 0u64, 0u64); }
+                if 0u64 < wi.len { wi[0u64] = 0.0; }
+                hi = 0u64;
+                break;
+            }
+            let mut lo: u64 = m;
+            while lo > 0u64 {
+                let mut ref_scale: f64 = math::abs_f64(hget(h, n, lo -% 1u64, lo -% 1u64)) + math::abs_f64(hget(h, n, lo, lo));
+                if ref_scale == 0.0 { ref_scale = 1.0; }
+                if math::abs_f64(hget(h, n, lo, lo -% 1u64)) <= eps * ref_scale {
+                    hset(h, n, lo, lo -% 1u64, 0.0);
+                    break;
+                }
+                lo = lo -% 1u64;
+            }
+            if lo == m {
+                if m < wr.len { wr[m] = hget(h, n, m, m); }
+                if m < wi.len { wi[m] = 0.0; }
+                hi = m;
+            } else if lo +% 1u64 == m {
+                let a00: f64 = hget(h, n, lo, lo);
+                let a01: f64 = hget(h, n, lo, m);
+                let a10: f64 = hget(h, n, m, lo);
+                let a11: f64 = hget(h, n, m, m);
+                let tr: f64 = 0.5 * (a00 + a11);
+                let diff: f64 = 0.5 * (a00 - a11);
+                let disc: f64 = diff * diff + a01 * a10;
+                if disc >= 0.0 {
+                    let sd: f64 = math::sqrt_f64(disc);
+                    if lo < wr.len { wr[lo] = tr + sd; }
+                    if lo < wi.len { wi[lo] = 0.0; }
+                    if m < wr.len { wr[m] = tr - sd; }
+                    if m < wi.len { wi[m] = 0.0; }
+                } else {
+                    let sd: f64 = math::sqrt_f64(-disc);
+                    if lo < wr.len { wr[lo] = tr; }
+                    if lo < wi.len { wi[lo] = sd; }
+                    if m < wr.len { wr[m] = tr; }
+                    if m < wi.len { wi[m] = -sd; }
+                }
+                hi = lo;
+            } else {
+                total_iter = total_iter +% 1u64;
+                if total_iter > 60u64 *% n { return (hi as i64); }
+                let m1: u64 = m -% 1u64;
+                let hm11: f64 = hget(h, n, m1, m1);
+                let hmm: f64 = hget(h, n, m, m);
+                let mut s_tr: f64 = hm11 + hmm;
+                let mut t_det: f64 = hm11 * hmm - hget(h, n, m1, m) * hget(h, n, m, m1);
+                if (total_iter % 10u64) == 0u64 {
+                    let ex: f64 = math::abs_f64(hget(h, n, m, m1)) + math::abs_f64(hget(h, n, m1, m1 -% 1u64));
+                    s_tr = 1.5 * ex;
+                    t_det = 0.75 * ex * ex;
+                }
+                let h00: f64 = hget(h, n, lo, lo);
+                let h01: f64 = hget(h, n, lo, lo +% 1u64);
+                let h10: f64 = hget(h, n, lo +% 1u64, lo);
+                let h11: f64 = hget(h, n, lo +% 1u64, lo +% 1u64);
+                let h21: f64 = hget(h, n, lo +% 2u64, lo +% 1u64);
+                let mut x: f64 = h00 * h00 + h01 * h10 - s_tr * h00 + t_det;
+                let mut y: f64 = h10 * (h00 + h11 - s_tr);
+                let mut z: f64 = h10 * h21;
+                let mut k: u64 = lo;
+                while k < m {
+                    let mut nr: u64 = 3u64;
+                    if k +% 2u64 > m { nr = 2u64; }
+                    if k > lo {
+                        x = hget(h, n, k, k -% 1u64);
+                        y = hget(h, n, k +% 1u64, k -% 1u64);
+                        z = 0.0;
+                        if nr == 3u64 { z = hget(h, n, k +% 2u64, k -% 1u64); }
+                    }
+                    let nrm: f64 = math::sqrt_f64(x * x + y * y + z * z);
+                    if nrm > 0.0 {
+                        let mut sg: f64 = nrm;
+                        if x < 0.0 { sg = -nrm; }
+                        let v0: f64 = x + sg;
+                        let v1: f64 = y;
+                        let v2: f64 = z;
+                        let v2n: f64 = v0 * v0 + v1 * v1 + v2 * v2;
+                        if v2n > 0.0 {
+                            let beta: f64 = 2.0 / v2n;
+                            let mut j_start: u64 = lo;
+                            if k > lo { j_start = k -% 1u64; }
+                            for j in j_start..hi {
+                                let r0: f64 = hget(h, n, k, j);
+                                let r1: f64 = hget(h, n, k +% 1u64, j);
+                                let mut r2: f64 = 0.0;
+                                if nr == 3u64 { r2 = hget(h, n, k +% 2u64, j); }
+                                let dot: f64 = v0 * r0 + v1 * r1 + v2 * r2;
+                                let sc: f64 = beta * dot;
+                                hset(h, n, k, j, r0 - sc * v0);
+                                hset(h, n, k +% 1u64, j, r1 - sc * v1);
+                                if nr == 3u64 { hset(h, n, k +% 2u64, j, r2 - sc * v2); }
+                            }
+                            let mut r_end: u64 = k +% nr +% 1u64;
+                            if r_end > hi { r_end = hi; }
+                            for i in lo..r_end {
+                                let c0: f64 = hget(h, n, i, k);
+                                let c1: f64 = hget(h, n, i, k +% 1u64);
+                                let mut c2: f64 = 0.0;
+                                if nr == 3u64 { c2 = hget(h, n, i, k +% 2u64); }
+                                let dot: f64 = v0 * c0 + v1 * c1 + v2 * c2;
+                                let sc: f64 = beta * dot;
+                                hset(h, n, i, k, c0 - sc * v0);
+                                hset(h, n, i, k +% 1u64, c1 - sc * v1);
+                                if nr == 3u64 { hset(h, n, i, k +% 2u64, c2 - sc * v2); }
+                            }
+                        }
+                    }
+                    k = k +% 1u64;
+                }
+            }
+        }
+        return 0i64;
+    }
+}
+
+@test
+fn test_linalg_eig_symmetric_generalized_and_nonsymmetric() -> u64 effect(pure) {
+    arena ar(262144u64) {
+        // 1. Symmetric 3x3 `dsyevd`: [[2,-1,0],[-1,2,-1],[0,-1,2]] -> eigenvalues 2-sqrt(2), 2, 2+sqrt(2)
+        let mut a: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        let mut w: MutSlice<f64> = ar.alloc_slice::<f64>(3u64);
+        let mut v: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        a[0u64]=2.0; a[1u64]=-1.0; a[2u64]=0.0;
+        a[3u64]=-1.0; a[4u64]=2.0; a[5u64]=-1.0;
+        a[6u64]=0.0; a[7u64]=-1.0; a[8u64]=2.0;
+        if dsyevd(3u64, a, 3u64, w, v, 3u64) != 0i64 { return 1u64; }
+        let s2: f64 = math::sqrt_f64(2.0);
+        if math::abs_f64(w[0u64] - (2.0 - s2)) > 1.0e-12 { return 2u64; }
+        if math::abs_f64(w[1u64] - 2.0) > 1.0e-12 { return 3u64; }
+        if math::abs_f64(w[2u64] - (2.0 + s2)) > 1.0e-12 { return 4u64; }
+        // Check A * V = V * diag(w)
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                let mut av: f64 = 0.0;
+                for k in 0..3u64 { av = av + a[i *% 3u64 +% k] * v[k *% 3u64 +% j]; }
+                if math::abs_f64(av - v[i *% 3u64 +% j] * w[j]) > 1.0e-12 { return 5u64; }
+            }
+        }
+
+        // 2. Generalized `dsygv`: A = 2*I, B = diag(1, 2, 4) -> generalized eigenvalues 0.5, 1.0, 2.0
+        let mut ga: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        let mut gb: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        for i in 0..9u64 { ga[i] = 0.0; gb[i] = 0.0; }
+        ga[0u64]=2.0; ga[4u64]=2.0; ga[8u64]=2.0;
+        gb[0u64]=1.0; gb[4u64]=2.0; gb[8u64]=4.0;
+        if dsygv(3u64, ga, 3u64, gb, 3u64, w, v, 3u64) != 0i64 { return 6u64; }
+        if math::abs_f64(w[0u64] - 0.5) > 1.0e-12 || math::abs_f64(w[2u64] - 2.0) > 1.0e-12 { return 7u64; }
+
+        // 3. Non-symmetric 3x3 with complex conjugate eigenvalues: [[0,-1,0],[1,0,0],[0,0,5]] -> +/-i and 5
+        let mut ns: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        let mut wr: MutSlice<f64> = ar.alloc_slice::<f64>(3u64);
+        let mut wi: MutSlice<f64> = ar.alloc_slice::<f64>(3u64);
+        for i in 0..9u64 { ns[i] = 0.0; }
+        ns[1u64] = -1.0; ns[3u64] = 1.0; ns[8u64] = 5.0;
+        if dgeev_eigvals(3u64, ns, 3u64, wr, wi) != 0i64 { return 8u64; }
+        let mut tr_sum: f64 = wr[0u64] + wr[1u64] + wr[2u64];
+        let mut im_sum: f64 = math::abs_f64(wi[0u64]) + math::abs_f64(wi[1u64]) + math::abs_f64(wi[2u64]);
+        if math::abs_f64(tr_sum - 5.0) > 1.0e-11 || math::abs_f64(im_sum - 2.0) > 1.0e-11 { return 9u64; }
+    }
+    return 0u64;
+}

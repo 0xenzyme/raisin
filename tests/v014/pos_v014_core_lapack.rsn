@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v014::pos_v014_core_lapack;
+
+import stdlib::math;
+import stdlib::blas;
+import stdlib::linalg_factor;
+import stdlib::linalg_svd;
+import stdlib::linalg_eig;
+import stdlib::linalg_high;
+
+@test
+fn test_v014_core_lapack_e2e_hilbert_and_wilkinson() -> u64 effect(pure) {
+    arena ar(524288u64) {
+        // 1. 4x4 Hilbert matrix `H[i,j] = 1 / (i + j + 1)` (classic ill-conditioned SPD test!)
+        let mut h: MutSlice<f64> = ar.alloc_slice::<f64>(16u64);
+        let mut chol: MutSlice<f64> = ar.alloc_slice::<f64>(16u64);
+        let mut rhs: MutSlice<f64> = ar.alloc_slice::<f64>(4u64);
+        for i in 0..4u64 {
+            let mut rsum: f64 = 0.0;
+            for j in 0..4u64 {
+                let v: f64 = 1.0 / ((i +% j +% 1u64) as f64);
+                h[i *% 4u64 +% j] = v;
+                chol[i *% 4u64 +% j] = v;
+                rsum = rsum + v;
+            }
+            rhs[i] = rsum; // true solution is [1, 1, 1, 1]
+        }
+        if linalg_factor::dpotrf(false, 4u64, chol, 4u64) != 0i64 { return 1u64; }
+        linalg_factor::dpotrs(false, 4u64, 1u64, chol, 4u64, rhs, 1u64);
+        for i in 0..4u64 {
+            if math::abs_f64(rhs[i] - 1.0) > 1.0e-10 { return 2u64; }
+        }
+        // Condition number of 4x4 Hilbert is ~15513.7387
+        let cn: f64 = linalg_high::cond(4u64, 4u64, h, 4u64);
+        if math::abs_f64(cn - 15513.738738929) / 15513.738738929 > 1.0e-8 { return 3u64; }
+
+        // 2. Rank-deficient 3x3 matrix rank & null space check
+        let mut rd: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        rd[0u64]=1.0; rd[1u64]=2.0; rd[2u64]=3.0;
+        rd[3u64]=4.0; rd[4u64]=5.0; rd[5u64]=6.0;
+        rd[6u64]=7.0; rd[7u64]=8.0; rd[8u64]=9.0;
+        if linalg_high::matrix_rank(3u64, 3u64, rd, 3u64, 0.0) != 2u64 { return 4u64; }
+        let mut ns: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        let nullity: u64 = linalg_high::null_space(3u64, 3u64, rd, 3u64, 1.0e-12, ns, 3u64);
+        if nullity != 1u64 { return 5u64; }
+        // Check A * ns[:, 0] == 0
+        for i in 0..3u64 {
+            let mut acc: f64 = 0.0;
+            for j in 0..3u64 { acc = acc + rd[i *% 3u64 +% j] * ns[j *% 3u64]; }
+            if math::abs_f64(acc) > 1.0e-12 { return 6u64; }
+        }
+    }
+    return 0u64;
+}

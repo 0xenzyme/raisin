@@ -155,3 +155,14 @@ budget_enforcement: empirical
   - est_loc: 920
   - estimate_basis: asm_x86 lock xadd/cmpxchg/mfence & F16C/VNNI/BF16 encoders (~260 LOC) + lower_x86 atomic & clone/futex/exit lowering + CPUID bits 6..8 (~360 LOC) + disasm_oracle tests (~180 LOC) + X86-015.sh (~120 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-016] Raisin `v0.14` x86-64 Backend — Core LAPACK 4-Mode Cross-Compilation & Zero-Spill BLAS-Delegated Panel Audit (`targets/x86_backend/raisin_x86/`): Verify all 4 Core LAPACK modules (`linalg_factor`, `linalg_svd`, `linalg_eig`, `linalg_high`) compile cleanly across all 4 CPU profiles (`scalar`, `avx2`, `avx512`, `dispatch` + `--debug-info` `ET_EXEC` & `ET_REL`) with `0` spills in delegated BLIS GEMM/panel kernels, ISA hygiene (`0` YMM/ZMM in `scalar`, `0` ZMM in `avx2`), and full corpus differential test + `X86-016.sh`
+  - layer: L37
+  - depends_on: [X86-015, plt#PLT-016]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-016.sh
+  - oracle: verify/gates/X86-016.sh
+  - tier: T3
+  - budget: loc<1200
+  - est_loc: 220
+  - estimate_basis: X86-016.sh 4-mode LAPACK cross-compile & ISA audit (~120 LOC) + disasm_oracle LAPACK Householder/WY kernel check (~100 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

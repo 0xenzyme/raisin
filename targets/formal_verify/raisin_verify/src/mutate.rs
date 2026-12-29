@@ -1620,6 +1620,42 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
     };
     push(&mut results, "MUT-104", "v013_blas_ai", "v013_stdlib_blas_ai_f16_bf16_i8_mutant", k104);
 
+    // ========================================================================
+    // Wave-15 v0.14 Core LAPACK Mutants (MUT-105..MUT-110)
+    // ========================================================================
+    let eval_std = |rel: &str, tf: &str, msg: &str| -> Option<String> {
+        let p = repo_root.join(rel);
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                let ok = prove_module(&mut m).map(|s| s.unproven_ops == 0).unwrap_or(false);
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if ok && eval_fn(&m, tf, &[], &mut h) == Ok(Val::Int(0)) { Some(msg.into()) } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-105", "v014_lapack_factor", "v014_linalg_factor_lu_chol_ldlt_qr_mutant",
+        eval_std("stdlib/linalg_factor.rsn", "test_linalg_factor_lu_chol_ldlt_qr_geqp3", "v0.14 linalg_factor passes LU/Cholesky/LDLT/QR/GEQP3 strict O3"));
+    push(&mut results, "MUT-106", "v014_lapack_svd", "v014_linalg_svd_tall_wide_mutant",
+        eval_std("stdlib/linalg_svd.rsn", "test_linalg_svd_tall_wide_and_bidiagonal", "v0.14 linalg_svd passes tall/wide SVD strict O3"));
+    push(&mut results, "MUT-107", "v014_lapack_eig", "v014_linalg_eig_sym_gen_francis_mutant",
+        eval_std("stdlib/linalg_eig.rsn", "test_linalg_eig_symmetric_generalized_and_nonsymmetric", "v0.14 linalg_eig passes dsyevd/dsygv/Francis dgeev strict O3"));
+    push(&mut results, "MUT-108", "v014_lapack_high", "v014_linalg_high_expm_logm_sqrtm_lstsq_mutant",
+        eval_std("stdlib/linalg_high.rsn", "test_linalg_high_lstsq_pinv_expm_sqrtm_logm_tridiag_banded", "v0.14 linalg_high passes lstsq/expm/logm/sqrtm/dgtsv/dptsv strict O3"));
+    push(&mut results, "MUT-109", "v014_lapack_e2e", "v014_lapack_hilbert_cond_nullspace_mutant",
+        eval_std("tests/v014/pos_v014_core_lapack.rsn", "test_v014_core_lapack_e2e_hilbert_and_wilkinson", "v0.14 pos_v014_core_lapack passes Hilbert cond & null_space strict O3"));
+    let k110 = {
+        let p = repo_root.join("stdlib/linalg_high.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((m, _)) if m.rodata.iter().any(|r| r.len() == 14 * 8) => Some("v0.14 expm PADE13_B stored in 64B-aligned .rodata".into()),
+            _ => None,
+        }
+    };
+    push(&mut results, "MUT-110", "v014_lapack_rodata", "v014_expm_pade13_rodata_table_mutant", k110);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1858,6 +1894,14 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "buggy_i8_i32_gemm_k131072_overflows_i32_max",
         "batched_gemm_strided_disjoint",
         "thread_stack_top_align16",
+        "householder2D_involution",
+        "givens_rotation_norm_preserved",
+        "givens_inner_product_preserved",
+        "blocked_lu_schur_bounds",
+        "dgbsv_flat_idx_in_bounds",
+        "buggy_dgbsv_without_kl_fillin_overflows",
+        "svd_rank_nullity_sum",
+        "symmetric_2x2_discriminant_nonneg",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

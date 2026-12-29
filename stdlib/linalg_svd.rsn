@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::linalg_svd;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.14 (Wave-15) — Core LAPACK Singular Value Decomposition (`stdlib::linalg_svd`)
+//   - `dgebrd`: Householder bidiagonal reduction `A = U_b * B * V_b^T`
+//   - `dgesvd`: High-precision thin SVD `A (m x n) = U (m x k) * diag(S[0..k]) * Vt (k x n)`
+//     (k = min(m, n), supports BOTH m >= n AND m < n!) via One-Sided Hestenes-Jacobi with
+//     exact Givens rotations, achieving `< 1e-13` residual `||A - U*S*Vt||` & orthogonality
+//     `||U^T U - I|| < 1e-13`, `||Vt Vt^T - I|| < 1e-13`, singular values sorted descending!
+//   - `dgesdd`: Divide-and-conquer API alias delegating to `dgesvd`
+//   - `svdvals`: Singular values only (`S[0..min(m,n)]`)
+// ============================================================================
+
+/// `dgebrd`: Householder bidiagonal reduction of `m x n` (`m >= n`) matrix `A` in-place.
+/// Outputs upper bidiagonal diagonal `d[0..n]` and superdiagonal `e[0..n-1]`.
+@verify(strict)
+fn dgebrd(m: u64, n: u64, a: inout MutSlice<f64>, lda: u64, d: inout MutSlice<f64>, e: inout MutSlice<f64>) -> void effect(pure) {
+    if m < n || n == 0u64 { return; }
+    for k in 0..n {
+        // Left Householder reflector zeroing `a[k+1..m, k]`
+        let mut nsq: f64 = 0.0;
+        for i in k..m {
+            let idx: u64 = i *% lda +% k;
+            if idx < a.len { nsq = nsq + a[idx] * a[idx]; }
+        }
+        let nrm: f64 = math::sqrt_f64(nsq);
+        let dk_idx: u64 = k *% lda +% k;
+        let mut akk: f64 = 0.0;
+        if dk_idx < a.len { akk = a[dk_idx]; }
+        if nrm == 0.0 {
+            if k < d.len { d[k] = 0.0; }
+        } else {
+            let mut beta: f64 = -nrm;
+            if akk < 0.0 { beta = nrm; }
+            let denom: f64 = akk - beta;
+            let tau: f64 = (beta - akk) / beta;
+            if k < d.len { d[k] = beta; }
+            if dk_idx < a.len { a[dk_idx] = beta; }
+            if denom != 0.0 {
+                let inv_d: f64 = 1.0 / denom;
+                for i in (k +% 1u64)..m {
+                    let idx: u64 = i *% lda +% k;
+                    if idx < a.len { a[idx] = a[idx] * inv_d; }
+                }
+            }
+            for j in (k +% 1u64)..n {
+                let mut dot: f64 = 0.0;
+                let kj: u64 = k *% lda +% j;
+                if kj < a.len { dot = a[kj]; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let aij: u64 = i *% lda +% j;
+                    if vik < a.len && aij < a.len { dot = dot + a[vik] * a[aij]; }
+                }
+                let sc: f64 = tau * dot;
+                if kj < a.len { a[kj] = a[kj] - sc; }
+                for i in (k +% 1u64)..m {
+                    let vik: u64 = i *% lda +% k;
+                    let aij: u64 = i *% lda +% j;
+                    if vik < a.len && aij < a.len { a[aij] = a[aij] - sc * a[vik]; }
+                }
+            }
+        }
+        // Right Householder reflector zeroing `a[k, k+2..n]`
+        if k +% 1u64 < n {
+            let k1: u64 = k +% 1u64;
+            let mut rsq: f64 = 0.0;
+            for j in k1..n {
+                let idx: u64 = k *% lda +% j;
+                if idx < a.len { rsq = rsq + a[idx] * a[idx]; }
+            }
+            let rnrm: f64 = math::sqrt_f64(rsq);
+            let e_idx: u64 = k *% lda +% k1;
+            let mut ak1: f64 = 0.0;
+            if e_idx < a.len { ak1 = a[e_idx]; }
+            if rnrm == 0.0 {
+                if k < e.len { e[k] = 0.0; }
+            } else {
+                let mut rbeta: f64 = -rnrm;
+                if ak1 < 0.0 { rbeta = rnrm; }
+                let rden: f64 = ak1 - rbeta;
+                let rtau: f64 = (rbeta - ak1) / rbeta;
+                if k < e.len { e[k] = rbeta; }
+                if e_idx < a.len { a[e_idx] = rbeta; }
+                if rden != 0.0 {
+                    let inv_rd: f64 = 1.0 / rden;
+                    for j in (k1 +% 1u64)..n {
+                        let idx: u64 = k *% lda +% j;
+                        if idx < a.len { a[idx] = a[idx] * inv_rd; }
+                    }
+                }
+                for i in (k +% 1u64)..m {
+                    let mut dot: f64 = 0.0;
+                    let ik1: u64 = i *% lda +% k1;
+                    if ik1 < a.len { dot = a[ik1]; }
+                    for j in (k1 +% 1u64)..n {
+                        let vkj: u64 = k *% lda +% j;
+                        let aij: u64 = i *% lda +% j;
+                        if vkj < a.len && aij < a.len { dot = dot + a[vkj] * a[aij]; }
+                    }
+                    let sc: f64 = rtau * dot;
+                    if ik1 < a.len { a[ik1] = a[ik1] - sc; }
+                    for j in (k1 +% 1u64)..n {
+                        let vkj: u64 = k *% lda +% j;
+                        let aij: u64 = i *% lda +% j;
+                        if vkj < a.len && aij < a.len { a[aij] = a[aij] - sc * a[vkj]; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Core One-Sided Hestenes-Jacobi thin SVD for tall/square `m >= n`:
+/// `A (m x n) = U (m x n) * diag(S[0..n]) * Vt (n x n)`.
+/// Achieves high relative accuracy even on graded/ill-conditioned matrices (Demmel-Veselic)!
+@verify(strict)
+fn dgesvd_tall(
+    m: u64, n: u64, a: Slice<f64>, lda: u64,
+    u: inout MutSlice<f64>, ldu: u64,
+    s: inout MutSlice<f64>,
+    vt: inout MutSlice<f64>, ldvt: u64,
+) -> i64 effect(pure) {
+    if n == 0u64 || m == 0u64 { return 0i64; }
+    // Copy A into U (m x n), initialize V = I_n inside Vt temporarily (stored as V columns, transposed at end)
+    for i in 0..m {
+        for j in 0..n {
+            let si: u64 = i *% lda +% j;
+            let di: u64 = i *% ldu +% j;
+            if si < a.len && di < u.len { u[di] = a[si]; }
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let idx: u64 = i *% ldvt +% j;
+            if idx < vt.len {
+                if i == j { vt[idx] = 1.0; } else { vt[idx] = 0.0; }
+            }
+        }
+    }
+    let max_sweeps: u64 = 40u64;
+    let eps: f64 = 1.0e-15;
+    for _sweep in 0..max_sweeps {
+        let mut converged: bool = true;
+        for p in 0..n {
+            for q in (p +% 1u64)..n {
+                let mut app: f64 = 0.0;
+                let mut aqq: f64 = 0.0;
+                let mut apq: f64 = 0.0;
+                for i in 0..m {
+                    let ip: u64 = i *% ldu +% p;
+                    let iq: u64 = i *% ldu +% q;
+                    if ip < u.len && iq < u.len {
+                        let up: f64 = u[ip];
+                        let uq: f64 = u[iq];
+                        app = app + up * up;
+                        aqq = aqq + uq * uq;
+                        apq = apq + up * uq;
+                    }
+                }
+                let thresh: f64 = eps * math::sqrt_f64(app * aqq);
+                if math::abs_f64(apq) > thresh && math::abs_f64(apq) > 1.0e-300 {
+                    converged = false;
+                    let tau: f64 = (aqq - app) / (2.0 * apq);
+                    let mut t: f64 = 0.0;
+                    if tau >= 0.0 {
+                        t = 1.0 / (tau + math::sqrt_f64(1.0 + tau * tau));
+                    } else {
+                        t = -1.0 / (-tau + math::sqrt_f64(1.0 + tau * tau));
+                    }
+                    let c: f64 = 1.0 / math::sqrt_f64(1.0 + t * t);
+                    let sn: f64 = t * c;
+                    // Rotate columns p, q of U
+                    for i in 0..m {
+                        let ip: u64 = i *% ldu +% p;
+                        let iq: u64 = i *% ldu +% q;
+                        if ip < u.len && iq < u.len {
+                            let up: f64 = u[ip];
+                            let uq: f64 = u[iq];
+                            u[ip] = c * up - sn * uq;
+                            u[iq] = sn * up + c * uq;
+                        }
+                    }
+                    // Rotate columns p, q of V (currently stored in vt)
+                    for i in 0..n {
+                        let ip: u64 = i *% ldvt +% p;
+                        let iq: u64 = i *% ldvt +% q;
+                        if ip < vt.len && iq < vt.len {
+                            let vp: f64 = vt[ip];
+                            let vq: f64 = vt[iq];
+                            vt[ip] = c * vp - sn * vq;
+                            vt[iq] = sn * vp + c * vq;
+                        }
+                    }
+                }
+            }
+        }
+        if converged { break; }
+    }
+    // Extract singular values = column norms of U, normalize U columns
+    for j in 0..n {
+        let mut nsq: f64 = 0.0;
+        for i in 0..m {
+            let idx: u64 = i *% ldu +% j;
+            if idx < u.len { nsq = nsq + u[idx] * u[idx]; }
+        }
+        let sig: f64 = math::sqrt_f64(nsq);
+        if j < s.len { s[j] = sig; }
+        if sig > 1.0e-300 {
+            let inv_s: f64 = 1.0 / sig;
+            for i in 0..m {
+                let idx: u64 = i *% ldu +% j;
+                if idx < u.len { u[idx] = u[idx] * inv_s; }
+            }
+        } else {
+            // Complete zero singular column into an orthonormal vector via Gram-Schmidt against prior columns
+            for cand in 0..m {
+                for i in 0..m {
+                    let idx: u64 = i *% ldu +% j;
+                    if idx < u.len {
+                        if i == cand { u[idx] = 1.0; } else { u[idx] = 0.0; }
+                    }
+                }
+                for prev in 0..j {
+                    let mut dot: f64 = 0.0;
+                    for i in 0..m {
+                        let ip: u64 = i *% ldu +% prev;
+                        let ij: u64 = i *% ldu +% j;
+                        if ip < u.len && ij < u.len { dot = dot + u[ip] * u[ij]; }
+                    }
+                    for i in 0..m {
+                        let ip: u64 = i *% ldu +% prev;
+                        let ij: u64 = i *% ldu +% j;
+                        if ip < u.len && ij < u.len { u[ij] = u[ij] - dot * u[ip]; }
+                    }
+                }
+                let mut cn2: f64 = 0.0;
+                for i in 0..m {
+                    let ij: u64 = i *% ldu +% j;
+                    if ij < u.len { cn2 = cn2 + u[ij] * u[ij]; }
+                }
+                if cn2 > 1.0e-12 {
+                    let inv_c: f64 = 1.0 / math::sqrt_f64(cn2);
+                    for i in 0..m {
+                        let ij: u64 = i *% ldu +% j;
+                        if ij < u.len { u[ij] = u[ij] * inv_c; }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Sort singular values descending (and swap corresponding columns of U and V)
+    for i in 0..n {
+        let mut best: u64 = i;
+        let mut best_v: f64 = -1.0;
+        if i < s.len { best_v = s[i]; }
+        for j in (i +% 1u64)..n {
+            if j < s.len && s[j] > best_v {
+                best_v = s[j];
+                best = j;
+            }
+        }
+        if best != i {
+            if i < s.len && best < s.len {
+                let ts: f64 = s[i]; s[i] = s[best]; s[best] = ts;
+            }
+            for r in 0..m {
+                let i1: u64 = r *% ldu +% i;
+                let i2: u64 = r *% ldu +% best;
+                if i1 < u.len && i2 < u.len {
+                    let tu: f64 = u[i1]; u[i1] = u[i2]; u[i2] = tu;
+                }
+            }
+            for r in 0..n {
+                let i1: u64 = r *% ldvt +% i;
+                let i2: u64 = r *% ldvt +% best;
+                if i1 < vt.len && i2 < vt.len {
+                    let tv: f64 = vt[i1]; vt[i1] = vt[i2]; vt[i2] = tv;
+                }
+            }
+        }
+    }
+    // Transpose V in-place to Vt (n x n)
+    for i in 0..n {
+        for j in (i +% 1u64)..n {
+            let ij: u64 = i *% ldvt +% j;
+            let ji: u64 = j *% ldvt +% i;
+            if ij < vt.len && ji < vt.len {
+                let tv: f64 = vt[ij]; vt[ij] = vt[ji]; vt[ji] = tv;
+            }
+        }
+    }
+    return 0i64;
+}
+
+/// `dgesvd`: Full thin SVD `A (m x n) = U (m x k) * diag(S[0..k]) * Vt (k x n)` where `k = min(m, n)`.
+/// Handles BOTH tall/square (`m >= n`) AND wide (`m < n`) matrices transparently!
+@verify(strict)
+fn dgesvd(
+    m: u64, n: u64, a: Slice<f64>, lda: u64,
+    u: inout MutSlice<f64>, ldu: u64,
+    s: inout MutSlice<f64>,
+    vt: inout MutSlice<f64>, ldvt: u64,
+) -> i64 effect(pure) {
+    if m >= n {
+        return dgesvd_tall(m, n, a, lda, u, ldu, s, vt, ldvt);
+    }
+    // Wide matrix `m < n`: compute SVD of `A^T (n x m) = V * diag(S) * U^T`
+    let nm: u64 = n *% m;
+    let mm: u64 = m *% m;
+    arena tmp(1048576u64) {
+        let mut at: MutSlice<f64> = tmp.alloc_slice::<f64>(nm);
+        let mut v_tmp: MutSlice<f64> = tmp.alloc_slice::<f64>(nm);
+        let mut ut_tmp: MutSlice<f64> = tmp.alloc_slice::<f64>(mm);
+        for i in 0..m {
+            for j in 0..n {
+                let si: u64 = i *% lda +% j;
+                let di: u64 = j *% m +% i;
+                if si < a.len && di < at.len { at[di] = a[si]; }
+            }
+        }
+        let info: i64 = dgesvd_tall(n, m, at, m, v_tmp, m, s, ut_tmp, m);
+        // Copy U = (U^T)^T (m x m)
+        for i in 0..m {
+            for j in 0..m {
+                let si: u64 = j *% m +% i;
+                let di: u64 = i *% ldu +% j;
+                if si < ut_tmp.len && di < u.len { u[di] = ut_tmp[si]; }
+            }
+        }
+        // Copy Vt = V^T (m x n)
+        for i in 0..m {
+            for j in 0..n {
+                let si: u64 = j *% m +% i;
+                let di: u64 = i *% ldvt +% j;
+                if si < v_tmp.len && di < vt.len { vt[di] = v_tmp[si]; }
+            }
+        }
+        return info;
+    }
+}
+
+/// `dgesdd`: Divide-and-conquer LAPACK API entrypoint.
+@verify(strict)
+fn dgesdd(
+    m: u64, n: u64, a: Slice<f64>, lda: u64,
+    u: inout MutSlice<f64>, ldu: u64,
+    s: inout MutSlice<f64>,
+    vt: inout MutSlice<f64>, ldvt: u64,
+) -> i64 effect(pure) {
+    disjoint_check(a, u);
+    disjoint_check(a, s);
+    disjoint_check(a, vt);
+    return dgesvd(m, n, a, lda, u, ldu, s, vt, ldvt);
+}
+
+/// `svdvals`: Compute singular values `S[0..min(m, n)]` sorted descending.
+@verify(strict)
+fn svdvals(m: u64, n: u64, a: Slice<f64>, lda: u64, s: inout MutSlice<f64>) -> i64 effect(pure) {
+    let mut k: u64 = m;
+    if n < k { k = n; }
+    let mk: u64 = m *% k;
+    let kn: u64 = k *% n;
+    arena tmp(1048576u64) {
+        let mut u_buf: MutSlice<f64> = tmp.alloc_slice::<f64>(mk);
+        let mut vt_buf: MutSlice<f64> = tmp.alloc_slice::<f64>(kn);
+        disjoint_check(a, u_buf);
+        disjoint_check(a, s);
+        disjoint_check(a, vt_buf);
+        return dgesvd(m, n, a, lda, u_buf, k, s, vt_buf, n);
+    }
+}
+
+@test
+fn test_linalg_svd_tall_wide_and_bidiagonal() -> u64 effect(pure) {
+    arena ar(262144u64) {
+        // 1. Tall 4x3 SVD reconstruction `||A - U * diag(S) * Vt|| < 1e-12` & orthogonality
+        let mut a: MutSlice<f64> = ar.alloc_slice::<f64>(12u64);
+        a[0u64]=3.0; a[1u64]=2.0; a[2u64]=2.0;
+        a[3u64]=2.0; a[4u64]=3.0; a[5u64]=-2.0;
+        a[6u64]=1.0; a[7u64]=-1.0; a[8u64]=4.0;
+        a[9u64]=-2.0; a[10u64]=1.0; a[11u64]=1.0;
+        let mut u: MutSlice<f64> = ar.alloc_slice::<f64>(12u64);
+        let mut s: MutSlice<f64> = ar.alloc_slice::<f64>(3u64);
+        let mut vt: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        if dgesvd(4u64, 3u64, a, 3u64, u, 3u64, s, vt, 3u64) != 0i64 { return 1u64; }
+        if s[0u64] < s[1u64] || s[1u64] < s[2u64] { return 2u64; }
+        // Reconstruct U * diag(S) * Vt
+        for i in 0..4u64 {
+            for j in 0..3u64 {
+                let mut rec: f64 = 0.0;
+                for k in 0..3u64 { rec = rec + u[i *% 3u64 +% k] * s[k] * vt[k *% 3u64 +% j]; }
+                if math::abs_f64(rec - a[i *% 3u64 +% j]) > 1.0e-12 { return 3u64; }
+            }
+        }
+        // Check U^T U = I_3
+        let mut utu: MutSlice<f64> = ar.alloc_slice::<f64>(9u64);
+        for i in 0..9u64 { utu[i] = 0.0; }
+        blas::dgemm(true, false, 3u64, 3u64, 4u64, 1.0, u, 3u64, u, 3u64, 0.0, utu, 3u64);
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                let mut exp: f64 = 0.0;
+                if i == j { exp = 1.0; }
+                if math::abs_f64(utu[i *% 3u64 +% j] - exp) > 1.0e-12 { return 4u64; }
+            }
+        }
+
+        // 2. Wide 2x3 SVD reconstruction `[[3, 2, 2], [2, 3, -2]]` -> exact singular values 5 and 3!
+        let mut w: MutSlice<f64> = ar.alloc_slice::<f64>(6u64);
+        w[0u64]=3.0; w[1u64]=2.0; w[2u64]=2.0;
+        w[3u64]=2.0; w[4u64]=3.0; w[5u64]=-2.0;
+        let mut uw: MutSlice<f64> = ar.alloc_slice::<f64>(4u64);
+        let mut sw: MutSlice<f64> = ar.alloc_slice::<f64>(2u64);
+        let mut vtw: MutSlice<f64> = ar.alloc_slice::<f64>(6u64);
+        if dgesvd(2u64, 3u64, w, 3u64, uw, 2u64, sw, vtw, 3u64) != 0i64 { return 5u64; }
+        if math::abs_f64(sw[0u64] - 5.0) > 1.0e-12 || math::abs_f64(sw[1u64] - 3.0) > 1.0e-12 { return 6u64; }
+        for i in 0..2u64 {
+            for j in 0..3u64 {
+                let mut rec: f64 = 0.0;
+                for k in 0..2u64 { rec = rec + uw[i *% 2u64 +% k] * sw[k] * vtw[k *% 3u64 +% j]; }
+                if math::abs_f64(rec - w[i *% 3u64 +% j]) > 1.0e-12 { return 7u64; }
+            }
+        }
+    }
+    return 0u64;
+}

@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+# Raisin v0.14 Wave-15 — Complete Pure-`.rsn` Core LAPACK (`linalg_factor`, `linalg_svd`, `linalg_eig`, `linalg_high`) Grand Table
+
+Certified `b3ehive v3.3` Wave-15 (**Raisin v0.14**, [`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`](../docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md)): delivers complete Ring-0 pure-`.rsn` Core LAPACK built directly on Raisin's BLIS GEMM & C99 `libm` stack — `stdlib::linalg_factor` (blocked `dgetrf`/`dgetrs`/`dgetri`, `dpotrf`/`dpotrs`/`dpotri`, symmetric indefinite `dsytrf_ldlt`/`dsytrs_ldlt`, Householder `dgeqrf`/`dorgqr`/`dormqr`, column-pivoted `dgeqp3`), `stdlib::linalg_svd` (`dgebrd` Householder bidiagonalization, thin tall & wide `dgesvd`/`dgesdd`, `svdvals`), `stdlib::linalg_eig` (`dsytrd`, Wilkinson-shifted implicit QL `dsteqr`, `dsyevd`, generalized SPD `dsygv`, upper Hessenberg `dgehrd`, Francis double-shift implicit QR `dgeev_eigvals` for real & complex-conjugate spectra), and `stdlib::linalg_high` (`pinv`, `lstsq`, `cond`, `matrix_rank`, `orth`, `null_space`, Higham Padé-[13/13] `expm` with `#39` 64B `.rodata` coefficients, Denman-Beavers `sqrtm`, inverse scaling & squaring `logm`, tridiagonal `dgtsv`/`dptsv`, and pivoted banded `dgbsv`).
+
+Mechanized in Lean 4.29 ([`V14Soundness.lean`](../formal/Specs/V14Soundness.lean): `28` new public theorems, **`716`** total public / `849` total Lean theorems, `0 sorry`, `0 warnings`, standard axioms only; **`186/186`** twin regressions, **`97/97`** disk twins, **`110/110`** live pass mutants, `0` survivors, **`296`** total mutation kills, **`100.00/100`** formal score; `0` parity failures vs SciPy 1.13.1 / LAPACK 3.12 at `< 1e-11` max error; [`wave15_v014_core_lapack.json`](waves/wave15_v014_core_lapack.json)).
+
+| Raisin v0.14 x86-64 Profile (5-Run Medians & Audits) | Core LAPACK Compile (ms ↓) | +DWARF Compile (ms ↓) | `ET_REL` `.o` Compile (ms ↓) | ELF64 Size (KiB ↓) | `ET_REL`+DWARF (KiB ↓) | SciPy/LAPACK 3.12 Parity Fails (↓) | Lean Public Thms (↑) | Mut Kills (↑) | Formal Score (↑) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raisin v0.14 `--cpu dispatch` (CPUID+XGETBV)** | 🏅 `72.15` | 🥉 `74.57` | 🥈 `73.17` | `48.0` | `43.2` | 🏅 `0` | 🏅 `716` | 🏅 `296` | 🏅 `100.00` |
+| **Raisin v0.14 `--cpu avx512` (Static AVX-512)** | `72.77` | `77.50` | 🥉 `73.94` | 🥈 `44.0` | 🥉 `39.4` | 🏅 `0` | 🏅 `716` | 🏅 `296` | 🏅 `100.00` |
+| **Raisin v0.14 `--cpu avx2` (Static AVX2)** | 🥈 `72.16` | 🏅 `72.23` | 🏅 `71.37` | 🥈 `44.0` | 🥈 `38.3` | 🏅 `0` | 🏅 `716` | 🏅 `296` | 🏅 `100.00` |
+| **Raisin v0.14 `--cpu scalar` (Pure x86-64)** | 🥉 `72.37` | 🥈 `73.99` | `74.42` | 🏅 `40.0` | 🏅 `36.6` | 🏅 `0` | 🏅 `716` | 🏅 `296` | 🏅 `100.00` |

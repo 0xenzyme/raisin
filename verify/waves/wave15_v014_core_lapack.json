@@ -1,0 +1,58 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.14",
+  "wave": "wave15_v014_core_lapack",
+  "status": "PASS",
+  "blueprint": "docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md",
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V14Soundness.lean",
+    "v014_public_theorems": 28,
+    "lean_public_theorem_count": 716,
+    "lean_total_theorem_count": 849,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 186,
+    "regression_total": 186,
+    "disk_twins_passed": 97,
+    "disk_twins_total": 97,
+    "live_pass_mutants_killed": 110,
+    "live_pass_mutants_total": 110,
+    "mutation_kill": 296,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "scientific_stdlib_and_parity": {
+    "new_modules": [
+      "stdlib/linalg_factor.rsn",
+      "stdlib/linalg_svd.rsn",
+      "stdlib/linalg_eig.rsn",
+      "stdlib/linalg_high.rsn"
+    ],
+    "total_stdlib_modules": 37,
+    "scipy_lapack_312_parity": {
+      "dgetrf_dgetri_5x5_max_err": "< 1e-11",
+      "dgesvd_svdvals_5x5_max_err": "< 1e-11",
+      "dsyevd_5x5_spd_max_err": "< 1e-11",
+      "dgeev_eigvals_4x4_complex_max_err": "< 1e-11",
+      "expm_pade13_5x5_max_err": "< 1e-11",
+      "sqrtm_logm_5x5_spd_max_err": "< 1e-11",
+      "dgbsv_5x5_kl1_ku2_max_err": "< 1e-11"
+    },
+    "reference_oracle_versions": {
+      "numpy": "2.0.2",
+      "scipy": "1.13.1"
+    },
+    "parity_failures": 0
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "profiles": {
+      "dispatch": { "compile_ms": 72.15, "dwarf_compile_ms": 74.57, "obj_compile_ms": 73.17, "elf_kib": 48.0, "obj_kib": 43.2 },
+      "avx512":   { "compile_ms": 72.77, "dwarf_compile_ms": 77.50, "obj_compile_ms": 73.94, "elf_kib": 44.0, "obj_kib": 39.4 },
+      "avx2":     { "compile_ms": 72.16, "dwarf_compile_ms": 72.23, "obj_compile_ms": 71.37, "elf_kib": 44.0, "obj_kib": 38.3 },
+      "scalar":   { "compile_ms": 72.37, "dwarf_compile_ms": 73.99, "obj_compile_ms": 74.42, "elf_kib": 40.0, "obj_kib": 36.6 }
+    }
+  }
+}
