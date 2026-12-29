@@ -1995,7 +1995,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
                     | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
                     | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
                     | MirInst::ByteLoadLe { dst, .. } | MirInst::ByteLoadBe { dst, .. }
-                    | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::BitCtz64 { dst, .. }
+                    | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::BitCtz64 { dst, .. } | MirInst::BitCast { dst, .. }
                     | MirInst::SimdEqMaskU8 { dst, .. } | MirInst::CpuCaps { dst } | MirInst::MemCopy { dst, .. }
                     | MirInst::Sha256Compress { dst, .. } | MirInst::ChaCha20Xor { dst, .. }
                     | MirInst::Poly1305Blocks { dst, .. } | MirInst::Crc32Slice { dst, .. }
@@ -2176,7 +2176,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             MirInst::Load { .. } | MirInst::Store { .. } | MirInst::SimdLoad { .. } | MirInst::SimdStore { .. }
             | MirInst::ByteLoadLe { .. } | MirInst::ByteStoreLe { .. } | MirInst::BitRot { .. }
             | MirInst::ByteLoadBe { .. } | MirInst::ByteStoreBe { .. } | MirInst::MulHiU64 { .. }
-            | MirInst::BitCtz64 { .. } | MirInst::SimdEqMaskU8 { .. } | MirInst::Prefetch { .. }
+            | MirInst::BitCtz64 { .. } | MirInst::BitCast { .. } | MirInst::SimdEqMaskU8 { .. } | MirInst::Prefetch { .. }
             | MirInst::Unary { op: UnaryOp::Neg, .. }
             | MirInst::MemCopy { .. }
             | MirInst::Sha256Compress { .. }
@@ -4719,6 +4719,12 @@ fn transfer_single_inst_non_diag(
         MirInst::BitCtz64 { dst, .. } => {
             env.kill_vreg_mode(*dst, legacy_prover);
             env.insert_interval(*dst, Interval { lo: 0, hi: 64 });
+        }
+        MirInst::BitCast { dst, to, .. } => {
+            env.kill_vreg_mode(*dst, legacy_prover);
+            if let Some((plo, phi)) = prim_bounds(*to) {
+                env.insert_interval(*dst, Interval { lo: plo, hi: phi });
+            }
         }
         MirInst::SimdEqMaskU8 { dst, .. } | MirInst::CpuCaps { dst } => {
             env.kill_vreg_mode(*dst, legacy_prover);

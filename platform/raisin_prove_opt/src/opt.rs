@@ -294,7 +294,7 @@ fn optimize_fn(
                         prop(lhs, &copy_map, stats);
                         prop(rhs, &copy_map, stats);
                     }
-                    MirInst::BitCtz64 { src, .. } => {
+                    MirInst::BitCtz64 { src, .. } | MirInst::BitCast { src, .. } => {
                         prop(src, &copy_map, stats);
                     }
                     MirInst::SimdEqMaskU8 { byte_off, needle, .. } => {
@@ -945,6 +945,30 @@ fn optimize_fn(
                     }
                     out.push(MirInst::BitCtz64 { dst, src });
                 }
+                MirInst::BitCast { dst, src, from, to } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    touched.push(di);
+                    if cfg.const_fold {
+                        if let Some((_, sv)) = const_ints.get(src as usize).and_then(|&x| x) {
+                            match (from, to) {
+                                (PrimType::U32, PrimType::F32) => {
+                                    stats.const_folded += 1;
+                                    out.push(MirInst::ConstFloat { dst, ty: PrimType::F32, bits: (sv as u32) as u64 });
+                                    continue;
+                                }
+                                (PrimType::U64, PrimType::F64) => {
+                                    stats.const_folded += 1;
+                                    out.push(MirInst::ConstFloat { dst, ty: PrimType::F64, bits: sv });
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    out.push(MirInst::BitCast { dst, src, from, to });
+                }
                 MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, bounds, span } => {
                     let di = dst as usize;
                     copy_map[di] = None;
@@ -1115,6 +1139,7 @@ fn optimize_fn(
                 | MirInst::BitRot { .. }
                 | MirInst::MulHiU64 { .. }
                 | MirInst::BitCtz64 { .. }
+                | MirInst::BitCast { .. }
                 | MirInst::CpuCaps { .. }
                 | MirInst::RodataSlice { .. }
                 | MirInst::AggregateMake { .. }
@@ -1193,7 +1218,7 @@ fn for_each_inst_use_opt(inst: &MirInst, mut mark: impl FnMut(VReg)) {
         MirInst::ByteStoreLe { base, byte_off, val, .. } | MirInst::ByteStoreBe { base, byte_off, val, .. } => { mark(*base); mark(*byte_off); mark(*val); }
         MirInst::BitRot { val, count, .. } => { mark(*val); mark(*count); }
         MirInst::MulHiU64 { lhs, rhs, .. } => { mark(*lhs); mark(*rhs); }
-        MirInst::BitCtz64 { src, .. } => mark(*src),
+        MirInst::BitCtz64 { src, .. } | MirInst::BitCast { src, .. } => mark(*src),
         MirInst::SimdEqMaskU8 { base, byte_off, needle, .. } => { mark(*base); mark(*byte_off); mark(*needle); }
         MirInst::Prefetch { base, byte_off } => { mark(*base); mark(*byte_off); }
         MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
@@ -1248,7 +1273,7 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
         | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
         | MirInst::ByteLoadLe { dst, .. } | MirInst::ByteLoadBe { dst, .. }
-        | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::BitCtz64 { dst, .. } | MirInst::CpuCaps { dst }
+        | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::BitCtz64 { dst, .. } | MirInst::BitCast { dst, .. } | MirInst::CpuCaps { dst }
         | MirInst::SimdEqMaskU8 { dst, .. } | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. } | MirInst::ChaCha20Xor { dst, .. } | MirInst::Poly1305Blocks { dst, .. }
         | MirInst::Crc32Slice { dst, .. } | MirInst::AeadChaCha20Poly1305 { dst, .. }
@@ -1348,7 +1373,7 @@ fn count_defs_and_uses_exhaustive(
                 MirInst::MulHiU64 { dst, lhs, rhs } => {
                     inc(&mut defs, *dst); inc(&mut uses, *lhs); inc(&mut uses, *rhs);
                 }
-                MirInst::BitCtz64 { dst, src } => {
+                MirInst::BitCtz64 { dst, src } | MirInst::BitCast { dst, src, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *src);
                 }
                 MirInst::CpuCaps { dst } => {
@@ -1592,6 +1617,11 @@ fn coalesce_single_def_copies(
                             if *dst == t && *src != x =>
                         {
                             Some(MirInst::BitCtz64 { dst: x, src: *src })
+                        }
+                        MirInst::BitCast { dst, src, from, to }
+                            if *dst == t && *src != x =>
+                        {
+                            Some(MirInst::BitCast { dst: x, src: *src, from: *from, to: *to })
                         }
                         _ => None,
                     };
@@ -1882,7 +1912,7 @@ fn visit_inst_uses(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::ByteStoreLe { base, byte_off, val, .. } | MirInst::ByteStoreBe { base, byte_off, val, .. } => { f(*base); f(*byte_off); f(*val); }
         MirInst::BitRot { val, count, .. } => { f(*val); f(*count); }
         MirInst::MulHiU64 { lhs, rhs, .. } => { f(*lhs); f(*rhs); }
-        MirInst::BitCtz64 { src, .. } => f(*src),
+        MirInst::BitCtz64 { src, .. } | MirInst::BitCast { src, .. } => f(*src),
         MirInst::SimdEqMaskU8 { base, byte_off, needle, .. } => { f(*base); f(*byte_off); f(*needle); }
         MirInst::Prefetch { base, byte_off } => { f(*base); f(*byte_off); }
         MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
@@ -2014,6 +2044,9 @@ fn remap_inlined_inst(
         }),
         MirInst::BitCtz64 { dst, src } => Some(MirInst::BitCtz64 {
             dst: m(*dst), src: m(*src),
+        }),
+        MirInst::BitCast { dst, src, from, to } => Some(MirInst::BitCast {
+            dst: m(*dst), src: m(*src), from: *from, to: *to,
         }),
         MirInst::CpuCaps { dst } => Some(MirInst::CpuCaps { dst: m(*dst) }),
         MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, bounds, span } => Some(MirInst::SimdEqMaskU8 {

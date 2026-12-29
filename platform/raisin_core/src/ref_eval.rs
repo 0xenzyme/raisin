@@ -772,6 +772,15 @@ pub fn eval_fn_with_config(
                     let v = as_u64(&regs[*src as usize]);
                     regs[*dst as usize] = Val::Int(v.trailing_zeros() as u64);
                 }
+                MirInst::BitCast { dst, src, from, to } => {
+                    regs[*dst as usize] = match (from, to) {
+                        (PrimType::F32, PrimType::U32) => Val::Int(as_f32(&regs[*src as usize]).to_bits() as u64),
+                        (PrimType::U32, PrimType::F32) => Val::F32(f32::from_bits(as_u64(&regs[*src as usize]) as u32)),
+                        (PrimType::F64, PrimType::U64) => Val::Int(as_f64(&regs[*src as usize]).to_bits()),
+                        (PrimType::U64, PrimType::F64) => Val::F64(f64::from_bits(as_u64(&regs[*src as usize]))),
+                        _ => return Err(format!("unsupported BitCast {:?} -> {:?}", from, to)),
+                    };
+                }
                 MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, .. } => {
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("SimdEqMaskU8 non-buf".into()); };
                     heap.check_buf_live(id)?;

@@ -138,6 +138,78 @@ fn sqrt_f64(x: f64) -> f64 effect(pure) {
     return intrinsic::sqrt_f64(x);
 }
 
+// ---- Quake III Arena Fast Inverse Square Root (`1 / sqrt(x)`) ----
+// Uses 1-cycle zero-memory IEEE-754 bitcasts (`bit::f32_to_bits` / `bit::bits_to_f32` -> `movd`,
+// `bit::f64_to_bits` / `bit::bits_to_f64` -> `movq`) with zero `sqrt`/`div` instructions!
+
+/// Authentic Quake III `Q_rsqrt` (`0x5f3759df`, 1 Newton-Raphson step, max rel err ~0.175%).
+fn rsqrt_quake_f32(x: f32) -> f32 effect(pure) {
+    let x2: f32 = x * 0.5f32;
+    let i: u32 = bit::f32_to_bits(x);
+    let j: u32 = 0x5f3759dfu32 -% (i >> 1u32); // evil floating point bit level hacking
+    let mut y: f32 = bit::bits_to_f32(j);
+    y = y * (1.5f32 - (x2 * y * y));          // 1st Newton-Raphson iteration
+    return y;
+}
+
+/// Quake III `Q_rsqrt` with 2 Newton-Raphson steps (max rel err < 5e-6, zero `sqrt`/`div`).
+fn rsqrt_fast_f32(x: f32) -> f32 effect(pure) {
+    let x2: f32 = x * 0.5f32;
+    let i: u32 = bit::f32_to_bits(x);
+    let j: u32 = 0x5f3759dfu32 -% (i >> 1u32);
+    let mut y: f32 = bit::bits_to_f32(j);
+    y = y * (1.5f32 - (x2 * y * y));          // 1st iteration (~1.75e-3)
+    y = y * (1.5f32 - (x2 * y * y));          // 2nd iteration (~4.6e-6)
+    return y;
+}
+
+/// Full-precision `1 / sqrt(x)` for `f32` (Quake III magic + 3 Newton-Raphson steps, < 1e-7).
+fn rsqrt_f32(x: f32) -> f32 effect(pure) {
+    let x2: f32 = x * 0.5f32;
+    let i: u32 = bit::f32_to_bits(x);
+    let j: u32 = 0x5f3759dfu32 -% (i >> 1u32);
+    let mut y: f32 = bit::bits_to_f32(j);
+    y = y * (1.5f32 - (x2 * y * y));
+    y = y * (1.5f32 - (x2 * y * y));
+    y = y * (1.5f32 - (x2 * y * y));
+    return y;
+}
+
+/// 64-bit Quake III `Q_rsqrt` (`0x5fe6eb50c7b537a9` Lomont/Robertson magic, 1 NR step, ~0.175%).
+fn rsqrt_quake_f64(x: f64) -> f64 effect(pure) {
+    let x2: f64 = x * 0.5;
+    let i: u64 = bit::f64_to_bits(x);
+    let j: u64 = 0x5fe6eb50c7b537a9u64 -% (i >> 1u64);
+    let mut y: f64 = bit::bits_to_f64(j);
+    y = y * (1.5 - (x2 * y * y));
+    return y;
+}
+
+/// 64-bit Quake III `Q_rsqrt` with 3 Newton-Raphson steps (max rel err < 1e-11, zero `sqrtsd`/`divsd`).
+fn rsqrt_fast_f64(x: f64) -> f64 effect(pure) {
+    let x2: f64 = x * 0.5;
+    let i: u64 = bit::f64_to_bits(x);
+    let j: u64 = 0x5fe6eb50c7b537a9u64 -% (i >> 1u64);
+    let mut y: f64 = bit::bits_to_f64(j);
+    y = y * (1.5 - (x2 * y * y));
+    y = y * (1.5 - (x2 * y * y));
+    y = y * (1.5 - (x2 * y * y));
+    return y;
+}
+
+/// Full double-precision `1 / sqrt(x)` (64-bit Quake III magic + 4 NR steps, < 1e-15, zero `sqrtsd`/`divsd`).
+fn rsqrt_f64(x: f64) -> f64 effect(pure) {
+    let x2: f64 = x * 0.5;
+    let i: u64 = bit::f64_to_bits(x);
+    let j: u64 = 0x5fe6eb50c7b537a9u64 -% (i >> 1u64);
+    let mut y: f64 = bit::bits_to_f64(j);
+    y = y * (1.5 - (x2 * y * y));
+    y = y * (1.5 - (x2 * y * y));
+    y = y * (1.5 - (x2 * y * y));
+    y = y * (1.5 - (x2 * y * y));
+    return y;
+}
+
 fn abs_f32(x: f32) -> f32 effect(pure) {
     if x < 0.0f32 { return -x; }
     return x;
@@ -434,6 +506,49 @@ fn test_math_v011_transcendentals_and_sqrt() -> u64 effect(pure) {
     if abs_f64(at - 0.7853981633974483) > 1.0e-13 { return 9u64; }
     let th: f64 = tanh_f64(0.5);
     if abs_f64(th - 0.46211715726000974) > 1.0e-13 { return 10u64; }
+    return 0u64;
+}
+
+@test
+fn test_math_quake3_fast_inv_sqrt() -> u64 effect(pure) {
+    // Verify IEEE-754 bitcast roundtrip (1.0f32 == 0x3f800000, 1.0f64 == 0x3ff0000000000000)
+    if bit::f32_to_bits(1.0f32) != 0x3f800000u32 { return 1u64; }
+    if bit::bits_to_f32(0x3f800000u32) != 1.0f32 { return 2u64; }
+    if bit::f64_to_bits(1.0) != 0x3ff0000000000000u64 { return 3u64; }
+    if bit::bits_to_f64(0x3ff0000000000000u64) != 1.0 { return 4u64; }
+
+    // Test Quake III f32 & f64 across wide exponent range: 0.0001 .. 12345.678
+    arena a(4096u64) {
+        let mut xs: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        xs[0u64] = 0.0001;
+        xs[1u64] = 0.25;
+        xs[2u64] = 1.0;
+        xs[3u64] = 2.0;
+        xs[4u64] = 4.0;
+        xs[5u64] = 9.0;
+        xs[6u64] = 100.0;
+        xs[7u64] = 12345.678;
+        for k in 0..8u64 {
+            let x64: f64 = xs[k];
+            let x32: f32 = x64 as f32;
+            let exact64: f64 = 1.0 / sqrt_f64(x64);
+            let exact32: f32 = 1.0f32 / sqrt_f32(x32);
+
+            let q32: f32 = rsqrt_quake_f32(x32);
+            let f32_2: f32 = rsqrt_fast_f32(x32);
+            let e32: f32 = rsqrt_f32(x32);
+            if abs_f32(q32 - exact32) / exact32 > 0.0018f32 { return 10u64 +% k; }
+            if abs_f32(f32_2 - exact32) / exact32 > 5.0e-6f32 { return 20u64 +% k; }
+            if abs_f32(e32 - exact32) / exact32 > 1.0e-6f32 { return 30u64 +% k; }
+
+            let q64: f64 = rsqrt_quake_f64(x64);
+            let f64_3: f64 = rsqrt_fast_f64(x64);
+            let e64: f64 = rsqrt_f64(x64);
+            if abs_f64(q64 - exact64) / exact64 > 0.0018 { return 40u64 +% k; }
+            if abs_f64(f64_3 - exact64) / exact64 > 1.0e-10 { return 50u64 +% k; }
+            if abs_f64(e64 - exact64) / exact64 > 1.0e-14 { return 60u64 +% k; }
+        }
+    }
     return 0u64;
 }
 

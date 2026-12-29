@@ -148,6 +148,7 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::BitRot { dst, .. }
         | MirInst::MulHiU64 { dst, .. }
         | MirInst::BitCtz64 { dst, .. }
+        | MirInst::BitCast { dst, .. }
         | MirInst::SimdEqMaskU8 { dst, .. }
         | MirInst::CpuCaps { dst }
         | MirInst::MemCopy { dst, .. }
@@ -225,7 +226,7 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*lhs);
             f(*rhs);
         }
-        MirInst::BitCtz64 { src, .. } => f(*src),
+        MirInst::BitCtz64 { src, .. } | MirInst::BitCast { src, .. } => f(*src),
         MirInst::SimdEqMaskU8 { base, byte_off, needle, .. } => {
             f(*base);
             f(*byte_off);

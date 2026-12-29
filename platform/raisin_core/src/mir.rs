@@ -434,6 +434,13 @@ pub enum MirInst {
         dst: VReg,
         src: VReg,
     },
+    /// v0.11.1: Zero-cost IEEE-754 bit-reinterpret (`movd`/`movq` XMM <-> GPR, `effect(pure)`).
+    BitCast {
+        dst: VReg,
+        src: VReg,
+        from: PrimType,
+        to: PrimType,
+    },
     /// v0.10 (P-06): Portable 64-byte byte-equality bitmask (`vpbroadcastb+vpcmpeqb+kmovq`/`vpmovmskb`, returns `u64` mask, `effect(pure)`).
     SimdEqMaskU8 {
         dst: VReg,
@@ -4398,6 +4405,25 @@ impl<'a> FnLower<'a> {
                 }
                 let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                 self.emit(MirInst::BitCtz64 { dst, src: x });
+                return dst;
+            }
+            "bit::f32_to_bits" | "bit::bits_to_f32" | "bit::f64_to_bits" | "bit::bits_to_f64" => {
+                let (from, to) = match callee {
+                    "bit::f32_to_bits" => (PrimType::F32, PrimType::U32),
+                    "bit::bits_to_f32" => (PrimType::U32, PrimType::F32),
+                    "bit::f64_to_bits" => (PrimType::F64, PrimType::U64),
+                    _ => (PrimType::U64, PrimType::F64),
+                };
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 1 argument, got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(to), None);
+                }
+                let x = self.lower_expr(args[0], Some(&MirType::Prim(from)));
+                if self.vreg_types[x as usize] != MirType::Prim(from) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires {:?}", callee, from), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(to), None);
+                self.emit(MirInst::BitCast { dst, src: x, from, to });
                 return dst;
             }
             "simd::eq_mask_u8" => {

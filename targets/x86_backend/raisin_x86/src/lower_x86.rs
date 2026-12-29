@@ -4291,6 +4291,44 @@ fn lower_inst(
                 layout.write_gpr(asm, *dst, Reg::Rax);
             }
         }
+        MirInst::BitCast { dst, src, from, to } => {
+            // Zero-memory 1-instruction IEEE-754 XMM <-> GPR bitcast (`movd`/`movq`, pure SSE2+!).
+            match (from, to) {
+                (PrimType::F32, PrimType::U32) => {
+                    let sx = layout.read_xmm(asm, *src, false, 0);
+                    let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
+                    asm.movd_r_x(target, sx); // zero-extends 32-bit float bits into 64-bit GPR
+                    if layout.reg_map[*dst as usize].is_none() {
+                        layout.write_gpr(asm, *dst, target);
+                    }
+                }
+                (PrimType::U32, PrimType::F32) => {
+                    let sreg = layout.read_gpr(asm, *src, Reg::Rax);
+                    let tx = layout.xmm_map[*dst as usize].unwrap_or(0);
+                    asm.movd_x_r(tx, sreg);
+                    if layout.xmm_map[*dst as usize].is_none() {
+                        layout.write_xmm(asm, *dst, false, tx);
+                    }
+                }
+                (PrimType::F64, PrimType::U64) => {
+                    let sx = layout.read_xmm(asm, *src, true, 0);
+                    let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
+                    asm.movq_r_x(target, sx);
+                    if layout.reg_map[*dst as usize].is_none() {
+                        layout.write_gpr(asm, *dst, target);
+                    }
+                }
+                (PrimType::U64, PrimType::F64) => {
+                    let sreg = layout.read_gpr(asm, *src, Reg::Rax);
+                    let tx = layout.xmm_map[*dst as usize].unwrap_or(0);
+                    asm.movq_x_r(tx, sreg);
+                    if layout.xmm_map[*dst as usize].is_none() {
+                        layout.write_xmm(asm, *dst, true, tx);
+                    }
+                }
+                _ => return Err(format!("F06: unsupported BitCast {:?} -> {:?}", from, to)),
+            }
+        }
         MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, bounds, .. } => {
             // v0.10 (P-06): Zero-MirType 64-byte equality bitmask (`u64` result in GPR)!
             // Bit-exact across RefEval == Scalar == AVX2 (2x32B vpmovmskb) == AVX-512BW (64B kmovq).

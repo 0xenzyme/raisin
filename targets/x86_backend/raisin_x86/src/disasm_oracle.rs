@@ -1481,4 +1481,50 @@ fn main() -> i32 effect(pure) {
             );
         }
     }
+
+    #[test]
+    fn oracle_verifies_quake3_fast_inv_sqrt_movd_movq_no_sqrt_div() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::lower_x86::compile_module_x86_with_features;
+        let src = r#"
+module m_quake3;
+fn q_rsqrt_f32(x: f32) -> f32 effect(pure) {
+    let x2: f32 = x * 0.5f32;
+    let i: u32 = bit::f32_to_bits(x);
+    let j: u32 = 0x5f3759dfu32 -% (i >> 1u32);
+    let mut y: f32 = bit::bits_to_f32(j);
+    y = y * (1.5f32 - (x2 * y * y));
+    return y;
+}
+fn q_rsqrt_f64(x: f64) -> f64 effect(pure) {
+    let x2: f64 = x * 0.5;
+    let i: u64 = bit::f64_to_bits(x);
+    let j: u64 = 0x5fe6eb50c7b537a9u64 -% (i >> 1u64);
+    let mut y: f64 = bit::bits_to_f64(j);
+    y = y * (1.5 - (x2 * y * y));
+    return y;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        for (tag, feat) in [
+            ("quake3_scalar", CpuFeatures::from_target(CpuTarget::Scalar)),
+            ("quake3_avx2", CpuFeatures::from_target(CpuTarget::Avx2)),
+            ("quake3_avx512", CpuFeatures::from_target(CpuTarget::Avx512)),
+        ] {
+            let cm = compile_module_x86_with_features(&mir, feat, OptLevel::O3).unwrap();
+            let obj = emit_elf64_obj(&cm);
+            let dis = disassemble_and_check_clean(&obj, tag).join("\n");
+            assert!(dis.contains("movd"), "{} missing movd:\n{}", tag, dis);
+            assert!(dis.contains("movq"), "{} missing movq:\n{}", tag, dis);
+            assert!(dis.contains("5f3759df"), "{} missing Quake III 0x5f3759df magic:\n{}", tag, dis);
+            assert!(dis.contains("5fe6eb50c7b537a9"), "{} missing 64-bit 0x5fe6eb50c7b537a9 magic:\n{}", tag, dis);
+            assert!(
+                !dis.contains("sqrtss") && !dis.contains("sqrtsd") && !dis.contains("divss") && !dis.contains("divsd"),
+                "{} must NOT emit sqrt/div in Quake III Q_rsqrt:\n{}",
+                tag, dis
+            );
+        }
+    }
 }
