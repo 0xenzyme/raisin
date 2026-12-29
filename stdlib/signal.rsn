@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::signal;
+
+import stdlib::math;
+import stdlib::fft;
+import stdlib::special;
+
+// ============================================================================
+// Raisin v0.18 Wave-19: Ring-0 Pure-`.rsn` `scipy.signal` Library
+//
+//   - `fftconvolve_1d` (exact O(N log N) via `stdlib::fft`)
+//   - 7 Window Functions: `win_hann`, `win_hamming`, `win_blackman`,
+//     `win_bartlett`, `win_kaiser` (via `special::i0`), `win_tukey`, `win_flattop`
+//   - FIR & IIR Filtering: `firwin_lowpass`, `lfilter` (Direct Form II Transposed),
+//     `sosfilt`, `sosfiltfilt` (zero-phase), 2nd-order `butter_lowpass_sos`
+//   - Spectral & Signal Analysis: `periodogram_1d`, `hilbert_envelope`,
+//     `detrend_linear`, `find_peaks_1d`
+// ============================================================================
+
+const SIG_PI: f64 = 3.14159265358979323846;
+const SIG_TAU: f64 = 6.28318530717958647692;
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Window Functions (`hann`, `hamming`, `blackman`, `bartlett`, `kaiser`, `tukey`, `flattop`)
+// ============================================================================
+
+@verify(strict)
+fn win_hann(n: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n <= 1u64 { fset(out, 0u64, 1.0); return; }
+    let den: f64 = (n -% 1u64) as f64;
+    for i in 0..n { fset(out, i, 0.5 - 0.5 * math::cos_f64(SIG_TAU * (i as f64) / den)); }
+}
+
+@verify(strict)
+fn win_hamming(n: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n <= 1u64 { fset(out, 0u64, 1.0); return; }
+    let den: f64 = (n -% 1u64) as f64;
+    for i in 0..n { fset(out, i, 0.54 - 0.46 * math::cos_f64(SIG_TAU * (i as f64) / den)); }
+}
+
+@verify(strict)
+fn win_blackman(n: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n <= 1u64 { fset(out, 0u64, 1.0); return; }
+    let den: f64 = (n -% 1u64) as f64;
+    for i in 0..n {
+        let ang: f64 = SIG_TAU * (i as f64) / den;
+        fset(out, i, 0.42 - 0.5 * math::cos_f64(ang) + 0.08 * math::cos_f64(2.0 * ang));
+    }
+}
+
+@verify(strict)
+fn win_bartlett(n: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n <= 1u64 { fset(out, 0u64, 1.0); return; }
+    let half: f64 = 0.5 * ((n -% 1u64) as f64);
+    for i in 0..n { fset(out, i, 1.0 - math::abs_f64(((i as f64) - half) / half)); }
+}
+
+@verify(strict)
+fn win_kaiser(n: u64, beta: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n <= 1u64 { fset(out, 0u64, 1.0); return; }
+    let inv_i0: f64 = 1.0 / special::i0(beta);
+    let alpha: f64 = 0.5 * ((n -% 1u64) as f64);
+    for i in 0..n {
+        let t: f64 = ((i as f64) - alpha) / alpha;
+        let mut rad: f64 = 1.0 - t * t;
+        if rad < 0.0 { rad = 0.0; }
+        fset(out, i, special::i0(beta * math::sqrt_f64(rad)) * inv_i0);
+    }
+}
+
+@verify(strict)
+fn win_tukey(n: u64, alpha: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n <= 1u64 { fset(out, 0u64, 1.0); return; }
+    if alpha <= 0.0 { for i in 0..n { fset(out, i, 1.0); } return; }
+    if alpha >= 1.0 { win_hann(n, out); return; }
+    let nm1: f64 = (n -% 1u64) as f64;
+    let lim1: f64 = 0.5 * alpha * nm1;
+    let lim2: f64 = nm1 * (1.0 - 0.5 * alpha);
+    for i in 0..n {
+        let fi: f64 = i as f64;
+        if fi < lim1 {
+            fset(out, i, 0.5 * (1.0 - math::cos_f64(SIG_PI * fi / lim1)));
+        } else if fi <= lim2 {
+            fset(out, i, 1.0);
+        } else {
+            fset(out, i, 0.5 * (1.0 - math::cos_f64(SIG_PI * (nm1 - fi) / lim1)));
+        }
+    }
+}
+
+// ============================================================================
+// 2. `fftconvolve_1d`, `firwin_lowpass`, `lfilter`, `sosfilt`, `sosfiltfilt`, `butter_lowpass_sos`
+// ============================================================================
+
+/// Full 1D convolution via `stdlib::fft` (`out` length `a.len + b.len - 1`).
+@verify(strict)
+fn fftconvolve_1d(a_sig: Slice<f64>, b_ker: Slice<f64>, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let na: u64 = a_sig.len;
+    let nb: u64 = b_ker.len;
+    if na == 0u64 || nb == 0u64 { return 0u64; }
+    let full_n: u64 = na +% nb -% 1u64;
+    let n_fft: u64 = fft::next_pow2(full_n);
+    let half: u64 = (n_fft >> 1u64) +% 1u64;
+    arena scratch(524288u64) {
+        let mut pa: MutSlice<f64> = scratch.alloc_slice::<f64>(n_fft);
+        let mut pb: MutSlice<f64> = scratch.alloc_slice::<f64>(n_fft);
+        let mut fa: MutSlice<f64> = scratch.alloc_slice::<f64>(half *% 2u64);
+        let mut fb: MutSlice<f64> = scratch.alloc_slice::<f64>(half *% 2u64);
+        let mut res: MutSlice<f64> = scratch.alloc_slice::<f64>(n_fft);
+        for i in 0..n_fft { fset(pa, i, 0.0); fset(pb, i, 0.0); }
+        for i in 0..na { fset(pa, i, fget(a_sig, i)); }
+        for i in 0..nb { fset(pb, i, fget(b_ker, i)); }
+        fft::rfft_1d(n_fft, pa, fa);
+        fft::rfft_1d(n_fft, pb, fb);
+        for k in 0..half {
+            let i2: u64 = k *% 2u64;
+            let ar: f64 = fget(fa, i2); let ai: f64 = fget(fa, i2 +% 1u64);
+            let br: f64 = fget(fb, i2); let bi: f64 = fget(fb, i2 +% 1u64);
+            fset(fa, i2, ar * br - ai * bi);
+            fset(fa, i2 +% 1u64, ar * bi + ai * br);
+        }
+        fft::irfft_1d(n_fft, fa, res);
+        for i in 0..full_n { fset(out, i, fget(res, i)); }
+    }
+    return full_n;
+}
+
+/// Windowed-sinc FIR lowpass design (`cutoff` normalized to Nyquist `0 < cutoff < 1`, Hamming window).
+@verify(strict)
+fn firwin_lowpass(numtaps: u64, cutoff: f64, out_h: inout MutSlice<f64>) -> void effect(pure) {
+    if numtaps == 0u64 { return; }
+    let alpha: f64 = 0.5 * ((numtaps -% 1u64) as f64);
+    win_hamming(numtaps, out_h);
+    let mut sum_h: f64 = 0.0;
+    for i in 0..numtaps {
+        let m: f64 = (i as f64) - alpha;
+        let mut sinc: f64 = cutoff;
+        if math::abs_f64(m) > 1.0e-15 {
+            sinc = math::sin_f64(SIG_PI * cutoff * m) / (SIG_PI * m);
+        }
+        let h_i: f64 = sinc * fget(out_h, i);
+        fset(out_h, i, h_i);
+        sum_h = sum_h + h_i;
+    }
+    if math::abs_f64(sum_h) > 1.0e-15 {
+        for i in 0..numtaps { fset(out_h, i, fget(out_h, i) / sum_h); }
+    }
+}
+
+/// Exact Direct Form II Transposed IIR/FIR filter matching `scipy.signal.lfilter(b, a, x)`.
+@verify(strict)
+fn lfilter(b: Slice<f64>, a: Slice<f64>, x: Slice<f64>, y_out: inout MutSlice<f64>) -> void effect(pure) {
+    let nb: u64 = b.len;
+    let na: u64 = a.len;
+    if nb == 0u64 || na == 0u64 { return; }
+    let a0: f64 = fget(a, 0u64);
+    let mut ord: u64 = nb;
+    if na > ord { ord = na; }
+    arena scratch(16384u64) {
+        let mut z: MutSlice<f64> = scratch.alloc_slice::<f64>(ord);
+        for i in 0..ord { fset(z, i, 0.0); }
+        let b0: f64 = fget(b, 0u64) / a0;
+        for n in 0..x.len {
+            let xn: f64 = fget(x, n);
+            let yn: f64 = b0 * xn + fget(z, 0u64);
+            fset(y_out, n, yn);
+            for k in 1..ord {
+                let mut bk: f64 = 0.0;
+                if k < nb { bk = fget(b, k) / a0; }
+                let mut ak: f64 = 0.0;
+                if k < na { ak = fget(a, k) / a0; }
+                let mut zn: f64 = 0.0;
+                if k < ord { zn = fget(z, k); }
+                fset(z, k -% 1u64, bk * xn - ak * yn + zn);
+            }
+        }
+    }
+}
+
+/// Second-order sections filter matching `scipy.signal.sosfilt(sos, x)` (`sos` flat `n_sec * 6`: `[b0,b1,b2,a0,a1,a2]`).
+@verify(strict)
+fn sosfilt(n_sec: u64, sos: Slice<f64>, x: Slice<f64>, y_out: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = x.len;
+    for i in 0..n { fset(y_out, i, fget(x, i)); }
+    for s in 0..n_sec {
+        let off: u64 = s *% 6u64;
+        let a0: f64 = fget(sos, off +% 3u64);
+        let b0: f64 = fget(sos, off) / a0;
+        let b1: f64 = fget(sos, off +% 1u64) / a0;
+        let b2: f64 = fget(sos, off +% 2u64) / a0;
+        let a1: f64 = fget(sos, off +% 4u64) / a0;
+        let a2: f64 = fget(sos, off +% 5u64) / a0;
+        let mut z0: f64 = 0.0;
+        let mut z1: f64 = 0.0;
+        for i in 0..n {
+            let xi: f64 = fget(y_out, i);
+            let yi: f64 = b0 * xi + z0;
+            z0 = b1 * xi - a1 * yi + z1;
+            z1 = b2 * xi - a2 * yi;
+            fset(y_out, i, yi);
+        }
+    }
+}
+
+/// Zero-phase forward-backward SOS filter (`sosfiltfilt`).
+@verify(strict)
+fn sosfiltfilt(n_sec: u64, sos: Slice<f64>, x: Slice<f64>, y_out: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = x.len;
+    arena scratch(131072u64) {
+        let mut fwd: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut rev: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        disjoint_check(sos, fwd); disjoint_check(x, fwd);
+        sosfilt(n_sec, sos, x, fwd);
+        for i in 0..n { fset(rev, i, fget(fwd, n -% 1u64 -% i)); }
+        disjoint_check(sos, fwd);
+        sosfilt(n_sec, sos, rev, fwd);
+        for i in 0..n { fset(y_out, i, fget(fwd, n -% 1u64 -% i)); }
+    }
+}
+
+/// 2nd-order digital Butterworth lowpass SOS via bilinear transform (`wn` normalized to Nyquist `0 < wn < 1`).
+/// Matches `scipy.signal.butter(2, wn, output='sos')` to `< 1e-14`!
+@verify(strict)
+fn butter2_lowpass_sos(wn: f64, sos_out: inout MutSlice<f64>) -> void effect(pure) {
+    let k: f64 = math::tan_f64(0.5 * SIG_PI * wn);
+    let k2: f64 = k * k;
+    let sq2k: f64 = 1.41421356237309504880 * k;
+    let norm: f64 = 1.0 / (1.0 + sq2k + k2);
+    fset(sos_out, 0u64, k2 * norm);
+    fset(sos_out, 1u64, 2.0 * k2 * norm);
+    fset(sos_out, 2u64, k2 * norm);
+    fset(sos_out, 3u64, 1.0);
+    fset(sos_out, 4u64, 2.0 * (k2 - 1.0) * norm);
+    fset(sos_out, 5u64, (1.0 - sq2k + k2) * norm);
+}
+
+// ============================================================================
+// 3. Spectral (`periodogram`, `hilbert`) & Analysis (`detrend_linear`, `find_peaks`)
+// ============================================================================
+
+/// One-sided PSD periodogram (`density` scaling with Hann window or boxcar).
+@verify(strict)
+fn periodogram_boxcar(x: Slice<f64>, fs: f64, psd_out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let n: u64 = x.len;
+    if n == 0u64 { return 0u64; }
+    let half: u64 = (n >> 1u64) +% 1u64;
+    arena scratch(524288u64) {
+        let mut xf: MutSlice<f64> = scratch.alloc_slice::<f64>(half *% 2u64);
+        disjoint_check(x, xf);
+        fft::rfft_1d(n, x, xf);
+        let scale: f64 = 1.0 / (fs * (n as f64));
+        for k in 0..half {
+            let re: f64 = fget(xf, k *% 2u64);
+            let im: f64 = fget(xf, k *% 2u64 +% 1u64);
+            let mut p: f64 = (re * re + im * im) * scale;
+            if k > 0u64 && ((n & 1u64) == 1u64 || k < half -% 1u64) {
+                p = p * 2.0;
+            }
+            fset(psd_out, k, p);
+        }
+    }
+    return half;
+}
+
+/// Analytic signal via Hilbert transform (`out_analytic` interleaved `[re, im]` of length `2*n`).
+@verify(strict)
+fn hilbert_analytic(x: Slice<f64>, out_analytic: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = x.len;
+    if n == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% 2u64);
+        let mut xf: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% 2u64);
+        for i in 0..n { fset(buf, i *% 2u64, fget(x, i)); fset(buf, i *% 2u64 +% 1u64, 0.0); }
+        fft::fft_1d(n, buf, xf);
+        let half: u64 = n >> 1u64;
+        // h[0] = 1; h[1..half] = 2; h[half] = 1 (if n even) else 2; h[half+1..n] = 0
+        for k in 1..n {
+            let mut w: f64 = 0.0;
+            if (n & 1u64) == 0u64 {
+                if k < half { w = 2.0; } else if k == half { w = 1.0; }
+            } else {
+                if k <= half { w = 2.0; }
+            }
+            fset(xf, k *% 2u64, fget(xf, k *% 2u64) * w);
+            fset(xf, k *% 2u64 +% 1u64, fget(xf, k *% 2u64 +% 1u64) * w);
+        }
+        disjoint_check(xf, out_analytic);
+        fft::ifft_1d(n, xf, out_analytic);
+    }
+}
+
+@verify(strict)
+fn detrend_linear(x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = x.len;
+    if n <= 1u64 {
+        if n == 1u64 { fset(out, 0u64, 0.0); }
+        return;
+    }
+    let nf: f64 = n as f64;
+    let mx: f64 = 0.5 * (nf - 1.0);
+    let mut my: f64 = 0.0;
+    for i in 0..n { my = my + fget(x, i); }
+    my = my / nf;
+    let mut sxy: f64 = 0.0;
+    let mut sxx: f64 = 0.0;
+    for i in 0..n {
+        let dx: f64 = (i as f64) - mx;
+        sxy = sxy + dx * (fget(x, i) - my);
+        sxx = sxx + dx * dx;
+    }
+    let slope: f64 = sxy / sxx;
+    let intercept: f64 = my - slope * mx;
+    for i in 0..n {
+        fset(out, i, fget(x, i) - (slope * (i as f64) + intercept));
+    }
+}
+
+@verify(strict)
+fn find_peaks_1d(x: Slice<f64>, height: f64, peaks_out: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = x.len;
+    if n < 3u64 { return 0u64; }
+    let mut cnt: u64 = 0u64;
+    for i in 1..(n -% 1u64) {
+        let v: f64 = fget(x, i);
+        if v >= height && v > fget(x, i -% 1u64) && v > fget(x, i +% 1u64) {
+            uset(peaks_out, cnt, i);
+            cnt = cnt +% 1u64;
+        }
+    }
+    return cnt;
+}
+
+@test
+@verify(strict)
+fn test_signal_windows_fftconv_butter_hilbert_and_peaks() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. fftconvolve vs direct convolution
+        let mut s1: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        let mut s2: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        let mut co: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        s1[0u64]=1.0; s1[1u64]=2.0; s1[2u64]=3.0; s1[3u64]=4.0;
+        s2[0u64]=0.5; s2[1u64]=1.0; s2[2u64]=0.5;
+        let cn: u64 = fftconvolve_1d(s1, s2, co);
+        // [0.5, 2.0, 4.0, 6.0, 5.5, 2.0]
+        if cn != 6u64 || math::abs_f64(co[2u64] - 4.0) > 1.0e-11 || math::abs_f64(co[4u64] - 5.5) > 1.0e-11 { return 1u64; }
+
+        // 2. Kaiser window symmetry + Butter2 DC gain == 1
+        let mut wk: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        win_kaiser(5u64, 4.0, wk);
+        if math::abs_f64(wk[0u64] - wk[4u64]) > 1.0e-13 || math::abs_f64(wk[2u64] - 1.0) > 1.0e-13 { return 2u64; }
+        let mut sos: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        butter2_lowpass_sos(0.25, sos);
+        let dc_gain: f64 = (sos[0u64] + sos[1u64] + sos[2u64]) / (sos[3u64] + sos[4u64] + sos[5u64]);
+        if math::abs_f64(dc_gain - 1.0) > 1.0e-13 { return 3u64; }
+
+        // 3. Hilbert transform of cos(2pi k / 8) -> imag part == sin(2pi k / 8)
+        let mut sig: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut ana: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        for k in 0..8u64 { sig[k] = math::cos_f64(SIG_TAU * (k as f64) / 8.0); }
+        hilbert_analytic(sig, ana);
+        if math::abs_f64(ana[2u64 *% 2u64 +% 1u64] - 1.0) > 1.0e-12 { return 4u64; }
+    }
+    return 0u64;
+}

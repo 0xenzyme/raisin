@@ -1,0 +1,58 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.18",
+  "wave": "wave19_v018_scipy_domains",
+  "status": "PASS",
+  "blueprint": "docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md",
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V18Soundness.lean",
+    "v018_public_theorems": 28,
+    "lean_public_theorem_count": 828,
+    "lean_total_theorem_count": 963,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 212,
+    "regression_total": 212,
+    "disk_twins_passed": 97,
+    "disk_twins_total": 97,
+    "live_pass_mutants_killed": 136,
+    "live_pass_mutants_total": 136,
+    "mutation_kill": 348,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "scientific_stdlib_and_parity": {
+    "new_modules": [
+      "stdlib/optimize.rsn",
+      "stdlib/integrate.rsn",
+      "stdlib/interpolate.rsn",
+      "stdlib/signal.rsn",
+      "stdlib/spatial.rsn"
+    ],
+    "total_stdlib_modules": 49,
+    "scipy_1131_parity": {
+      "total_differential_checks": 201,
+      "optimize_brentq_ridder_bfgs_simplex_hungarian_max_err": "< 1e-6",
+      "integrate_gk15_simpson_romb_ctrap_rk45_bdf1_max_err": "< 1e-7",
+      "interpolate_cubic_pchip_bspline_bilinear_rbf_max_err": "< 1e-12",
+      "signal_fftconvolve_6windows_firwin_butter2_lfilter_sosfilt_hilbert_detrend_peaks_max_err": "< 1e-11",
+      "spatial_cdist_dgemm_pdist_kdtree_convexhull_delaunay_max_err": "< 1e-12"
+    },
+    "reference_oracle_versions": {
+      "numpy": "2.0.2",
+      "scipy": "1.13.1"
+    },
+    "parity_failures": 0
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "profiles": {
+      "dispatch": { "compile_ms": 152.48, "dwarf_compile_ms": 146.09, "obj_compile_ms": 123.28, "elf_kib": 44.0, "obj_kib": 41.7 },
+      "avx512":   { "compile_ms": 120.28, "dwarf_compile_ms": 128.35, "obj_compile_ms": 122.78, "elf_kib": 44.0, "obj_kib": 41.7 },
+      "avx2":     { "compile_ms": 126.18, "dwarf_compile_ms": 107.23, "obj_compile_ms": 132.45, "elf_kib": 44.0, "obj_kib": 41.7 },
+      "scalar":   { "compile_ms": 139.49, "dwarf_compile_ms": 146.59, "obj_compile_ms": 109.89, "elf_kib": 44.0, "obj_kib": 41.7 }
+    }
+  }
+}

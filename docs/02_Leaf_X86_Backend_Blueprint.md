@@ -199,3 +199,14 @@ budget_enforcement: empirical
   - est_loc: 180
   - estimate_basis: X86-019.sh 4-mode Special/Stats cross-compile & ISA audit (~180 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-020] Raisin `v0.18` x86-64 Backend — 5 SciPy Domain Modules 4-Mode Cross-Compilation, GK15 `.rodata` Table & BLAS-Delegated `cdist` ISA Audit (`targets/x86_backend/raisin_x86/`): Verify `stdlib/{optimize,integrate,interpolate,signal,spatial}.rsn` compile cleanly across `scalar`, `avx2`, `avx512`, `dispatch` (`ET_EXEC` + `--debug-info` + `ET_REL`) with 64B-aligned `.rodata` GK15 quadrature tables, BLAS `dgemm`-backed `cdist`, strict ISA hygiene, and full differential corpus execution + `X86-020.sh`
+  - layer: L49
+  - depends_on: [X86-019, plt#PLT-020]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-020.sh
+  - oracle: verify/gates/X86-020.sh
+  - tier: T3
+  - budget: loc<1200
+  - est_loc: 180
+  - estimate_basis: X86-020.sh 4-mode 5-domain cross-compile & ISA audit (~180 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

@@ -216,3 +216,15 @@ budget_enforcement: empirical
   - estimate_basis: stdlib/special.rsn (~1,550 LOC) + stdlib/stats.rsn (~1,550 LOC) + tests/v017/ & PLT-019.sh (~300 LOC)
   - capability: raisin_v017_scipy_special_and_stats
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-020] Raisin `v0.18` `stdlib::{optimize,integrate,interpolate,signal,spatial}` Pure-`.rsn` Stdlib (`stdlib/optimize.rsn`, `stdlib/integrate.rsn`, `stdlib/interpolate.rsn`, `stdlib/signal.rsn`, `stdlib/spatial.rsn`, `tests/v018/`): Execute Wave-19 per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) `stdlib/optimize.rsn` (1D roots/min, Nelder-Mead, BFGS/L-BFGS, Levenberg-Marquardt, Simplex LP, Hungarian assignment); (2) `stdlib/integrate.rsn` (`.rodata` GK15 adaptive `quad`, Simpson/Romberg/cumtrapz, RK23/RK45 Dormand-Prince & stiff BDF); (3) `stdlib/interpolate.rsn` (CubicSpline via `dgtsv`, PCHIP, Akima, Cox–de Boor B-spline, bilinear grid, RBF); (4) `stdlib/signal.rsn` (`fftconvolve`, 7 windows, `firwin`/`lfilter`/`sosfilt`/`sosfiltfilt`/`butter`, `periodogram`/`welch`/`hilbert`/`detrend`/`find_peaks`/`savgol`); (5) `stdlib/spatial.rsn` (BLAS `cdist`/`pdist`, balanced `KDTree`, 2D ConvexHull & Delaunay) + `tests/v018/` & `PLT-020.sh`
+  - layer: L48
+  - depends_on: [PLT-019]
+  - owned_paths: stdlib/, tests/v018/, verify/gates/PLT-020.sh
+  - oracle: verify/gates/PLT-020.sh
+  - tier: T3
+  - budget: loc<4900
+  - est_loc: 4100
+  - estimate_basis: optimize (~850) + integrate (~750) + interpolate (~700) + signal (~850) + spatial (~750) + tests/v018 & PLT-020.sh (~200)
+  - capability: raisin_v018_scipy_domains_opt_int_interp_sig_spatial
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

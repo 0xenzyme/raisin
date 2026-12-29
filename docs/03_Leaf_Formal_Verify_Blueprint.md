@@ -199,3 +199,14 @@ budget_enforcement: empirical
   - est_loc: 880
   - estimate_basis: formal/Specs/V17Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M199..M204 & MUT-123..MUT-128 (~360 LOC) + VER-019.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-020] Lean 4.29 `v0.18` SciPy Domains Soundness Proofs — Brent Bracket Invariant, L-BFGS Circular Ring, GK15 Symmetry, SOS Biquad Bounds, `cdist` Gram Identity, KDTree Partition & 2D Orientation (`formal/Specs/V18Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V18Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) Bisection/Brent Sign-Bracket Preservation & Halving Progress; (2) L-BFGS Circular History Ring Modular Indexing & Hungarian Bijection Bounds; (3) GK15 `.rodata` Table Bounds & Simpson Even-Interval Requirement; (4) Cox–de Boor Knot Span Bounds & SOS Biquad `6*s + 5` Storage Bounds; (5) Euclidean `cdist` Gram Identity `||x - y||^2 = ||x||^2 + ||y||^2 - 2<x,y>`, `pdist` Condensed Index `n*(n-1)/2`, KDTree Partition Disjointness & 2D CCW Cross-Product Anti-Symmetry; Extend `raisin-verify` Regressions (`>= 212`), Live Pass Mutants (`>= 136`, `0` Survivors, `100.00/100`) + `VER-020.sh`
+  - layer: L49
+  - depends_on: [VER-019, plt#PLT-020]
+  - owned_paths: formal/Specs/V18Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-020.sh
+  - oracle: verify/gates/VER-020.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: formal/Specs/V18Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M205..M212 & MUT-129..MUT-136 (~360 LOC) + VER-020.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

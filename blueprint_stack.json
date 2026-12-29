@@ -53,7 +53,10 @@
     "L44",
     "L45",
     "L46",
-    "L47"
+    "L47",
+    "L48",
+    "L49",
+    "L50"
   ],
   "blueprints": [
     {
@@ -110,7 +113,8 @@
     "raisin_v014_complete_core_lapack",
     "raisin_v015_true_nd_numpy_tensor_engine",
     "raisin_v016_fft_sparse_random_engine",
-    "raisin_v017_scipy_special_and_stats"
+    "raisin_v017_scipy_special_and_stats",
+    "raisin_v018_scipy_domains_opt_int_interp_sig_spatial"
   ],
   "boundaries": {
     "platform_root": "platform",

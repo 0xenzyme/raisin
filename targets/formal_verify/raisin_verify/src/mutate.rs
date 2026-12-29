@@ -1720,6 +1720,30 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
             Some("v0.17 norm/t/chi2/f satisfy cdf + sf == 1 to <1e-13".into())
         } else { None });
 
+    // ========================================================================
+    // Wave-19 v0.18 SciPy Optimize/Integrate/Interpolate/Signal/Spatial Mutants (MUT-129..MUT-136)
+    // ========================================================================
+    push(&mut results, "MUT-129", "v018_optimize", "v018_optimize_brentq_bfgs_simplex_hungarian_mutant",
+        eval_std("stdlib/optimize.rsn", "test_optimize_brentq_bfgs_nelder_lm_simplex_hungarian", "v0.18 stdlib::optimize passes brentq/ridder/newton/bfgs/nelder/simplex/hungarian strict O3"));
+    push(&mut results, "MUT-130", "v018_integrate", "v018_integrate_gk15_romb_rk45_bdf1_mutant",
+        eval_std("stdlib/integrate.rsn", "test_integrate_gk15_simpson_romb_and_rk45_bdf1", "v0.18 stdlib::integrate passes GK15/simpson/romb/RK45/BDF1 strict O3"));
+    push(&mut results, "MUT-131", "v018_interpolate", "v018_interpolate_cubic_pchip_bspline_rbf_mutant",
+        eval_std("stdlib/interpolate.rsn", "test_interpolate_cubic_pchip_bspline_bilinear_rbf", "v0.18 stdlib::interpolate passes CubicSpline/PCHIP/BSpline/RBF strict O3"));
+    push(&mut results, "MUT-132", "v018_signal", "v018_signal_windows_fftconv_butter_hilbert_mutant",
+        eval_std("stdlib/signal.rsn", "test_signal_windows_fftconv_butter_hilbert_and_peaks", "v0.18 stdlib::signal passes fftconvolve/kaiser/butter2/hilbert strict O3"));
+    push(&mut results, "MUT-133", "v018_spatial", "v018_spatial_cdist_kdtree_hull_delaunay_mutant",
+        eval_std("stdlib/spatial.rsn", "test_spatial_cdist_kdtree_hull_and_delaunay", "v0.18 stdlib::spatial passes cdist/KDTree/ConvexHull/Delaunay strict O3"));
+    push(&mut results, "MUT-134", "v018_e2e", "v018_scipy_domains_e2e_pipeline_mutant",
+        eval_std("tests/v018/pos_v018_scipy_domains.rsn", "test_v018_e2e_all_five_scipy_domains", "v0.18 e2e LM+GK15+bilinear+detrend+pdist passes strict O3"));
+    push(&mut results, "MUT-135", "v018_gk15_rodata", "v018_gk15_rodata_tables_mutant",
+        if crate::regression::run_regression(Some("M211"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.18 GK15_X/GK15_WK/GK15_WG tables lower into 64B-aligned .rodata".into())
+        } else { None });
+    push(&mut results, "MUT-136", "v018_cdist_gram", "v018_cdist_blas_dgemm_gram_mutant",
+        if crate::regression::run_regression(Some("M212"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.18 spatial::cdist_f64 BLAS dgemm Gram fast path exact to <1e-12".into())
+        } else { None });
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1990,6 +2014,18 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "rankdata_tie_sum_exact",
         "mannwhitney_u1_plus_u2",
         "anova_dof_sum",
+        "bisect_midpoint_in_bracket",
+        "hungarian_cost_idx_bounds",
+        "buggy_hungarian_zero_row_rejected",
+        "romberg_grid_points_odd",
+        "bspline_knot_span_coeff_bounds",
+        "buggy_bspline_short_knots_oob",
+        "fftconvolve_pad_zero_aliasing",
+        "buggy_fftconvolve_unpadded_aliases",
+        "cdist_gram_identity_int",
+        "kdtree_midpoint_strict_split",
+        "cross2d_antisymmetric",
+        "buggy_kdtree_mid_eq_hi_nonterminating",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

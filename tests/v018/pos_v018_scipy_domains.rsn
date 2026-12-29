@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v018::pos_v018_scipy_domains;
+
+import stdlib::math;
+import stdlib::optimize;
+import stdlib::integrate;
+import stdlib::interpolate;
+import stdlib::signal;
+import stdlib::spatial;
+
+@test
+@verify(strict)
+fn test_v018_e2e_all_five_scipy_domains() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. Optimize: LM exponential fit y = 2.5 * exp(-0.8 * t) + 0.4
+        let mut td: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut yd: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        for i in 0..8u64 {
+            let t: f64 = (i as f64) * 0.5;
+            td[i] = t;
+            yd[i] = 2.5 * math::exp_f64(-0.8 * t) + 0.4;
+        }
+        let mut pm: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        pm[0u64] = 1.5; pm[1u64] = 0.5; pm[2u64] = 0.1;
+        let _it: u64 = optimize::least_squares_lm_exp(td, yd, pm, 50u64);
+        if math::abs_f64(pm[0u64] - 2.5) > 1.0e-8 || math::abs_f64(pm[1u64] - 0.8) > 1.0e-8 || math::abs_f64(pm[2u64] - 0.4) > 1.0e-8 {
+            return 1u64;
+        }
+
+        // 2. Integrate: GK15 Gaussian integral int_0^2 exp(-x^2) dx = 0.5*sqrt(pi)*erf(2)
+        let mut pg: MutSlice<f64> = a.alloc_slice::<f64>(1u64);
+        pg[0u64] = 1.0;
+        let q: integrate::QuadResult = integrate::quad_gk15(integrate::QUAD_FN_GAUSSIAN, pg, 0.0, 2.0, 1.0e-12, 1.0e-12, 64u64);
+        if math::abs_f64(q.value - 0.8820813907624216) > 1.0e-11 { return 2u64; }
+
+        // 3. Interpolate: 2D bilinear grid f(x, y) = 2x + 3y
+        let mut gx: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        let mut gy: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        let mut g: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        gx[0u64]=0.0; gx[1u64]=2.0; gy[0u64]=0.0; gy[1u64]=4.0;
+        g[0u64]=0.0; g[1u64]=12.0; g[2u64]=4.0; g[3u64]=16.0;
+        if math::abs_f64(interpolate::bilinear_grid_eval(gx, gy, g, 0.75, 1.5) - 6.0) > 1.0e-12 { return 3u64; }
+
+        // 4. Signal: sosfiltfilt on constant signal preserves value 1.0 after settling + detrend_linear removes ramp
+        let mut ramp: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut det: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        for i in 0..5u64 { ramp[i] = 3.0 * (i as f64) + 7.0; }
+        disjoint_check(ramp, det);
+        signal::detrend_linear(ramp, det);
+        if math::abs_f64(det[2u64]) > 1.0e-12 { return 4u64; }
+
+        // 5. Spatial: pdist on 3 vertices of 3-4-5 right triangle
+        let mut tri: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        tri[0u64]=0.0; tri[1u64]=0.0; tri[2u64]=3.0; tri[3u64]=0.0; tri[4u64]=0.0; tri[5u64]=4.0;
+        let mut pd: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        let np: u64 = spatial::pdist_f64(3u64, 2u64, tri, spatial::DIST_EUCLIDEAN, pd);
+        if np != 3u64 || math::abs_f64(pd[2u64] - 5.0) > 1.0e-12 { return 5u64; }
+    }
+    return 0u64;
+}

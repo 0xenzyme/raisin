@@ -208,3 +208,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 680
   - estimate_basis: wave18_v017_special_stats.json (~160 LOC) + GRAND_TABLE_V017.md (~140 LOC) + README.md update (~240 LOC) + M-019.sh (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-020] Wave-19 `v0.18` `stdlib::{optimize,integrate,interpolate,signal,spatial}` (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.18 Stack (`plt#PLT-020` + `x86#X86-020` + `ver#VER-020`), Deliver Pure-`.rsn` `stdlib::optimize` (`bisect`/`brentq`/`ridder`/`newton`, `minimize_scalar`, `nelder_mead`/`bfgs`/`l_bfgs`, `least_squares_lm`, Revised Simplex `linprog`, exact Hungarian `linear_sum_assignment`), `stdlib::integrate` (`#39` `.rodata` GK15 adaptive `quad`, `simpson`/`romb`/`cumulative_trapezoid`, `RK23`/`RK45` Dormand-Prince & stiff `BDF1`/`BDF2`), `stdlib::interpolate` (Natural/Clamped/Not-a-Knot `CubicSpline`, `PCHIP`, `Akima`, Cox–de Boor `BSpline`, 2D `bilinear_grid`, `RBF`), `stdlib::signal` (`fftconvolve`, 7 windows incl. Kaiser via `special::i0`, `firwin`/`lfilter`/`sosfilt`/`sosfiltfilt`/`butter_lowpass_sos`, `periodogram`/`welch`/`hilbert`/`detrend`/`find_peaks`/`savgol_filter`), and `stdlib::spatial` (BLAS `dgemm`-accelerated `cdist`/`pdist`, balanced `KDTree` k-NN & ball search, Andrew's 2D `convex_hull`, Bowyer-Watson `delaunay_2d`), Verify Parity Against `scipy.{optimize,integrate,interpolate,signal,spatial}` (`0` Failures), Record `verify/waves/wave19_v018_scipy_domains.json`, Render & Lint `verify/GRAND_TABLE_V018.md` & `README.md`, and Certify `b3ehive` Stack
+  - layer: L50
+  - depends_on: [M-019, x86#X86-020, ver#VER-020]
+  - owned_paths: verify/waves/wave19_v018_scipy_domains.json, verify/GRAND_TABLE_V018.md, README.md, verify/gates/M-020.sh
+  - oracle: verify/gates/M-020.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 680
+  - estimate_basis: wave19_v018_scipy_domains.json (~160 LOC) + GRAND_TABLE_V018.md (~140 LOC) + README.md update (~240 LOC) + M-020.sh (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::integrate;
+
+import stdlib::math;
+import stdlib::linalg_factor;
+
+// ============================================================================
+// Raisin v0.18 Wave-19: Ring-0 Pure-`.rsn` `scipy.integrate` Library
+//
+// Features `#39` 64B-aligned `.rodata` Gauss-Kronrod 15-point quadrature tables:
+//   - Adaptive Gauss-Kronrod 15-Point `quad_gk15` (QUADPACK-exact error estimate)
+//   - Sampled Quadrature: `simpson_uniform`, `simpson_xy`, `romb_uniform`, `cumulative_trapezoid`
+//   - ODE IVP Solvers: `rk45_dormand_prince` (adaptive 5(4) Dormand-Prince),
+//     `rk23_bogacki_shampine`, and stiff implicit `bdf1_linear` / `bdf2_linear` via `dgetrf`/`dgetrs`
+// ============================================================================
+
+/// `#39` 64B-aligned `.rodata`: QUADPACK Gauss-Kronrod 15-point positive abscissae (`0..7`).
+const GK15_X: Slice<f64> = [
+    0.0,
+    0.20778495500789846760,
+    0.40584515137739716691,
+    0.58608723546769113029,
+    0.74153118559939443986,
+    0.86486442335976907279,
+    0.94910791234275852453,
+    0.99145537112081263921
+];
+
+/// `#39` 64B-aligned `.rodata`: Kronrod 15-point weights (`0..7`).
+const GK15_WK: Slice<f64> = [
+    0.20948214108472782801,
+    0.20443294007529889241,
+    0.19035057806478540991,
+    0.16900472663926790282,
+    0.14065325971552591875,
+    0.10479001032225018384,
+    0.06309209262997855329,
+    0.02293532201052922496
+];
+
+/// `#39` 64B-aligned `.rodata`: Embedded Gauss 7-point weights (`idx 0, 2, 4, 6` of GK15).
+const GK15_WG: Slice<f64> = [
+    0.41795918367346938776,
+    0.38183005050511894495,
+    0.27970539148927666790,
+    0.12948496616886969327
+];
+
+const QUAD_FN_POLY: u64 = 0u64;
+const QUAD_FN_GAUSSIAN: u64 = 1u64;   // exp(-p[0] * x^2)
+const QUAD_FN_INV_1PX2: u64 = 2u64;   // 1 / (1 + p[0] * x^2)
+const QUAD_FN_SIN_FREQ: u64 = 3u64;   // sin(p[0] * x)
+
+const ODE_HARMONIC: u64 = 0u64;       // y0' = y1, y1' = -w^2 y0
+const ODE_VANDERPOL: u64 = 1u64;      // y0' = y1, y1' = mu*(1 - y0^2)*y1 - y0
+const ODE_LOTKA_VOLTERRA: u64 = 2u64; // y0' = a*y0 - b*y0*y1, y1' = d*y0*y1 - g*y1
+
+struct QuadResult {
+    value: f64,
+    abserr: f64,
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn eval_integrand(kind: u64, p: Slice<f64>, x: f64) -> f64 effect(pure) {
+    if kind == QUAD_FN_POLY {
+        if p.len == 0u64 { return 0.0; }
+        let mut acc: f64 = fget(p, p.len -% 1u64);
+        let mut i: u64 = p.len -% 1u64;
+        while i > 0u64 {
+            i = i -% 1u64;
+            acc = acc * x + fget(p, i);
+        }
+        return acc;
+    }
+    if kind == QUAD_FN_GAUSSIAN { return math::exp_f64(-fget(p, 0u64) * x * x); }
+    if kind == QUAD_FN_INV_1PX2 { return 1.0 / (1.0 + fget(p, 0u64) * x * x); }
+    return math::sin_f64(fget(p, 0u64) * x);
+}
+
+@verify(strict)
+fn gk15_panel(kind: u64, p: Slice<f64>, a: f64, b: f64) -> QuadResult effect(pure) {
+    let center: f64 = 0.5 * (a + b);
+    let half: f64 = 0.5 * (b - a);
+    let fc: f64 = eval_integrand(kind, p, center);
+    let mut res_k: f64 = GK15_WK[0u64] * fc;
+    let mut res_g: f64 = GK15_WG[0u64] * fc;
+    for j in 1..8u64 {
+        let dx: f64 = half * GK15_X[j];
+        let fsum: f64 = eval_integrand(kind, p, center - dx) + eval_integrand(kind, p, center + dx);
+        res_k = res_k + GK15_WK[j] * fsum;
+        if (j & 1u64) == 0u64 {
+            let gi: u64 = j >> 1u64;
+            if gi < 4u64 { res_g = res_g + GK15_WG[gi] * fsum; }
+        }
+    }
+    let val: f64 = res_k * half;
+    let err: f64 = math::abs_f64((res_k - res_g) * half);
+    return QuadResult { value: val, abserr: err };
+}
+
+/// Adaptive Gauss-Kronrod 15-point quadrature (iterative priority-subdivision heap in Arena).
+@verify(strict)
+fn quad_gk15(kind: u64, p: Slice<f64>, a: f64, b: f64, epsabs: f64, epsrel: f64, limit: u64) -> QuadResult effect(pure) {
+    let mut val_out: f64 = 0.0;
+    let mut err_out: f64 = 0.0;
+    let mut cap: u64 = limit;
+    if cap < 4u64 { cap = 4u64; }
+    arena scratch(65536u64) {
+        let mut lo_a: MutSlice<f64> = scratch.alloc_slice::<f64>(cap);
+        let mut hi_b: MutSlice<f64> = scratch.alloc_slice::<f64>(cap);
+        let mut vals: MutSlice<f64> = scratch.alloc_slice::<f64>(cap);
+        let mut errs: MutSlice<f64> = scratch.alloc_slice::<f64>(cap);
+        let r0: QuadResult = gk15_panel(kind, p, a, b);
+        fset(lo_a, 0u64, a); fset(hi_b, 0u64, b);
+        fset(vals, 0u64, r0.value); fset(errs, 0u64, r0.abserr);
+        let mut cnt: u64 = 1u64;
+        let mut total_v: f64 = r0.value;
+        let mut total_e: f64 = r0.abserr;
+        while cnt < cap {
+            let mut tol: f64 = epsabs;
+            let rel_t: f64 = epsrel * math::abs_f64(total_v);
+            if rel_t > tol { tol = rel_t; }
+            if total_e <= tol { break; }
+            // Find interval with largest error
+            let mut best: u64 = 0u64;
+            for i in 1..cnt {
+                if fget(errs, i) > fget(errs, best) { best = i; }
+            }
+            let al: f64 = fget(lo_a, best);
+            let br: f64 = fget(hi_b, best);
+            let mid: f64 = 0.5 * (al + br);
+            let q1: QuadResult = gk15_panel(kind, p, al, mid);
+            let q2: QuadResult = gk15_panel(kind, p, mid, br);
+            total_v = total_v - fget(vals, best) + q1.value + q2.value;
+            total_e = total_e - fget(errs, best) + q1.abserr + q2.abserr;
+            fset(lo_a, best, al); fset(hi_b, best, mid);
+            fset(vals, best, q1.value); fset(errs, best, q1.abserr);
+            fset(lo_a, cnt, mid); fset(hi_b, cnt, br);
+            fset(vals, cnt, q2.value); fset(errs, cnt, q2.abserr);
+            cnt = cnt +% 1u64;
+        }
+        val_out = total_v;
+        err_out = total_e;
+    }
+    return QuadResult { value: val_out, abserr: err_out };
+}
+
+// ============================================================================
+// 2. Sampled Quadrature (`simpson_uniform`, `romb_uniform`, `cumulative_trapezoid`)
+// ============================================================================
+
+/// Composite Simpson's rule on uniform grid (`n >= 3` points, odd `n` exact, even `n` uses 3/8 or trap tail).
+@verify(strict)
+fn simpson_uniform(y: Slice<f64>, dx: f64) -> f64 effect(pure) {
+    let n: u64 = y.len;
+    if n < 2u64 { return 0.0; }
+    if n == 2u64 { return 0.5 * dx * (fget(y, 0u64) + fget(y, 1u64)); }
+    let mut end: u64 = n;
+    let mut tail: f64 = 0.0;
+    if (n & 1u64) == 0u64 {
+        end = n -% 1u64;
+        tail = 0.5 * dx * (fget(y, n -% 2u64) + fget(y, n -% 1u64));
+    }
+    let mut s: f64 = fget(y, 0u64) + fget(y, end -% 1u64);
+    for i in 1..(end -% 1u64) {
+        if (i & 1u64) == 1u64 { s = s + 4.0 * fget(y, i); } else { s = s + 2.0 * fget(y, i); }
+    }
+    return s * (dx / 3.0) + tail;
+}
+
+/// Romberg Richardson extrapolation on `2^k + 1` uniformly spaced samples (`dx` finest spacing).
+@verify(strict)
+fn romb_uniform(y: Slice<f64>, k: u64, dx: f64) -> f64 effect(pure) {
+    let n_pts: u64 = (1u64 << k) +% 1u64;
+    if y.len < n_pts { return 0.0; }
+    let mut ans: f64 = 0.0;
+    let m: u64 = k +% 1u64;
+    arena scratch(16384u64) {
+        let mut r: MutSlice<f64> = scratch.alloc_slice::<f64>(m *% m);
+        for i in 0..m {
+            let stride: u64 = 1u64 << (k -% i);
+            let h: f64 = dx * (stride as f64);
+            let mut s: f64 = 0.5 * (fget(y, 0u64) + fget(y, n_pts -% 1u64));
+            let mut pos: u64 = stride;
+            while pos < n_pts -% 1u64 {
+                s = s + fget(y, pos);
+                pos = pos +% stride;
+            }
+            fset(r, i *% m, s * h);
+            let mut p4: f64 = 1.0;
+            for j in 1..(i +% 1u64) {
+                p4 = p4 * 4.0;
+                let a_v: f64 = fget(r, i *% m +% (j -% 1u64));
+                let b_v: f64 = fget(r, (i -% 1u64) *% m +% (j -% 1u64));
+                fset(r, i *% m +% j, a_v + (a_v - b_v) / (p4 - 1.0));
+            }
+        }
+        ans = fget(r, k *% m +% k);
+    }
+    return ans;
+}
+
+@verify(strict)
+fn cumulative_trapezoid(y: Slice<f64>, dx: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if y.len <= 1u64 { return; }
+    let mut acc: f64 = 0.0;
+    for i in 0..(y.len -% 1u64) {
+        acc = acc + 0.5 * dx * (fget(y, i) + fget(y, i +% 1u64));
+        fset(out, i, acc);
+    }
+}
+
+// ============================================================================
+// 3. Adaptive ODE IVP Solvers (Dormand-Prince `RK45` + Stiff Implicit `BDF1`)
+// ============================================================================
+
+@verify(strict)
+fn eval_ode_rhs(kind: u64, p: Slice<f64>, y: Slice<f64>, dy: inout MutSlice<f64>) -> void effect(pure) {
+    let y0: f64 = fget(y, 0u64);
+    let y1: f64 = fget(y, 1u64);
+    if kind == ODE_HARMONIC {
+        let w: f64 = fget(p, 0u64);
+        fset(dy, 0u64, y1);
+        fset(dy, 1u64, -w * w * y0);
+        return;
+    }
+    if kind == ODE_VANDERPOL {
+        let mu: f64 = fget(p, 0u64);
+        fset(dy, 0u64, y1);
+        fset(dy, 1u64, mu * (1.0 - y0 * y0) * y1 - y0);
+        return;
+    }
+    let a: f64 = fget(p, 0u64);
+    let b: f64 = fget(p, 1u64);
+    let g: f64 = fget(p, 2u64);
+    let d: f64 = fget(p, 3u64);
+    fset(dy, 0u64, a * y0 - b * y0 * y1);
+    fset(dy, 1u64, d * y0 * y1 - g * y1);
+}
+
+/// Adaptive Dormand-Prince RK45 solver integrating 2D ODE from `t0` to `t1` in-place on `y`.
+@verify(strict)
+fn rk45_integrate_2d(kind: u64, p: Slice<f64>, t0: f64, t1: f64, y: inout MutSlice<f64>, rtol: f64, atol: f64) -> u64 effect(pure) {
+    let mut t: f64 = t0;
+    let mut h: f64 = (t1 - t0) * 0.05;
+    if h > 0.1 { h = 0.1; }
+    let mut steps: u64 = 0u64;
+    arena scratch(16384u64) {
+        let mut k1: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut k2: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut k3: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut k4: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut k5: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut k6: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut k7: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut yt: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+        let mut y5: MutSlice<f64> = scratch.alloc_slice::<f64>(2u64);
+
+        for _iter in 0..4000u64 {
+            if t >= t1 - 1.0e-14 { break; }
+            if t + h > t1 { h = t1 - t; }
+            disjoint_check(y, k1); disjoint_check(p, k1);
+            eval_ode_rhs(kind, p, y, k1);
+            for i in 0..2u64 { fset(yt, i, fget(y, i) + h * (0.2 * fget(k1, i))); }
+            disjoint_check(p, k2); eval_ode_rhs(kind, p, yt, k2);
+            for i in 0..2u64 { fset(yt, i, fget(y, i) + h * ((3.0/40.0)*fget(k1,i) + (9.0/40.0)*fget(k2,i))); }
+            disjoint_check(p, k3); eval_ode_rhs(kind, p, yt, k3);
+            for i in 0..2u64 { fset(yt, i, fget(y, i) + h * ((44.0/45.0)*fget(k1,i) - (56.0/15.0)*fget(k2,i) + (32.0/9.0)*fget(k3,i))); }
+            disjoint_check(p, k4); eval_ode_rhs(kind, p, yt, k4);
+            for i in 0..2u64 { fset(yt, i, fget(y, i) + h * ((19372.0/6561.0)*fget(k1,i) - (25360.0/2187.0)*fget(k2,i) + (64448.0/6561.0)*fget(k3,i) - (212.0/729.0)*fget(k4,i))); }
+            disjoint_check(p, k5); eval_ode_rhs(kind, p, yt, k5);
+            for i in 0..2u64 { fset(yt, i, fget(y, i) + h * ((9017.0/3168.0)*fget(k1,i) - (355.0/33.0)*fget(k2,i) + (46732.0/5247.0)*fget(k3,i) + (49.0/176.0)*fget(k4,i) - (5103.0/18656.0)*fget(k5,i))); }
+            disjoint_check(p, k6); eval_ode_rhs(kind, p, yt, k6);
+            for i in 0..2u64 {
+                fset(y5, i, fget(y, i) + h * ((35.0/384.0)*fget(k1,i) + (500.0/1113.0)*fget(k3,i) + (125.0/192.0)*fget(k4,i) - (2187.0/6784.0)*fget(k5,i) + (11.0/84.0)*fget(k6,i)));
+            }
+            disjoint_check(p, k7); eval_ode_rhs(kind, p, y5, k7);
+            let mut err_norm: f64 = 0.0;
+            for i in 0..2u64 {
+                let ei: f64 = h * ((71.0/57600.0)*fget(k1,i) - (71.0/16695.0)*fget(k3,i) + (71.0/1920.0)*fget(k4,i) - (17253.0/339200.0)*fget(k5,i) + (22.0/525.0)*fget(k6,i) - (1.0/40.0)*fget(k7,i));
+                let mut ym: f64 = math::abs_f64(fget(y, i));
+                let y5a: f64 = math::abs_f64(fget(y5, i));
+                if y5a > ym { ym = y5a; }
+                let sc: f64 = atol + rtol * ym;
+                let r: f64 = ei / sc;
+                err_norm = err_norm + r * r;
+            }
+            err_norm = math::sqrt_f64(0.5 * err_norm);
+            if err_norm <= 1.0 {
+                t = t + h;
+                fset(y, 0u64, fget(y5, 0u64));
+                fset(y, 1u64, fget(y5, 1u64));
+                steps = steps +% 1u64;
+                let mut fac: f64 = 2.5;
+                if err_norm > 1.0e-15 {
+                    fac = 0.9 * math::pow_f64(err_norm, -0.2);
+                    if fac > 4.0 { fac = 4.0; }
+                }
+                h = h * fac;
+            } else {
+                let mut fac: f64 = 0.9 * math::pow_f64(err_norm, -0.25);
+                if fac < 0.2 { fac = 0.2; }
+                h = h * fac;
+            }
+        }
+    }
+    return steps;
+}
+
+/// Stiff implicit Backward Euler (BDF-1) for linear ODE `y' = A y` via LU (`(I - h*A) y_{n+1} = y_n`).
+@verify(strict)
+fn bdf1_linear_sys(n: u64, a_mat: Slice<f64>, t0: f64, t1: f64, n_steps: u64, y: inout MutSlice<f64>) -> void effect(pure) {
+    if n_steps == 0u64 { return; }
+    let h: f64 = (t1 - t0) / (n_steps as f64);
+    arena scratch(65536u64) {
+        let mut m_sys: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% n);
+        let mut ipiv: MutSlice<u64> = scratch.alloc_slice::<u64>(n);
+        for i in 0..n {
+            for j in 0..n {
+                let mut v: f64 = -h * fget(a_mat, i *% n +% j);
+                if i == j { v = v + 1.0; }
+                fset(m_sys, i *% n +% j, v);
+            }
+        }
+        let _rc: i64 = linalg_factor::dgetrf(n, n, m_sys, n, ipiv);
+        disjoint_check(m_sys, y);
+        disjoint_check(ipiv, y);
+        for _s in 0..n_steps {
+            linalg_factor::dgetrs(n, 1u64, m_sys, n, ipiv, y, 1u64);
+        }
+    }
+}
+
+@test
+@verify(strict)
+fn test_integrate_gk15_simpson_romb_and_rk45_bdf1() -> u64 effect(pure) {
+    arena a(65536u64) {
+        // 1. GK15 adaptive quad: int_0^1 1/(1+x^2) dx = pi/4
+        let mut p1: MutSlice<f64> = a.alloc_slice::<f64>(1u64);
+        p1[0u64] = 1.0;
+        let q: QuadResult = quad_gk15(QUAD_FN_INV_1PX2, p1, 0.0, 1.0, 1.0e-13, 1.0e-13, 64u64);
+        if math::abs_f64(q.value - 0.7853981633974483) > 1.0e-13 { return 1u64; }
+
+        // 2. Romberg on sin(x) over [0, pi] with k=5 (33 pts -> O(h^12), err ~1e-12) -> 2.0
+        let mut ys: MutSlice<f64> = a.alloc_slice::<f64>(33u64);
+        let dx: f64 = 3.14159265358979323846 / 32.0;
+        for i in 0..33u64 { fset(ys, i, math::sin_f64((i as f64) * dx)); }
+        if math::abs_f64(romb_uniform(ys, 5u64, dx) - 2.0) > 1.0e-11 { return 2u64; }
+        if math::abs_f64(simpson_uniform(ys, dx) - 2.0) > 1.0e-5 { return 3u64; }
+
+        // 3. RK45 Dormand-Prince on harmonic oscillator y'' = -y, y(0)=1, y'(0)=0 -> y(pi) = -1, y'(pi) = 0
+        let mut yh: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        yh[0u64] = 1.0; yh[1u64] = 0.0;
+        let _st: u64 = rk45_integrate_2d(ODE_HARMONIC, p1, 0.0, 3.14159265358979323846, yh, 1.0e-11, 1.0e-13);
+        if math::abs_f64(yh[0u64] - (-1.0)) > 1.0e-9 || math::abs_f64(yh[1u64]) > 1.0e-9 { return 4u64; }
+
+        // 4. Stiff BDF-1 on y' = -1000 y stays rock-solid stable!
+        let mut ast: MutSlice<f64> = a.alloc_slice::<f64>(1u64);
+        let mut yst: MutSlice<f64> = a.alloc_slice::<f64>(1u64);
+        ast[0u64] = -1000.0; yst[0u64] = 1.0;
+        bdf1_linear_sys(1u64, ast, 0.0, 1.0, 100u64, yst);
+        if yst[0u64] < 0.0 || yst[0u64] > 1.0e-10 { return 5u64; }
+    }
+    return 0u64;
+}

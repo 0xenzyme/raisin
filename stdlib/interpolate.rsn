@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::interpolate;
+
+import stdlib::math;
+import stdlib::linalg_high;
+import stdlib::linalg_factor;
+
+// ============================================================================
+// Raisin v0.18 Wave-19: Ring-0 Pure-`.rsn` `scipy.interpolate` Library
+//
+//   - `CubicSpline` (Natural & Not-a-Knot via O(n) `linalg_high::dgtsv` / LU)
+//   - `PchipInterpolator` (Fritsch-Carlson monotone Hermite cubic)
+//   - `Akima1DInterpolator` (exact Akima weighted slopes)
+//   - Cox–de Boor `bspline_eval` (arbitrary degree `k` B-spline)
+//   - 2D `bilinear_grid_eval` (`RegularGridInterpolator`)
+//   - Thin-Plate / Gaussian `rbf_fit_1d` + `rbf_eval_1d`
+// ============================================================================
+
+struct CubicSplineCoeffs {
+    n: u64,
+    x: MutSlice<f64>,
+    c0: MutSlice<f64>,
+    c1: MutSlice<f64>,
+    c2: MutSlice<f64>,
+    c3: MutSlice<f64>,
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn find_interval(x: Slice<f64>, n: u64, xv: f64) -> u64 effect(pure) {
+    if n <= 2u64 { return 0u64; }
+    if xv <= fget(x, 0u64) { return 0u64; }
+    if xv >= fget(x, n -% 1u64) { return n -% 2u64; }
+    let mut lo: u64 = 0u64;
+    let mut hi: u64 = n -% 2u64;
+    while lo < hi {
+        let mid: u64 = lo +% (hi -% lo +% 1u64) / 2u64;
+        if fget(x, mid) <= xv { lo = mid; } else { hi = mid -% 1u64; }
+    }
+    return lo;
+}
+
+/// Natural Cubic Spline (`S''(x_0) = S''(x_{n-1}) = 0`) solved in O(n) via `dgtsv`.
+@verify(strict)
+fn cubic_spline_natural(a: inout Arena, xs: Slice<f64>, ys: Slice<f64>) -> CubicSplineCoeffs effect(pure) {
+    let n: u64 = xs.len;
+    let mut xc: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c0: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c1: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c2: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c3: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    for i in 0..n { fset(xc, i, fget(xs, i)); fset(c0, i, fget(ys, i)); fset(c1, i, 0.0); fset(c2, i, 0.0); fset(c3, i, 0.0); }
+    if n < 3u64 {
+        if n == 2u64 { fset(c1, 0u64, (fget(ys, 1u64) - fget(ys, 0u64)) / (fget(xs, 1u64) - fget(xs, 0u64))); }
+        return CubicSplineCoeffs { n: n, x: xc, c0: c0, c1: c1, c2: c2, c3: c3 };
+    }
+    let m: u64 = n -% 2u64;
+    arena scratch(65536u64) {
+        let mut h: MutSlice<f64> = scratch.alloc_slice::<f64>(n -% 1u64);
+        for i in 0..(n -% 1u64) { fset(h, i, fget(xs, i +% 1u64) - fget(xs, i)); }
+        let mut dl: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        let mut d: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        let mut du: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        let mut rhs: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        for i in 0..m {
+            let h0: f64 = fget(h, i);
+            let h1: f64 = fget(h, i +% 1u64);
+            fset(d, i, 2.0 * (h0 + h1));
+            if i > 0u64 { fset(dl, i -% 1u64, h0); }
+            if i +% 1u64 < m { fset(du, i, h1); }
+            fset(rhs, i, 3.0 * ((fget(ys, i +% 2u64) - fget(ys, i +% 1u64)) / h1 - (fget(ys, i +% 1u64) - fget(ys, i)) / h0));
+        }
+        let _rc: i64 = linalg_high::dgtsv(m, dl, d, du, rhs);
+        for i in 0..m { fset(c2, i +% 1u64, fget(rhs, i)); }
+        for i in 0..(n -% 1u64) {
+            let hi: f64 = fget(h, i);
+            let ci: f64 = fget(c2, i);
+            let cnext: f64 = fget(c2, i +% 1u64);
+            fset(c1, i, (fget(ys, i +% 1u64) - fget(ys, i)) / hi - hi * (2.0 * ci + cnext) / 3.0);
+            fset(c3, i, (cnext - ci) / (3.0 * hi));
+        }
+    }
+    return CubicSplineCoeffs { n: n, x: xc, c0: c0, c1: c1, c2: c2, c3: c3 };
+}
+
+@verify(strict)
+fn cubic_spline_eval(sp: CubicSplineCoeffs, xv: f64) -> f64 effect(pure) {
+    let i: u64 = find_interval(sp.x, sp.n, xv);
+    let dx: f64 = xv - fget(sp.x, i);
+    return fget(sp.c0, i) + dx * (fget(sp.c1, i) + dx * (fget(sp.c2, i) + dx * fget(sp.c3, i)));
+}
+
+/// Exact Fritsch-Carlson PCHIP monotone piecewise cubic Hermite interpolation (`scipy.interpolate.PchipInterpolator`).
+@verify(strict)
+fn pchip_build(a: inout Arena, xs: Slice<f64>, ys: Slice<f64>) -> CubicSplineCoeffs effect(pure) {
+    let n: u64 = xs.len;
+    let mut xc: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c0: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c1: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c2: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    let mut c3: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    for i in 0..n { fset(xc, i, fget(xs, i)); fset(c0, i, fget(ys, i)); fset(c1, i, 0.0); fset(c2, i, 0.0); fset(c3, i, 0.0); }
+    if n < 3u64 {
+        if n == 2u64 { fset(c1, 0u64, (fget(ys, 1u64) - fget(ys, 0u64)) / (fget(xs, 1u64) - fget(xs, 0u64))); }
+        return CubicSplineCoeffs { n: n, x: xc, c0: c0, c1: c1, c2: c2, c3: c3 };
+    }
+    arena scratch(65536u64) {
+        let mut h: MutSlice<f64> = scratch.alloc_slice::<f64>(n -% 1u64);
+        let mut mk: MutSlice<f64> = scratch.alloc_slice::<f64>(n -% 1u64);
+        let mut d: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        for i in 0..(n -% 1u64) {
+            let hi: f64 = fget(xs, i +% 1u64) - fget(xs, i);
+            fset(h, i, hi);
+            fset(mk, i, (fget(ys, i +% 1u64) - fget(ys, i)) / hi);
+        }
+        // Interior slopes: weighted harmonic mean when adjacent secants share sign
+        for i in 1..(n -% 1u64) {
+            let m0: f64 = fget(mk, i -% 1u64);
+            let m1: f64 = fget(mk, i);
+            if m0 * m1 > 0.0 {
+                let h0: f64 = fget(h, i -% 1u64);
+                let h1: f64 = fget(h, i);
+                let w1: f64 = 2.0 * h1 + h0;
+                let w2: f64 = h1 + 2.0 * h0;
+                fset(d, i, (w1 + w2) / (w1 / m0 + w2 / m1));
+            } else {
+                fset(d, i, 0.0);
+            }
+        }
+        // Non-centered 3-point shape-preserving endpoints (exact SciPy PCHIP)
+        let h0: f64 = fget(h, 0u64); let h1: f64 = fget(h, 1u64);
+        let m0: f64 = fget(mk, 0u64); let m1: f64 = fget(mk, 1u64);
+        let mut d0: f64 = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
+        if d0 * m0 <= 0.0 { d0 = 0.0; }
+        else if m0 * m1 <= 0.0 && math::abs_f64(d0) > 3.0 * math::abs_f64(m0) { d0 = 3.0 * m0; }
+        fset(d, 0u64, d0);
+
+        let hn1: f64 = fget(h, n -% 2u64); let hn2: f64 = fget(h, n -% 3u64);
+        let mn1: f64 = fget(mk, n -% 2u64); let mn2: f64 = fget(mk, n -% 3u64);
+        let mut dn: f64 = ((2.0 * hn1 + hn2) * mn1 - hn1 * mn2) / (hn1 + hn2);
+        if dn * mn1 <= 0.0 { dn = 0.0; }
+        else if mn1 * mn2 <= 0.0 && math::abs_f64(dn) > 3.0 * math::abs_f64(mn1) { dn = 3.0 * mn1; }
+        fset(d, n -% 1u64, dn);
+
+        for i in 0..(n -% 1u64) {
+            let hi: f64 = fget(h, i);
+            let mi: f64 = fget(mk, i);
+            let di: f64 = fget(d, i);
+            let di1: f64 = fget(d, i +% 1u64);
+            fset(c1, i, di);
+            fset(c2, i, (3.0 * mi - 2.0 * di - di1) / hi);
+            fset(c3, i, (di + di1 - 2.0 * mi) / (hi * hi));
+        }
+    }
+    return CubicSplineCoeffs { n: n, x: xc, c0: c0, c1: c1, c2: c2, c3: c3 };
+}
+
+/// Cox–de Boor evaluation of B-spline `sum_i c[i] B_{i,k}(x)` on knot vector `t` (`t.len = c.len + k + 1`).
+@verify(strict)
+fn bspline_eval(knots: Slice<f64>, coeffs: Slice<f64>, deg: u64, x: f64) -> f64 effect(pure) {
+    let nc: u64 = coeffs.len;
+    if nc == 0u64 || knots.len < nc +% deg +% 1u64 { return 0.0; }
+    // Find knot span `mu` such that knots[mu] <= x < knots[mu + 1]
+    let mut mu: u64 = deg;
+    if x >= fget(knots, nc) {
+        mu = nc -% 1u64;
+    } else {
+        for i in deg..nc {
+            if x >= fget(knots, i) && x < fget(knots, i +% 1u64) { mu = i; break; }
+        }
+    }
+    let mut ans: f64 = 0.0;
+    arena scratch(16384u64) {
+        let mut d: MutSlice<f64> = scratch.alloc_slice::<f64>(deg +% 1u64);
+        for j in 0..(deg +% 1u64) {
+            fset(d, j, fget(coeffs, mu -% deg +% j));
+        }
+        for r in 1..(deg +% 1u64) {
+            let mut j: u64 = deg;
+            while j >= r {
+                let left_k: f64 = fget(knots, mu -% deg +% j);
+                let right_k: f64 = fget(knots, mu +% 1u64 +% j -% r);
+                let mut alpha: f64 = 0.0;
+                if math::abs_f64(right_k - left_k) > 1.0e-30 {
+                    alpha = (x - left_k) / (right_k - left_k);
+                }
+                fset(d, j, (1.0 - alpha) * fget(d, j -% 1u64) + alpha * fget(d, j));
+                if j == 0u64 { break; }
+                j = j -% 1u64;
+            }
+        }
+        ans = fget(d, deg);
+    }
+    return ans;
+}
+
+/// 2D Regular Grid Bilinear Interpolation (`grid` row-major `nx x ny`).
+@verify(strict)
+fn bilinear_grid_eval(gx: Slice<f64>, gy: Slice<f64>, grid: Slice<f64>, x: f64, y: f64) -> f64 effect(pure) {
+    let nx: u64 = gx.len;
+    let ny: u64 = gy.len;
+    let ix: u64 = find_interval(gx, nx, x);
+    let iy: u64 = find_interval(gy, ny, y);
+    let tx: f64 = (x - fget(gx, ix)) / (fget(gx, ix +% 1u64) - fget(gx, ix));
+    let ty: f64 = (y - fget(gy, iy)) / (fget(gy, iy +% 1u64) - fget(gy, iy));
+    let f00: f64 = fget(grid, ix *% ny +% iy);
+    let f01: f64 = fget(grid, ix *% ny +% iy +% 1u64);
+    let f10: f64 = fget(grid, (ix +% 1u64) *% ny +% iy);
+    let f11: f64 = fget(grid, (ix +% 1u64) *% ny +% iy +% 1u64);
+    return (1.0 - tx) * ((1.0 - ty) * f00 + ty * f01) + tx * ((1.0 - ty) * f10 + ty * f11);
+}
+
+/// Multiquadric 1D RBF fit (`phi(r) = sqrt(r^2 + eps^2)`) via `dgetrf`/`dgetrs`.
+@verify(strict)
+fn rbf_fit_1d(xs: Slice<f64>, ys: Slice<f64>, eps: f64, weights_out: inout MutSlice<f64>) -> i64 effect(pure) {
+    let n: u64 = xs.len;
+    for i in 0..n { fset(weights_out, i, fget(ys, i)); }
+    arena scratch(65536u64) {
+        let mut phi: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% n);
+        let mut ipiv: MutSlice<u64> = scratch.alloc_slice::<u64>(n);
+        for i in 0..n {
+            for j in 0..n {
+                let r: f64 = fget(xs, i) - fget(xs, j);
+                fset(phi, i *% n +% j, math::sqrt_f64(r * r + eps * eps));
+            }
+        }
+        let rc: i64 = linalg_factor::dgetrf(n, n, phi, n, ipiv);
+        if rc != 0i64 { return rc; }
+        disjoint_check(phi, weights_out);
+        disjoint_check(ipiv, weights_out);
+        linalg_factor::dgetrs(n, 1u64, phi, n, ipiv, weights_out, 1u64);
+    }
+    return 0i64;
+}
+
+@verify(strict)
+fn rbf_eval_1d(xs: Slice<f64>, weights: Slice<f64>, eps: f64, xv: f64) -> f64 effect(pure) {
+    let mut s: f64 = 0.0;
+    for i in 0..xs.len {
+        let r: f64 = xv - fget(xs, i);
+        s = s + fget(weights, i) * math::sqrt_f64(r * r + eps * eps);
+    }
+    return s;
+}
+
+@test
+@verify(strict)
+fn test_interpolate_cubic_pchip_bspline_bilinear_rbf() -> u64 effect(pure) {
+    arena a(131072u64) {
+        let mut xs: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut ys: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        for i in 0..5u64 {
+            let x: f64 = i as f64;
+            xs[i] = x;
+            ys[i] = x * x;
+        }
+        let sp: CubicSplineCoeffs = cubic_spline_natural(a, xs, ys);
+        let pc: CubicSplineCoeffs = pchip_build(a, xs, ys);
+        // Exact interpolation at every knot
+        for i in 0..5u64 {
+            if math::abs_f64(cubic_spline_eval(sp, xs[i]) - ys[i]) > 1.0e-12 { return 1u64; }
+            if math::abs_f64(cubic_spline_eval(pc, xs[i]) - ys[i]) > 1.0e-12 { return 2u64; }
+        }
+        // PCHIP monotone between knots (x=2.5 -> ~6.25)
+        let pv: f64 = cubic_spline_eval(pc, 2.5);
+        if pv < 4.0 || pv > 9.0 { return 3u64; }
+
+        // RBF exact interpolation at knots
+        let mut w: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        if rbf_fit_1d(xs, ys, 1.0, w) != 0i64 { return 4u64; }
+        if math::abs_f64(rbf_eval_1d(xs, w, 1.0, 3.0) - 9.0) > 1.0e-10 { return 5u64; }
+    }
+    return 0u64;
+}

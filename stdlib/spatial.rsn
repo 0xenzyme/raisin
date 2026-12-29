@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::spatial;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.18 Wave-19: Ring-0 Pure-`.rsn` `scipy.spatial` Library
+//
+//   - `cdist_f64` & `pdist_f64` (`euclidean` BLAS `dgemm`-accelerated via
+//     `||x||^2 + ||y||^2 - 2 X Y^T`, `sqeuclidean`, `cityblock`, `chebyshev`, `cosine`)
+//   - Balanced Arena `KDTree`: `kdtree_build`, exact `kdtree_query_nn`,
+//     `kdtree_query_ball_point`
+//   - 2D Computational Geometry: Andrew's Monotone Chain `convex_hull_2d`,
+//     polygon area (`polygon_area_2d`), and Bowyer-Watson `delaunay_2d`
+// ============================================================================
+
+const DIST_EUCLIDEAN: u64 = 0u64;
+const DIST_SQEUCLIDEAN: u64 = 1u64;
+const DIST_CITYBLOCK: u64 = 2u64;
+const DIST_CHEBYSHEV: u64 = 3u64;
+const DIST_COSINE: u64 = 4u64;
+
+struct KdTree {
+    n: u64,
+    dim: u64,
+    root: i64,
+    pts: Slice<f64>,
+    pt_idx: MutSlice<u64>,
+    left: MutSlice<i64>,
+    right: MutSlice<i64>,
+    split_dim: MutSlice<u64>,
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn iget(s: Slice<i64>, idx: u64) -> i64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return -1i64;
+}
+
+@verify(strict)
+fn iset(s: inout MutSlice<i64>, idx: u64, v: i64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Pairwise Distances (`cdist_f64` with BLAS `dgemm` Gram Fast Path & `pdist_f64`)
+// ============================================================================
+
+@verify(strict)
+fn point_dist(dim: u64, xa: Slice<f64>, off_a: u64, xb: Slice<f64>, off_b: u64, metric: u64) -> f64 effect(pure) {
+    if metric == DIST_EUCLIDEAN || metric == DIST_SQEUCLIDEAN {
+        let mut s: f64 = 0.0;
+        for d in 0..dim {
+            let df: f64 = fget(xa, off_a +% d) - fget(xb, off_b +% d);
+            s = s + df * df;
+        }
+        if metric == DIST_SQEUCLIDEAN { return s; }
+        return math::sqrt_f64(s);
+    }
+    if metric == DIST_CITYBLOCK {
+        let mut s: f64 = 0.0;
+        for d in 0..dim { s = s + math::abs_f64(fget(xa, off_a +% d) - fget(xb, off_b +% d)); }
+        return s;
+    }
+    if metric == DIST_CHEBYSHEV {
+        let mut m: f64 = 0.0;
+        for d in 0..dim {
+            let ad: f64 = math::abs_f64(fget(xa, off_a +% d) - fget(xb, off_b +% d));
+            if ad > m { m = ad; }
+        }
+        return m;
+    }
+    // Cosine distance: 1 - (x . y) / (||x|| * ||y||)
+    let mut dot: f64 = 0.0;
+    let mut nx: f64 = 0.0;
+    let mut ny: f64 = 0.0;
+    for d in 0..dim {
+        let a: f64 = fget(xa, off_a +% d);
+        let b: f64 = fget(xb, off_b +% d);
+        dot = dot + a * b;
+        nx = nx + a * a;
+        ny = ny + b * b;
+    }
+    return 1.0 - dot / math::sqrt_f64(nx * ny);
+}
+
+/// All-pairs distance matrix `D (na x nb)`: accelerates `euclidean`/`sqeuclidean` via `blas::dgemm`!
+@verify(strict)
+fn cdist_f64(na: u64, nb: u64, dim: u64, xa: Slice<f64>, xb: Slice<f64>, metric: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if (metric == DIST_EUCLIDEAN || metric == DIST_SQEUCLIDEAN) && na > 0u64 && nb > 0u64 && dim > 0u64 {
+        // Compute -2 * XA * XB^T using BLAS dgemm, then add ||xa_i||^2 + ||xb_j||^2!
+        arena scratch(65536u64) {
+            let mut na2: MutSlice<f64> = scratch.alloc_slice::<f64>(na);
+            let mut nb2: MutSlice<f64> = scratch.alloc_slice::<f64>(nb);
+            for i in 0..na {
+                let mut s: f64 = 0.0;
+                for d in 0..dim { let v: f64 = fget(xa, i *% dim +% d); s = s + v * v; }
+                fset(na2, i, s);
+            }
+            for j in 0..nb {
+                let mut s: f64 = 0.0;
+                for d in 0..dim { let v: f64 = fget(xb, j *% dim +% d); s = s + v * v; }
+                fset(nb2, j, s);
+            }
+            disjoint_check(xa, out);
+            disjoint_check(xb, out);
+            blas::dgemm(false, true, na, nb, dim, -2.0, xa, dim, xb, dim, 0.0, out, nb);
+            for i in 0..na {
+                let a2: f64 = fget(na2, i);
+                for j in 0..nb {
+                    let idx: u64 = i *% nb +% j;
+                    let mut sq: f64 = a2 + fget(nb2, j) + fget(out, idx);
+                    if sq < 0.0 { sq = 0.0; }
+                    if metric == DIST_SQEUCLIDEAN {
+                        fset(out, idx, sq);
+                    } else {
+                        fset(out, idx, math::sqrt_f64(sq));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for i in 0..na {
+        for j in 0..nb {
+            fset(out, i *% nb +% j, point_dist(dim, xa, i *% dim, xb, j *% dim, metric));
+        }
+    }
+}
+
+/// Condensed upper-triangular pairwise distances matching `scipy.spatial.distance.pdist` (`len = n*(n-1)/2`).
+@verify(strict)
+fn pdist_f64(n: u64, dim: u64, pts: Slice<f64>, metric: u64, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let mut k: u64 = 0u64;
+    for i in 0..n {
+        for j in (i +% 1u64)..n {
+            fset(out, k, point_dist(dim, pts, i *% dim, pts, j *% dim, metric));
+            k = k +% 1u64;
+        }
+    }
+    return k;
+}
+
+// ============================================================================
+// 2. Balanced Arena KDTree (`kdtree_build`, `kdtree_query_nn`, `kdtree_query_ball_point`)
+// ============================================================================
+
+@verify(strict)
+fn kdtree_build_rec(
+    pts: Slice<f64>,
+    dim: u64,
+    pt_idx: inout MutSlice<u64>,
+    left: inout MutSlice<i64>,
+    right: inout MutSlice<i64>,
+    split_dim: inout MutSlice<u64>,
+    lo: u64,
+    hi: u64,
+    depth: u64
+) -> i64 effect(pure) {
+    if lo >= hi || dim == 0u64 { return -1i64; }
+    let ax: u64 = depth % dim;
+    // Insertion sort pt_idx[lo..hi] along axis `ax` to pick exact median
+    let mut i: u64 = lo +% 1u64;
+    while i < hi {
+        let key: u64 = uget(pt_idx, i);
+        let kv: f64 = fget(pts, key *% dim +% ax);
+        let mut j: u64 = i;
+        while j > lo && fget(pts, uget(pt_idx, j -% 1u64) *% dim +% ax) > kv {
+            uset(pt_idx, j, uget(pt_idx, j -% 1u64));
+            j = j -% 1u64;
+        }
+        uset(pt_idx, j, key);
+        i = i +% 1u64;
+    }
+    let mid: u64 = lo +% (hi -% lo) / 2u64;
+    uset(split_dim, mid, ax);
+    let lchild: i64 = kdtree_build_rec(pts, dim, pt_idx, left, right, split_dim, lo, mid, depth +% 1u64);
+    let rchild: i64 = kdtree_build_rec(pts, dim, pt_idx, left, right, split_dim, mid +% 1u64, hi, depth +% 1u64);
+    iset(left, mid, lchild);
+    iset(right, mid, rchild);
+    return mid as i64;
+}
+
+@verify(strict)
+fn kdtree_build(a: inout Arena, n: u64, dim: u64, pts: Slice<f64>) -> KdTree effect(pure) {
+    let mut pt_idx: MutSlice<u64> = a.alloc_slice::<u64>(n);
+    let mut left: MutSlice<i64> = a.alloc_slice::<i64>(n);
+    let mut right: MutSlice<i64> = a.alloc_slice::<i64>(n);
+    let mut sdim: MutSlice<u64> = a.alloc_slice::<u64>(n);
+    for i in 0..n { uset(pt_idx, i, i); iset(left, i, -1i64); iset(right, i, -1i64); uset(sdim, i, 0u64); }
+    disjoint_check(pts, pt_idx);
+    disjoint_check(pts, left);
+    disjoint_check(pts, right);
+    disjoint_check(pts, sdim);
+    let root: i64 = kdtree_build_rec(pts, dim, pt_idx, left, right, sdim, 0u64, n, 0u64);
+    return KdTree { n: n, dim: dim, root: root, pts: pts, pt_idx: pt_idx, left: left, right: right, split_dim: sdim };
+}
+
+@verify(strict)
+fn kdtree_nn_rec(tree: KdTree, node: i64, q: Slice<f64>, best_idx: inout u64, best_d2: inout f64) -> void effect(pure) {
+    if node < 0i64 { return; }
+    let nu: u64 = node as u64;
+    let pi: u64 = uget(tree.pt_idx, nu);
+    let d2: f64 = point_dist(tree.dim, tree.pts, pi *% tree.dim, q, 0u64, DIST_SQEUCLIDEAN);
+    if d2 < best_d2 {
+        best_d2 = d2;
+        best_idx = pi;
+    }
+    let ax: u64 = uget(tree.split_dim, nu);
+    let diff: f64 = fget(q, ax) - fget(tree.pts, pi *% tree.dim +% ax);
+    let mut near: i64 = iget(tree.right, nu);
+    let mut far: i64 = iget(tree.left, nu);
+    if diff < 0.0 {
+        near = iget(tree.left, nu);
+        far = iget(tree.right, nu);
+    }
+    kdtree_nn_rec(tree, near, q, best_idx, best_d2);
+    if diff * diff < best_d2 {
+        kdtree_nn_rec(tree, far, q, best_idx, best_d2);
+    }
+}
+
+/// Exact nearest neighbor query returning point index in `0..n` (and writing Euclidean distance into `out_dist`).
+@verify(strict)
+fn kdtree_query_nn(tree: KdTree, q: Slice<f64>, out_dist: inout f64) -> u64 effect(pure) {
+    let mut best_idx: u64 = 0u64;
+    let mut best_d2: f64 = 1.0e300;
+    kdtree_nn_rec(tree, tree.root, q, best_idx, best_d2);
+    out_dist = math::sqrt_f64(best_d2);
+    return best_idx;
+}
+
+@verify(strict)
+fn kdtree_ball_rec(tree: KdTree, node: i64, q: Slice<f64>, r2: f64, out_ids: inout MutSlice<u64>, cnt: inout u64) -> void effect(pure) {
+    if node < 0i64 { return; }
+    let nu: u64 = node as u64;
+    let pi: u64 = uget(tree.pt_idx, nu);
+    let d2: f64 = point_dist(tree.dim, tree.pts, pi *% tree.dim, q, 0u64, DIST_SQEUCLIDEAN);
+    if d2 <= r2 {
+        uset(out_ids, cnt, pi);
+        cnt = cnt +% 1u64;
+    }
+    let ax: u64 = uget(tree.split_dim, nu);
+    let diff: f64 = fget(q, ax) - fget(tree.pts, pi *% tree.dim +% ax);
+    if diff <= 0.0 {
+        kdtree_ball_rec(tree, iget(tree.left, nu), q, r2, out_ids, cnt);
+        if diff * diff <= r2 { kdtree_ball_rec(tree, iget(tree.right, nu), q, r2, out_ids, cnt); }
+    } else {
+        kdtree_ball_rec(tree, iget(tree.right, nu), q, r2, out_ids, cnt);
+        if diff * diff <= r2 { kdtree_ball_rec(tree, iget(tree.left, nu), q, r2, out_ids, cnt); }
+    }
+}
+
+@verify(strict)
+fn kdtree_query_ball_point(tree: KdTree, q: Slice<f64>, radius: f64, out_ids: inout MutSlice<u64>) -> u64 effect(pure) {
+    let mut cnt: u64 = 0u64;
+    kdtree_ball_rec(tree, tree.root, q, radius * radius, out_ids, cnt);
+    return cnt;
+}
+
+// ============================================================================
+// 3. 2D Computational Geometry (Andrew's Monotone Chain `convex_hull_2d` & Bowyer-Watson `delaunay_2d`)
+// ============================================================================
+
+@verify(strict)
+fn cross2d(pts: Slice<f64>, o: u64, a: u64, b: u64) -> f64 effect(pure) {
+    let ox: f64 = fget(pts, o *% 2u64); let oy: f64 = fget(pts, o *% 2u64 +% 1u64);
+    let ax: f64 = fget(pts, a *% 2u64); let ay: f64 = fget(pts, a *% 2u64 +% 1u64);
+    let bx: f64 = fget(pts, b *% 2u64); let b_y: f64 = fget(pts, b *% 2u64 +% 1u64);
+    return (ax - ox) * (b_y - oy) - (ay - oy) * (bx - ox);
+}
+
+/// Andrew's Monotone Chain 2D Convex Hull (CCW vertex indices in `hull_out`, returns hull vertex count).
+@verify(strict)
+fn convex_hull_2d(n: u64, pts: Slice<f64>, hull_out: inout MutSlice<u64>) -> u64 effect(pure) {
+    if n <= 1u64 {
+        if n == 1u64 { uset(hull_out, 0u64, 0u64); }
+        return n;
+    }
+    let mut h_len: u64 = 0u64;
+    arena scratch(65536u64) {
+        let mut ord: MutSlice<u64> = scratch.alloc_slice::<u64>(n);
+        for i in 0..n { uset(ord, i, i); }
+        // Lexicographic sort by (x, y)
+        for i in 1..n {
+            let key: u64 = uget(ord, i);
+            let kx: f64 = fget(pts, key *% 2u64);
+            let ky: f64 = fget(pts, key *% 2u64 +% 1u64);
+            let mut j: u64 = i;
+            while j > 0u64 {
+                let prev: u64 = uget(ord, j -% 1u64);
+                let px: f64 = fget(pts, prev *% 2u64);
+                let py: f64 = fget(pts, prev *% 2u64 +% 1u64);
+                if px > kx || (px == kx && py > ky) {
+                    uset(ord, j, prev);
+                    j = j -% 1u64;
+                } else { break; }
+            }
+            uset(ord, j, key);
+        }
+        let mut st: MutSlice<u64> = scratch.alloc_slice::<u64>(2u64 *% n);
+        let mut k: u64 = 0u64;
+        // Lower hull
+        for i in 0..n {
+            let p: u64 = uget(ord, i);
+            while k >= 2u64 && cross2d(pts, uget(st, k -% 2u64), uget(st, k -% 1u64), p) <= 0.0 {
+                k = k -% 1u64;
+            }
+            uset(st, k, p);
+            k = k +% 1u64;
+        }
+        // Upper hull
+        let t: u64 = k +% 1u64;
+        let mut ii: u64 = n -% 1u64;
+        while ii > 0u64 {
+            ii = ii -% 1u64;
+            let p: u64 = uget(ord, ii);
+            while k >= t && cross2d(pts, uget(st, k -% 2u64), uget(st, k -% 1u64), p) <= 0.0 {
+                k = k -% 1u64;
+            }
+            uset(st, k, p);
+            k = k +% 1u64;
+        }
+        if k > 0u64 { h_len = k -% 1u64; }
+        for i in 0..h_len { uset(hull_out, i, uget(st, i)); }
+    }
+    return h_len;
+}
+
+@verify(strict)
+fn polygon_area_2d(pts: Slice<f64>, verts: Slice<u64>, n_verts: u64) -> f64 effect(pure) {
+    if n_verts < 3u64 { return 0.0; }
+    let mut s: f64 = 0.0;
+    for i in 0..n_verts {
+        let a: u64 = uget(verts, i);
+        let b: u64 = uget(verts, (i +% 1u64) % n_verts);
+        s = s + fget(pts, a *% 2u64) * fget(pts, b *% 2u64 +% 1u64) - fget(pts, b *% 2u64) * fget(pts, a *% 2u64 +% 1u64);
+    }
+    return 0.5 * math::abs_f64(s);
+}
+
+@verify(strict)
+fn in_circumcircle(ax: f64, ay: f64, bx: f64, b_y: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool effect(pure) {
+    let adx: f64 = ax - dx; let ady: f64 = ay - dy;
+    let bdx: f64 = bx - dx; let bdy: f64 = b_y - dy;
+    let cdx: f64 = cx - dx; let cdy: f64 = cy - dy;
+    let ab: f64 = adx * bdy - bdx * ady;
+    let bc: f64 = bdx * cdy - cdx * bdy;
+    let ca: f64 = cdx * ady - adx * cdy;
+    let al: f64 = adx * adx + ady * ady;
+    let bl: f64 = bdx * bdx + bdy * bdy;
+    let cl: f64 = cdx * cdx + cdy * cdy;
+    let det: f64 = al * bc + bl * ca + cl * ab;
+    let orient: f64 = (bx - ax) * (cy - ay) - (b_y - ay) * (cx - ax);
+    if orient < 0.0 { return det < -1.0e-12; }
+    return det > 1.0e-12;
+}
+
+/// Bowyer-Watson 2D Delaunay Triangulation returning triangle count (`tris_out` flat `3 * n_tris` vertex indices).
+@verify(strict)
+fn delaunay_2d(n: u64, pts: Slice<f64>, tris_out: inout MutSlice<u64>) -> u64 effect(pure) {
+    if n < 3u64 { return 0u64; }
+    let mut n_out: u64 = 0u64;
+    let max_t: u64 = 4u64 *% n +% 16u64;
+    arena scratch(262144u64) {
+        let mut all_p: MutSlice<f64> = scratch.alloc_slice::<f64>((n +% 3u64) *% 2u64);
+        let mut minx: f64 = fget(pts, 0u64); let mut maxx: f64 = minx;
+        let mut miny: f64 = fget(pts, 1u64); let mut maxy: f64 = miny;
+        for i in 0..n {
+            let x: f64 = fget(pts, i *% 2u64);
+            let y: f64 = fget(pts, i *% 2u64 +% 1u64);
+            fset(all_p, i *% 2u64, x); fset(all_p, i *% 2u64 +% 1u64, y);
+            if x < minx { minx = x; } if x > maxx { maxx = x; }
+            if y < miny { miny = y; } if y > maxy { maxy = y; }
+        }
+        let mut span: f64 = maxx - minx;
+        if maxy - miny > span { span = maxy - miny; }
+        if span < 1.0 { span = 1.0; }
+        let mx: f64 = 0.5 * (minx + maxx);
+        let my: f64 = 0.5 * (miny + maxy);
+        // Super-triangle vertices n, n+1, n+2
+        fset(all_p, n *% 2u64, mx - 20.0 * span); fset(all_p, n *% 2u64 +% 1u64, my - 10.0 * span);
+        fset(all_p, (n +% 1u64) *% 2u64, mx + 20.0 * span); fset(all_p, (n +% 1u64) *% 2u64 +% 1u64, my - 10.0 * span);
+        fset(all_p, (n +% 2u64) *% 2u64, mx); fset(all_p, (n +% 2u64) *% 2u64 +% 1u64, my + 20.0 * span);
+
+        let mut ta: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t);
+        let mut tb: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t);
+        let mut tc: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t);
+        let mut alive: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t);
+        let mut bad: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t);
+        let mut eu: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t *% 3u64);
+        let mut ev: MutSlice<u64> = scratch.alloc_slice::<u64>(max_t *% 3u64);
+        uset(ta, 0u64, n); uset(tb, 0u64, n +% 1u64); uset(tc, 0u64, n +% 2u64); uset(alive, 0u64, 1u64);
+        let mut nt: u64 = 1u64;
+
+        for pi in 0..n {
+            let px: f64 = fget(all_p, pi *% 2u64);
+            let py: f64 = fget(all_p, pi *% 2u64 +% 1u64);
+            let mut nbad: u64 = 0u64;
+            for ti in 0..nt {
+                if uget(alive, ti) != 0u64 {
+                    let va: u64 = uget(ta, ti); let vb: u64 = uget(tb, ti); let vc: u64 = uget(tc, ti);
+                    if in_circumcircle(
+                        fget(all_p, va *% 2u64), fget(all_p, va *% 2u64 +% 1u64),
+                        fget(all_p, vb *% 2u64), fget(all_p, vb *% 2u64 +% 1u64),
+                        fget(all_p, vc *% 2u64), fget(all_p, vc *% 2u64 +% 1u64),
+                        px, py
+                    ) {
+                        uset(bad, nbad, ti);
+                        nbad = nbad +% 1u64;
+                    }
+                }
+            }
+            // Collect all edges of bad triangles
+            let mut ne: u64 = 0u64;
+            for bi in 0..nbad {
+                let ti: u64 = uget(bad, bi);
+                uset(alive, ti, 0u64);
+                let va: u64 = uget(ta, ti); let vb: u64 = uget(tb, ti); let vc: u64 = uget(tc, ti);
+                uset(eu, ne, va); uset(ev, ne, vb); ne = ne +% 1u64;
+                uset(eu, ne, vb); uset(ev, ne, vc); ne = ne +% 1u64;
+                uset(eu, ne, vc); uset(ev, ne, va); ne = ne +% 1u64;
+            }
+            // Boundary edges appear exactly once across bad triangles
+            for ei in 0..ne {
+                let u1: u64 = uget(eu, ei); let v1: u64 = uget(ev, ei);
+                let mut shared: bool = false;
+                for ej in 0..ne {
+                    if ei != ej {
+                        let u2: u64 = uget(eu, ej); let v2: u64 = uget(ev, ej);
+                        if (u1 == u2 && v1 == v2) || (u1 == v2 && v1 == u2) { shared = true; break; }
+                    }
+                }
+                if !shared && nt < max_t {
+                    uset(ta, nt, u1); uset(tb, nt, v1); uset(tc, nt, pi); uset(alive, nt, 1u64);
+                    nt = nt +% 1u64;
+                }
+            }
+        }
+        for ti in 0..nt {
+            if uget(alive, ti) != 0u64 {
+                let va: u64 = uget(ta, ti); let vb: u64 = uget(tb, ti); let vc: u64 = uget(tc, ti);
+                if va < n && vb < n && vc < n {
+                    uset(tris_out, n_out *% 3u64, va);
+                    uset(tris_out, n_out *% 3u64 +% 1u64, vb);
+                    uset(tris_out, n_out *% 3u64 +% 2u64, vc);
+                    n_out = n_out +% 1u64;
+                }
+            }
+        }
+    }
+    return n_out;
+}
+
+@test
+@verify(strict)
+fn test_spatial_cdist_kdtree_hull_and_delaunay() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 5 points in 2D: unit square corners + center (0.5, 0.5)
+        let mut pts: MutSlice<f64> = a.alloc_slice::<f64>(10u64);
+        pts[0u64]=0.0; pts[1u64]=0.0;
+        pts[2u64]=1.0; pts[3u64]=0.0;
+        pts[4u64]=1.0; pts[5u64]=1.0;
+        pts[6u64]=0.0; pts[7u64]=1.0;
+        pts[8u64]=0.5; pts[9u64]=0.5;
+
+        // 1. BLAS-accelerated cdist self-distance check
+        let mut dm: MutSlice<f64> = a.alloc_slice::<f64>(25u64);
+        cdist_f64(5u64, 5u64, 2u64, pts, pts, DIST_EUCLIDEAN, dm);
+        if math::abs_f64(dm[2u64] - 1.4142135623730951) > 1.0e-12 || dm[0u64] > 1.0e-12 { return 1u64; }
+
+        // 2. KDTree nearest neighbor & ball query
+        let kd: KdTree = kdtree_build(a, 5u64, 2u64, pts);
+        let mut q: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        q[0u64]=0.55; q[1u64]=0.48;
+        let mut dist: f64 = 0.0;
+        let nn: u64 = kdtree_query_nn(kd, q, dist);
+        if nn != 4u64 || math::abs_f64(dist - math::hypot_f64(0.05, 0.02)) > 1.0e-12 { return 2u64; }
+        let mut ball: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        let nb: u64 = kdtree_query_ball_point(kd, q, 0.2, ball);
+        if nb != 1u64 || ball[0u64] != 4u64 { return 3u64; }
+
+        // 3. Convex hull of square + center = 4 vertices, area = 1.0; Delaunay = 4 triangles!
+        let mut hull: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        let nh: u64 = convex_hull_2d(5u64, pts, hull);
+        let area: f64 = polygon_area_2d(pts, hull, nh);
+        if nh != 4u64 || math::abs_f64(area - 1.0) > 1.0e-12 { return 4u64; }
+
+        let mut tris: MutSlice<u64> = a.alloc_slice::<u64>(30u64);
+        let nt: u64 = delaunay_2d(5u64, pts, tris);
+        if nt != 4u64 { return 5u64; }
+    }
+    return 0u64;
+}

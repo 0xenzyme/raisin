@@ -3384,6 +3384,56 @@ fn run() -> u64 effect(pure) {
     MutationResult { id: 204, name: "v017_stats_cdf_plus_sf_identity_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
 }
 
+fn m205() -> MutationResult { eval_stdlib_strict_o0_o3(205, "v018_stdlib_optimize_brentq_bfgs_simplex_hungarian_o0_o3", "../../../stdlib/optimize.rsn", "test_optimize_brentq_bfgs_nelder_lm_simplex_hungarian") }
+fn m206() -> MutationResult { eval_stdlib_strict_o0_o3(206, "v018_stdlib_integrate_gk15_romb_rk45_bdf1_o0_o3", "../../../stdlib/integrate.rsn", "test_integrate_gk15_simpson_romb_and_rk45_bdf1") }
+fn m207() -> MutationResult { eval_stdlib_strict_o0_o3(207, "v018_stdlib_interpolate_cubic_pchip_bspline_rbf_o0_o3", "../../../stdlib/interpolate.rsn", "test_interpolate_cubic_pchip_bspline_bilinear_rbf") }
+fn m208() -> MutationResult { eval_stdlib_strict_o0_o3(208, "v018_stdlib_signal_windows_fftconv_butter_hilbert_o0_o3", "../../../stdlib/signal.rsn", "test_signal_windows_fftconv_butter_hilbert_and_peaks") }
+fn m209() -> MutationResult { eval_stdlib_strict_o0_o3(209, "v018_stdlib_spatial_cdist_kdtree_hull_delaunay_o0_o3", "../../../stdlib/spatial.rsn", "test_spatial_cdist_kdtree_hull_and_delaunay") }
+fn m210() -> MutationResult { eval_stdlib_strict_o0_o3(210, "v018_pos_scipy_domains_e2e_pipeline_o0_o3", "../../../tests/v018/pos_v018_scipy_domains.rsn", "test_v018_e2e_all_five_scipy_domains") }
+fn m211() -> MutationResult {
+    // Verify GK15_X (8 f64), GK15_WK (8 f64) & GK15_WG (4 f64) lower into 64B-aligned .rodata
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/integrate.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let cnt8 = m.rodata.iter().filter(|r| r.len() == 8 * 8).count();
+    let has4 = m.rodata.iter().any(|r| r.len() == 4 * 8);
+    MutationResult { id: 211, name: "v018_integrate_gk15_rodata_tables_strict", killed: ps.unproven_ops == 0 && cnt8 >= 2 && has4, detail: format!("unp={} cnt8={} has4={}", ps.unproven_ops, cnt8, has4) }
+}
+fn m212() -> MutationResult {
+    // Verify spatial::cdist_f64 BLAS dgemm Gram fast path matches direct Euclidean to < 1e-12
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m212_cdist_gram;
+import stdlib::spatial;
+import stdlib::math;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(16384u64) {
+        let mut xa: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        let mut xb: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        let mut dm: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        xa[0u64]=1.0; xa[1u64]=2.0; xa[2u64]=3.0;
+        xa[3u64]=-2.0; xa[4u64]=0.5; xa[5u64]=1.0;
+        xb[0u64]=4.0; xb[1u64]=6.0; xb[2u64]=3.0;
+        xb[3u64]=1.0; xb[4u64]=2.0; xb[5u64]=3.0;
+        spatial::cdist_f64(2u64, 2u64, 3u64, xa, xb, spatial::DIST_EUCLIDEAN, dm);
+        if math::abs_f64(dm[0u64] - 5.0) < 1.0e-12 && dm[1u64] < 1.0e-12 { return 0u64; }
+    }
+    return 1u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m212", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 212, name: "v018_spatial_cdist_blas_dgemm_gram_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3589,6 +3639,14 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 202, name: "v017_special_lanczos_bernoulli_rodata_strict", run: m202 },
     RegressionCase { id: 203, name: "v017_stats_rankdata_tie_averaging_strict", run: m203 },
     RegressionCase { id: 204, name: "v017_stats_cdf_plus_sf_identity_strict", run: m204 },
+    RegressionCase { id: 205, name: "v018_stdlib_optimize_brentq_bfgs_simplex_hungarian_o0_o3", run: m205 },
+    RegressionCase { id: 206, name: "v018_stdlib_integrate_gk15_romb_rk45_bdf1_o0_o3", run: m206 },
+    RegressionCase { id: 207, name: "v018_stdlib_interpolate_cubic_pchip_bspline_rbf_o0_o3", run: m207 },
+    RegressionCase { id: 208, name: "v018_stdlib_signal_windows_fftconv_butter_hilbert_o0_o3", run: m208 },
+    RegressionCase { id: 209, name: "v018_stdlib_spatial_cdist_kdtree_hull_delaunay_o0_o3", run: m209 },
+    RegressionCase { id: 210, name: "v018_pos_scipy_domains_e2e_pipeline_o0_o3", run: m210 },
+    RegressionCase { id: 211, name: "v018_integrate_gk15_rodata_tables_strict", run: m211 },
+    RegressionCase { id: 212, name: "v018_spatial_cdist_blas_dgemm_gram_strict", run: m212 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {
