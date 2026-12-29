@@ -204,6 +204,8 @@ pub enum ExprKind {
     FloatLit { value: f64, is_f32: bool },
     BoolLit(bool),
     ByteStrLit(Vec<u8>),
+    /// v0.12 (#39): Constant typed numeric/bool slice literal `[e0, e1, ...]` lowered into 64B-aligned `.rodata`.
+    ArrayLit(Vec<ExprId>),
     Ident(String),
     GenericIdent { name: String, type_args: Vec<TypeExpr> },
     Unary { op: UnaryOp, expr: ExprId },

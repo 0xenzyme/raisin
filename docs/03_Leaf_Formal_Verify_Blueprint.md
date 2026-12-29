@@ -133,3 +133,14 @@ budget_enforcement: empirical
   - est_loc: 1180
   - estimate_basis: incremental delta over VER-012: formal/Specs/V11Soundness.lean & lakefile.toml (~460 LOC) + raisin_verify v0.11 regression twins (>=164) & live pass-mutant cases (>=92) (~580 LOC) + gate VER-013.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-014] Lean 4.29 `v0.12` Complete 4-Prefix BLAS, `.rodata` Numeric Slice Alignment (`#39`), Banded/Packed Indexing, Strided `incx` Bounds & Complex 3M Algebraic Soundness Proofs (`formal/Specs/V12Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V12Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms `{propext, Classical.choice, Quot.sound}` Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) `#39` 64B-Aligned `.rodata` Typed Slice Element Length & Byte-Offset Bounds vs Misaligned/Mutable Counterexample; (2) Upper/Lower Packed Triangular Index Bijectivity (`packed_idx(i,j) < n*(n+1)/2`) & Banded Matrix `(kl + ku + i - j, j)` Bounds; (3) Strided `incx`/`incy` L1 Access Bounds (`(n - 1) * inc < len`) vs Zero-Stride/Overflow Counterexample; (4) Complex 3M Gauss Multiplication Identity (`(a+bi)(c+di) = (ac-bd) + ((a+b)(c+d)-ac-bd)i`) & Conjugate/Hermitian Symmetry; (5) IEEE-754 `BitCast` (`f32<->u32`, `f64<->u64`) Roundtrip & Quake III `0x5f3759df` Bit-Shift Positivity; (6) Blocked L3 `trsm`/`syrk`/`symm` Panel Partition Equivalence; Preserve `formal/coverage_obligations.json` & `VER-007.sh`–`VER-013.sh` Untouched While Extending `raisin-verify` Twins (`>= 172`) & Live Pass Mutants (`>= 98`, `0` Survivors, `100.00/100`)
+  - layer: L31
+  - depends_on: [VER-013, plt#PLT-014]
+  - owned_paths: formal/Specs/V12Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-014.sh
+  - oracle: verify/gates/VER-014.sh
+  - tier: T3
+  - budget: loc<2000
+  - est_loc: 960
+  - estimate_basis: formal/Specs/V12Soundness.lean & lakefile.toml (~420 LOC) + raisin_verify v0.12 regression twins (>=172) & live pass mutants (>=98) (~400 LOC) + VER-014.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

@@ -144,3 +144,15 @@ budget_enforcement: empirical
   - estimate_basis: incremental delta over PLT-012: raisin_core #43/#28/#35 spans/v4f64/Sqrt/CpuCaps/RefEval (~340 LOC) + raisin_prove_opt #32/#48/#46/#23/#26/#27/#29/#30/#31/#33/#34/#35/#36/#40/#41/#42/#44 (~780 LOC) + stdlib/blas.rsn, ndarray.rsn, linalg.rsn, dataframe.rsn, math.rsn, hashmap.rsn (~1,680 LOC) + docs/V011_BLAS_BLUEPRINT.md, 1:1 learn canon, tests/v011/ & PLT-013.sh (~650 LOC)
   - capability: raisin_v011_blas_prover_simd_platform
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-014] Raisin `v0.12` `#39` 64B-Aligned `.rodata` Const Numeric Slices (`Slice<f32|f64|i32|u32|i64|u64|u8|bool>`), Complete C99 `stdlib::math`, `stdlib::complex` (`Complex32`/`Complex64`), Strided `incx`/`incy` + Banded/Packed L2 + Blocked L3 & Complete `C`/`Z` Complex BLAS (`platform/raisin_core/`, `platform/raisin_prove_opt/`, `stdlib/`, `tests/v012/`): Execute Wave-13 Platform & Stdlib per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) Implement `#39` `ExprKind::ArrayLit` parser/mono/loader/const-eval/MIR/RefEval/Prover (`Aligned64` `.rodata` numeric slices + float const folding); (2) Expand `stdlib/math.rsn` to full C99 `libm` (`isnan`/`isinf`/`isfinite`/`copysign`/`signbit`/`ldexp`/`frexp`/`pow`/`log2`/`log10`/`expm1`/`log1p`/`cbrt`/`hypot`/`tan`/`asin`/`acos`/`atan`/`sinh`/`cosh`/`asinh`/`acosh`/`atanh`/`round`/`trunc`/`fmod`/`remainder`/`nextafter` × `f32`/`f64`); (3) Add `stdlib/complex.rsn` (`Complex32`/`Complex64` ops, overflow-safe `abs`, `arg`, `conj`, `exp`, `log`, `sqrt`, `sin`, `cos`); (4) Add `stdlib/blas_ext.rsn` (strided `incx`/`incy` L1 + `rotm`/`rotmg`/`sdsdot`/`dsdot`, full Banded/Packed real L2 `gbmv`/`sbmv`/`tbmv`/`tbsv`/`spmv`/`spr`/`spr2`/`tpmv`/`tpsv` × `S`/`D`, blocked L3 wrappers delegating interior blocks to BLIS `sgemm`/`dgemm`) and `stdlib/blas_complex.rsn` (full Netlib `C`/`Z` L1, L2 Hermitian/General/Banded/Packed, L3 `cgemm`/`zgemm`/`chemm`/`zhemm`/`csymm`/`zsymm`/`cherk`/`zherk`/`cher2k`/`zher2k`/`csyrk`/`zsyrk`/`csyr2k`/`zsyr2k`/`ctrmm`/`ztrmm`/`ctrsm`/`ztrsm` with 3M/BLIS complex blocking) + `tests/v012/` corpus & `PLT-014.sh`
+  - layer: L30
+  - depends_on: [PLT-013]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, stdlib/, tests/v012/, verify/gates/PLT-014.sh
+  - oracle: verify/gates/PLT-014.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 3850
+  - estimate_basis: #39 ArrayLit & typed RodataSlice across raisin_core + prover (~280 LOC) + full C99 stdlib/math.rsn (~520 LOC) + stdlib/complex.rsn (~320 LOC) + stdlib/blas_ext.rsn (~1,150 LOC) + stdlib/blas_complex.rsn (~1,280 LOC) + tests/v012/ & PLT-014.sh (~300 LOC)
+  - capability: raisin_v012_complete_4prefix_blas_libm_rodata_slices
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

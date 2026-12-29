@@ -133,3 +133,14 @@ budget_enforcement: empirical
   - est_loc: 1850
   - estimate_basis: incremental delta over X86-012: asm_x86 v*pd/vcmpps+vmovmskps/sqrtss+sqrtsd/cpuid+xgetbv encoders (~380 LOC) + regalloc.rs YMM/ZMM vector pool & lower_x86 #47 fix, register-resident Simd ops, f64 SIMD, #37 AVX2 cmp, CpuCaps dispatch & line-table capture (~840 LOC) + elf64.rs/main.rs --cpu dispatch stub & --debug-info DWARF v4 .debug_line writer (~380 LOC) + disasm_oracle tests & gate X86-013.sh (~250 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-014] Raisin `v0.12` x86-64 Backend — 64B-Aligned `.rodata` Numeric Slices (`#39` `ET_EXEC` & `ET_REL`), Complex `vfmaddsub231ps`/`pd` & `rsqrtss` Encoders, and 4-Prefix BLAS Cross-Compile Verification (`targets/x86_backend/raisin_x86/`): Execute Wave-13 x86-64 Backend per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) Align every `.rodata` entry and `.rodata` ELF64 section (`ET_EXEC` & `ET_REL`) to 64 bytes so `#39` `const T: Slice<f32|f64|...>` supports aligned AVX-512/AVX2 vector loads directly from `.rodata` with zero runtime init; (2) Add VEX/EVEX `vfmaddsub231ps`/`vfmaddsub231pd` (complex FMA) and `rsqrtss` hardware encoders in `asm_x86.rs` + `disasm_oracle.rs` tests verifying `#39` `.rodata` alignment, complex BLAS, and 4-mode (`scalar`/`avx2`/`avx512`/`dispatch`) cross-compilation + `X86-014.sh`
+  - layer: L31
+  - depends_on: [X86-013, plt#PLT-014]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-014.sh
+  - oracle: verify/gates/X86-014.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 520
+  - estimate_basis: 64B rodata alignment in lower_x86.rs & elf64.rs (~40 LOC) + vfmaddsub231ps/pd & rsqrtss encoders in asm_x86.rs (~120 LOC) + disasm_oracle tests (~220 LOC) + X86-014.sh (~140 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

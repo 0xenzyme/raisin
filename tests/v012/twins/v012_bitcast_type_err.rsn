@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_CALL_ARG_TYPE")
+module tests::v012::twins::v012_bitcast_type_err;
+
+fn bad_bits(x: f64) -> u32 effect(pure) {
+    return bit::f32_to_bits(x);
+}

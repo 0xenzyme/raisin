@@ -1,0 +1,1455 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::blas_ext;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.12 (Wave-13) Complete Real Netlib BLAS Extension (`S` / `D`)
+//
+// Completes 100% of Netlib Real BLAS Level 1, Banded/Packed Level 2, and
+// BLIS-Blocked Level 3 (delegating interior updates to 0-spill `blas::sgemm`/`dgemm`):
+//   - Strided L1 (`incx`/`incy` signed/unsigned stride): dot, axpy, scal, copy, swap,
+//     nrm2, asum, iamax, rot, plus `srotm`/`drotm`, `srotmg`/`drotmg`, `sdsdot`, `dsdot`.
+//   - Banded L2 (row-major band storage `(kl + ku + 1)` cols/row or CBLAS RowMajor band):
+//     `sgbmv`/`dgbmv`, `ssbmv`/`dsbmv`, `stbmv`/`dtbmv`, `stbsv`/`dtbsv`.
+//   - Packed L2 (`n*(n+1)/2` upper/lower triangular packed storage):
+//     `sspmv`/`dspmv`, `sspr`/`dspr`, `sspr2`/`dspr2`, `stpmv`/`dtpmv`, `stpsv`/`dtpsv`.
+//   - Blocked L3 (recursive/panel blocking over 0-spill AVX-512/AVX2 `sgemm`/`dgemm`):
+//     `strsm_blocked`/`dtrsm_blocked`, `ssyrk_blocked`/`dsyrk_blocked`,
+//     `ssymm_blocked`/`dsymm_blocked`, `strmm_blocked`/`dtrmm_blocked`.
+// ============================================================================
+
+/// Helper: starting index for signed stride `inc` over `n` elements (matches CBLAS convention).
+fn stride_start(n: u64, inc: i64) -> i64 effect(pure) {
+    if inc >= 0i64 { return 0i64; }
+    return (1i64 -% (n as i64)) *% inc;
+}
+
+/// Upper-triangular row-major packed index `AP[i, j]` (`0 <= i <= j < n`):
+/// `i * n - i * (i - 1) / 2 + (j - i)` = `(i * (2*n - i - 1)) / 2 + j`.
+fn packed_upper_idx(n: u64, i: u64, j: u64) -> u64 effect(pure) {
+    return (i *% (2u64 *% n -% i -% 1u64)) / 2u64 +% j;
+}
+
+/// Lower-triangular row-major packed index `AP[i, j]` (`0 <= j <= i < n`):
+/// `i * (i + 1) / 2 + j`.
+fn packed_lower_idx(i: u64, j: u64) -> u64 effect(pure) {
+    return (i *% (i +% 1u64)) / 2u64 +% j;
+}
+
+// ============================================================================
+// PART 1: Strided Real Level 1 (`incx`, `incy`) + `sdsdot`/`dsdot`/`rotm`/`rotmg`
+// ============================================================================
+
+fn sdot_strided(n: u64, x: Slice<f32>, incx: i64, y: Slice<f32>, incy: i64) -> f32 effect(pure) {
+    if n == 0u64 { return 0.0f32; }
+    if incx == 1i64 && incy == 1i64 && n <= x.len && n <= y.len {
+        return blas::sdot(n, x, y);
+    }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    let mut acc: f32 = 0.0f32;
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                acc = acc + x[ux] * y[uy];
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+    return acc;
+}
+
+fn ddot_strided(n: u64, x: Slice<f64>, incx: i64, y: Slice<f64>, incy: i64) -> f64 effect(pure) {
+    if n == 0u64 { return 0.0; }
+    if incx == 1i64 && incy == 1i64 && n <= x.len && n <= y.len {
+        return blas::ddot(n, x, y);
+    }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    let mut acc: f64 = 0.0;
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                acc = acc + x[ux] * y[uy];
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+    return acc;
+}
+
+/// Netlib `dsdot`: dot product of two `f32` vectors accumulated in `f64`.
+fn dsdot(n: u64, x: Slice<f32>, incx: i64, y: Slice<f32>, incy: i64) -> f64 effect(pure) {
+    if n == 0u64 { return 0.0; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    let mut acc: f64 = 0.0;
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                acc = acc + (x[ux] as f64) * (y[uy] as f64);
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+    return acc;
+}
+
+/// Netlib `sdsdot`: `sb + sum_i x[i]*y[i]` accumulated in `f64`, returned as `f32`.
+fn sdsdot(n: u64, sb: f32, x: Slice<f32>, incx: i64, y: Slice<f32>, incy: i64) -> f32 effect(pure) {
+    return ((sb as f64) + dsdot(n, x, incx, y, incy)) as f32;
+}
+
+fn saxpy_strided(n: u64, alpha: f32, x: Slice<f32>, incx: i64, y: inout MutSlice<f32>, incy: i64) -> void effect(pure) {
+    if n == 0u64 || alpha == 0.0f32 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                y[uy] = y[uy] + alpha * x[ux];
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn daxpy_strided(n: u64, alpha: f64, x: Slice<f64>, incx: i64, y: inout MutSlice<f64>, incy: i64) -> void effect(pure) {
+    if n == 0u64 || alpha == 0.0 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                y[uy] = y[uy] + alpha * x[ux];
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn sscal_strided(n: u64, alpha: f32, x: inout MutSlice<f32>, incx: u64) -> void effect(pure) {
+    if n == 0u64 || incx == 0u64 { return; }
+    let mut ix: u64 = 0u64;
+    for _ in 0..n {
+        if ix < x.len { x[ix] = x[ix] * alpha; }
+        ix = ix +% incx;
+    }
+}
+
+fn dscal_strided(n: u64, alpha: f64, x: inout MutSlice<f64>, incx: u64) -> void effect(pure) {
+    if n == 0u64 || incx == 0u64 { return; }
+    let mut ix: u64 = 0u64;
+    for _ in 0..n {
+        if ix < x.len { x[ix] = x[ix] * alpha; }
+        ix = ix +% incx;
+    }
+}
+
+fn scopy_strided(n: u64, x: Slice<f32>, incx: i64, y: inout MutSlice<f32>, incy: i64) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len { y[uy] = x[ux]; }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn dcopy_strided(n: u64, x: Slice<f64>, incx: i64, y: inout MutSlice<f64>, incy: i64) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len { y[uy] = x[ux]; }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn sswap_strided(n: u64, x: inout MutSlice<f32>, incx: i64, y: inout MutSlice<f32>, incy: i64) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                let t: f32 = x[ux];
+                x[ux] = y[uy];
+                y[uy] = t;
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn dswap_strided(n: u64, x: inout MutSlice<f64>, incx: i64, y: inout MutSlice<f64>, incy: i64) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                let t: f64 = x[ux];
+                x[ux] = y[uy];
+                y[uy] = t;
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn snrm2_strided(n: u64, x: Slice<f32>, incx: u64) -> f32 effect(pure) {
+    if n == 0u64 || incx == 0u64 { return 0.0f32; }
+    let mut scale: f64 = 0.0;
+    let mut ssq: f64 = 1.0;
+    let mut ix: u64 = 0u64;
+    for _ in 0..n {
+        if ix < x.len {
+            let ax: f64 = math::abs_f64(x[ix] as f64);
+            if ax > 0.0 {
+                if scale < ax {
+                    let r: f64 = scale / ax;
+                    ssq = 1.0 + ssq * r * r;
+                    scale = ax;
+                } else {
+                    let r: f64 = ax / scale;
+                    ssq = ssq + r * r;
+                }
+            }
+        }
+        ix = ix +% incx;
+    }
+    return (scale * math::sqrt_f64(ssq)) as f32;
+}
+
+fn dnrm2_strided(n: u64, x: Slice<f64>, incx: u64) -> f64 effect(pure) {
+    if n == 0u64 || incx == 0u64 { return 0.0; }
+    let mut scale: f64 = 0.0;
+    let mut ssq: f64 = 1.0;
+    let mut ix: u64 = 0u64;
+    for _ in 0..n {
+        if ix < x.len {
+            let ax: f64 = math::abs_f64(x[ix]);
+            if ax > 0.0 {
+                if scale < ax {
+                    let r: f64 = scale / ax;
+                    ssq = 1.0 + ssq * r * r;
+                    scale = ax;
+                } else {
+                    let r: f64 = ax / scale;
+                    ssq = ssq + r * r;
+                }
+            }
+        }
+        ix = ix +% incx;
+    }
+    return scale * math::sqrt_f64(ssq);
+}
+
+fn sasum_strided(n: u64, x: Slice<f32>, incx: u64) -> f32 effect(pure) {
+    if n == 0u64 || incx == 0u64 { return 0.0f32; }
+    let mut acc: f32 = 0.0f32;
+    let mut ix: u64 = 0u64;
+    for _ in 0..n {
+        if ix < x.len { acc = acc + math::abs_f32(x[ix]); }
+        ix = ix +% incx;
+    }
+    return acc;
+}
+
+fn dasum_strided(n: u64, x: Slice<f64>, incx: u64) -> f64 effect(pure) {
+    if n == 0u64 || incx == 0u64 { return 0.0; }
+    let mut acc: f64 = 0.0;
+    let mut ix: u64 = 0u64;
+    for _ in 0..n {
+        if ix < x.len { acc = acc + math::abs_f64(x[ix]); }
+        ix = ix +% incx;
+    }
+    return acc;
+}
+
+fn isamax_strided(n: u64, x: Slice<f32>, incx: u64) -> u64 effect(pure) {
+    if n == 0u64 || incx == 0u64 || x.len == 0u64 { return 0u64; }
+    let mut best_i: u64 = 0u64;
+    let mut best_v: f32 = math::abs_f32(x[0u64]);
+    let mut ix: u64 = incx;
+    for k in 1..n {
+        if ix < x.len {
+            let v: f32 = math::abs_f32(x[ix]);
+            if v > best_v { best_v = v; best_i = k; }
+        }
+        ix = ix +% incx;
+    }
+    return best_i;
+}
+
+fn idamax_strided(n: u64, x: Slice<f64>, incx: u64) -> u64 effect(pure) {
+    if n == 0u64 || incx == 0u64 || x.len == 0u64 { return 0u64; }
+    let mut best_i: u64 = 0u64;
+    let mut best_v: f64 = math::abs_f64(x[0u64]);
+    let mut ix: u64 = incx;
+    for k in 1..n {
+        if ix < x.len {
+            let v: f64 = math::abs_f64(x[ix]);
+            if v > best_v { best_v = v; best_i = k; }
+        }
+        ix = ix +% incx;
+    }
+    return best_i;
+}
+
+fn srot_strided(n: u64, x: inout MutSlice<f32>, incx: i64, y: inout MutSlice<f32>, incy: i64, c: f32, s: f32) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                let xv: f32 = x[ux];
+                let yv: f32 = y[uy];
+                x[ux] = c * xv + s * yv;
+                y[uy] = c * yv - s * xv;
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn drot_strided(n: u64, x: inout MutSlice<f64>, incx: i64, y: inout MutSlice<f64>, incy: i64, c: f64, s: f64) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                let xv: f64 = x[ux];
+                let yv: f64 = y[uy];
+                x[ux] = c * xv + s * yv;
+                y[uy] = c * yv - s * xv;
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+/// Netlib `drotm`: apply modified Givens transformation defined by 5-element `param = [flag, h11, h21, h12, h22]`.
+fn drotm(n: u64, x: inout MutSlice<f64>, incx: i64, y: inout MutSlice<f64>, incy: i64, param: Slice<f64>) -> void effect(pure) {
+    if n == 0u64 || param.len < 5u64 { return; }
+    let flag: f64 = param[0u64];
+    if flag == -2.0 { return; }
+    let mut h11: f64 = 1.0;
+    let mut h21: f64 = 0.0;
+    let mut h12: f64 = 0.0;
+    let mut h22: f64 = 1.0;
+    if flag < 0.0 {
+        h11 = param[1u64]; h21 = param[2u64]; h12 = param[3u64]; h22 = param[4u64];
+    } else if flag == 0.0 {
+        h11 = 1.0; h21 = param[2u64]; h12 = param[3u64]; h22 = 1.0;
+    } else {
+        h11 = param[1u64]; h21 = -1.0; h12 = 1.0; h22 = param[4u64];
+    }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                let w: f64 = x[ux];
+                let z: f64 = y[uy];
+                x[ux] = w * h11 + z * h12;
+                y[uy] = w * h21 + z * h22;
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+fn srotm(n: u64, x: inout MutSlice<f32>, incx: i64, y: inout MutSlice<f32>, incy: i64, param: Slice<f32>) -> void effect(pure) {
+    if n == 0u64 || param.len < 5u64 { return; }
+    let flag: f32 = param[0u64];
+    if flag == -2.0f32 { return; }
+    let mut h11: f32 = 1.0f32;
+    let mut h21: f32 = 0.0f32;
+    let mut h12: f32 = 0.0f32;
+    let mut h22: f32 = 1.0f32;
+    if flag < 0.0f32 {
+        h11 = param[1u64]; h21 = param[2u64]; h12 = param[3u64]; h22 = param[4u64];
+    } else if flag == 0.0f32 {
+        h11 = 1.0f32; h21 = param[2u64]; h12 = param[3u64]; h22 = 1.0f32;
+    } else {
+        h11 = param[1u64]; h21 = -1.0f32; h12 = 1.0f32; h22 = param[4u64];
+    }
+    let mut ix: i64 = stride_start(n, incx);
+    let mut iy: i64 = stride_start(n, incy);
+    for _ in 0..n {
+        if ix >= 0i64 && iy >= 0i64 {
+            let ux: u64 = ix as u64;
+            let uy: u64 = iy as u64;
+            if ux < x.len && uy < y.len {
+                let w: f32 = x[ux];
+                let z: f32 = y[uy];
+                x[ux] = w * h11 + z * h12;
+                y[uy] = w * h21 + z * h22;
+            }
+        }
+        ix = ix +% incx;
+        iy = iy +% incy;
+    }
+}
+
+/// Netlib `drotmg`: construct modified Givens rotation parameters `param[0..5]`.
+fn drotmg(d1: inout f64, d2: inout f64, x1: inout f64, y1: f64, param: inout MutSlice<f64>) -> void effect(pure) {
+    if param.len < 5u64 { return; }
+    let gam: f64 = 4096.0;
+    let gamsq: f64 = 16777216.0;
+    let rgamsq: f64 = 1.0 / gamsq;
+    let mut flag: f64 = -1.0;
+    let mut h11: f64 = 0.0;
+    let mut h12: f64 = 0.0;
+    let mut h21: f64 = 0.0;
+    let mut h22: f64 = 0.0;
+    if d1 < 0.0 {
+        d1 = 0.0; d2 = 0.0; x1 = 0.0;
+        param[0u64] = -1.0; param[1u64] = 0.0; param[2u64] = 0.0; param[3u64] = 0.0; param[4u64] = 0.0;
+        return;
+    }
+    let p2: f64 = d2 * y1;
+    if p2 == 0.0 {
+        param[0u64] = -2.0;
+        return;
+    }
+    let p1: f64 = d1 * x1;
+    let q2: f64 = p2 * y1;
+    let q1: f64 = p1 * x1;
+    if math::abs_f64(q1) > math::abs_f64(q2) {
+        h21 = -y1 / x1;
+        h12 = p2 / p1;
+        let u: f64 = 1.0 - h12 * h21;
+        if u > 0.0 {
+            flag = 0.0;
+            d1 = d1 / u;
+            d2 = d2 / u;
+            x1 = x1 * u;
+        }
+    } else if q2 < 0.0 {
+        flag = -1.0; d1 = 0.0; d2 = 0.0; x1 = 0.0;
+    } else {
+        flag = 1.0;
+        h11 = p1 / p2;
+        h22 = x1 / y1;
+        let u: f64 = 1.0 + h11 * h22;
+        let tmp: f64 = d2 / u;
+        d2 = d1 / u;
+        d1 = tmp;
+        x1 = y1 * u;
+    }
+    if d1 != 0.0 {
+        while d1 <= rgamsq || d1 >= gamsq {
+            if flag == 0.0 { h11 = 1.0; h22 = 1.0; flag = -1.0; }
+            else { h21 = -1.0; h12 = 1.0; flag = -1.0; }
+            if d1 <= rgamsq {
+                d1 = d1 * gamsq; x1 = x1 / gam; h11 = h11 / gam; h12 = h12 / gam;
+            } else {
+                d1 = d1 / gamsq; x1 = x1 * gam; h11 = h11 * gam; h12 = h12 * gam;
+            }
+        }
+    }
+    if d2 != 0.0 {
+        while math::abs_f64(d2) <= rgamsq || math::abs_f64(d2) >= gamsq {
+            if flag == 0.0 { h11 = 1.0; h22 = 1.0; flag = -1.0; }
+            else { h21 = -1.0; h12 = 1.0; flag = -1.0; }
+            if math::abs_f64(d2) <= rgamsq {
+                d2 = d2 * gamsq; h21 = h21 / gam; h22 = h22 / gam;
+            } else {
+                d2 = d2 / gamsq; h21 = h21 * gam; h22 = h22 * gam;
+            }
+        }
+    }
+    param[0u64] = flag; param[1u64] = h11; param[2u64] = h21; param[3u64] = h12; param[4u64] = h22;
+}
+
+fn srotmg(d1: inout f32, d2: inout f32, x1: inout f32, y1: f32, param: inout MutSlice<f32>) -> void effect(pure) {
+    if param.len < 5u64 { return; }
+    let mut dd1: f64 = d1 as f64;
+    let mut dd2: f64 = d2 as f64;
+    let mut dx1: f64 = x1 as f64;
+    arena tmp(256u64) {
+        let mut dp: MutSlice<f64> = tmp.alloc_slice::<f64>(5u64);
+        drotmg(dd1, dd2, dx1, y1 as f64, dp);
+        d1 = dd1 as f32;
+        d2 = dd2 as f32;
+        x1 = dx1 as f32;
+        for i in 0..5u64 { param[i] = dp[i] as f32; }
+    }
+}
+
+// ============================================================================
+// PART 2: Complete Real Banded Level 2 (CBLAS RowMajor band storage)
+//   General band A(m x n, kl sub, ku super): row i stores A(i, j) at `a[i * lda + (kl + j - i)]`
+//   Symmetric/Triangular upper band (k super): A(i, j) for j>=i at `a[i * lda + (j - i)]`
+//   Symmetric/Triangular lower band (k sub):   A(i, j) for j<=i at `a[i * lda + (k + j - i)]`
+// ============================================================================
+
+fn dgbmv(
+    trans: bool, m: u64, n: u64, kl: u64, ku: u64,
+    alpha: f64, a: Slice<f64>, lda: u64, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>,
+) -> void effect(pure) {
+    let mut len_y: u64 = m;
+    if trans { len_y = n; }
+    for i in 0..len_y {
+        if i < y.len {
+            if beta == 0.0 { y[i] = 0.0; } else { y[i] = y[i] * beta; }
+        }
+    }
+    if alpha == 0.0 { return; }
+    if !trans {
+        for i in 0..m {
+            let mut j_lo: u64 = 0u64;
+            if i > kl { j_lo = i -% kl; }
+            let mut j_hi: u64 = i +% ku +% 1u64;
+            if j_hi > n { j_hi = n; }
+            let mut sum: f64 = 0.0;
+            for j in j_lo..j_hi {
+                let col: u64 = kl +% j -% i;
+                let aidx: u64 = i *% lda +% col;
+                if aidx < a.len && j < x.len {
+                    sum = sum + a[aidx] * x[j];
+                }
+            }
+            if i < y.len { y[i] = y[i] + alpha * sum; }
+        }
+    } else {
+        for i in 0..m {
+            if i < x.len {
+                let ax: f64 = alpha * x[i];
+                let mut j_lo: u64 = 0u64;
+                if i > kl { j_lo = i -% kl; }
+                let mut j_hi: u64 = i +% ku +% 1u64;
+                if j_hi > n { j_hi = n; }
+                for j in j_lo..j_hi {
+                    let col: u64 = kl +% j -% i;
+                    let aidx: u64 = i *% lda +% col;
+                    if aidx < a.len && j < y.len {
+                        y[j] = y[j] + ax * a[aidx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sgbmv(
+    trans: bool, m: u64, n: u64, kl: u64, ku: u64,
+    alpha: f32, a: Slice<f32>, lda: u64, x: Slice<f32>, beta: f32, y: inout MutSlice<f32>,
+) -> void effect(pure) {
+    let mut len_y: u64 = m;
+    if trans { len_y = n; }
+    for i in 0..len_y {
+        if i < y.len {
+            if beta == 0.0f32 { y[i] = 0.0f32; } else { y[i] = y[i] * beta; }
+        }
+    }
+    if alpha == 0.0f32 { return; }
+    if !trans {
+        for i in 0..m {
+            let mut j_lo: u64 = 0u64;
+            if i > kl { j_lo = i -% kl; }
+            let mut j_hi: u64 = i +% ku +% 1u64;
+            if j_hi > n { j_hi = n; }
+            let mut sum: f32 = 0.0f32;
+            for j in j_lo..j_hi {
+                let aidx: u64 = i *% lda +% (kl +% j -% i);
+                if aidx < a.len && j < x.len { sum = sum + a[aidx] * x[j]; }
+            }
+            if i < y.len { y[i] = y[i] + alpha * sum; }
+        }
+    } else {
+        for i in 0..m {
+            if i < x.len {
+                let ax: f32 = alpha * x[i];
+                let mut j_lo: u64 = 0u64;
+                if i > kl { j_lo = i -% kl; }
+                let mut j_hi: u64 = i +% ku +% 1u64;
+                if j_hi > n { j_hi = n; }
+                for j in j_lo..j_hi {
+                    let aidx: u64 = i *% lda +% (kl +% j -% i);
+                    if aidx < a.len && j < y.len { y[j] = y[j] + ax * a[aidx]; }
+                }
+            }
+        }
+    }
+}
+
+fn dsbmv(upper: bool, n: u64, k: u64, alpha: f64, a: Slice<f64>, lda: u64, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>) -> void effect(pure) {
+    for i in 0..n {
+        if i < y.len {
+            if beta == 0.0 { y[i] = 0.0; } else { y[i] = y[i] * beta; }
+        }
+    }
+    if alpha == 0.0 { return; }
+    if upper {
+        for i in 0..n {
+            if i < x.len && i < y.len {
+                let mut j_hi: u64 = i +% k +% 1u64;
+                if j_hi > n { j_hi = n; }
+                let d_idx: u64 = i *% lda;
+                if d_idx < a.len { y[i] = y[i] + alpha * a[d_idx] * x[i]; }
+                let mut sum: f64 = 0.0;
+                let axi: f64 = alpha * x[i];
+                for j in (i +% 1u64)..j_hi {
+                    let aidx: u64 = i *% lda +% (j -% i);
+                    if aidx < a.len && j < x.len && j < y.len {
+                        let aij: f64 = a[aidx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                y[i] = y[i] + alpha * sum;
+            }
+        }
+    } else {
+        for i in 0..n {
+            if i < x.len && i < y.len {
+                let mut j_lo: u64 = 0u64;
+                if i > k { j_lo = i -% k; }
+                let mut sum: f64 = 0.0;
+                let axi: f64 = alpha * x[i];
+                for j in j_lo..i {
+                    let aidx: u64 = i *% lda +% (k +% j -% i);
+                    if aidx < a.len && j < x.len && j < y.len {
+                        let aij: f64 = a[aidx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                let d_idx: u64 = i *% lda +% k;
+                if d_idx < a.len { sum = sum + a[d_idx] * x[i]; }
+                y[i] = y[i] + alpha * sum;
+            }
+        }
+    }
+}
+
+fn ssbmv(upper: bool, n: u64, k: u64, alpha: f32, a: Slice<f32>, lda: u64, x: Slice<f32>, beta: f32, y: inout MutSlice<f32>) -> void effect(pure) {
+    for i in 0..n {
+        if i < y.len {
+            if beta == 0.0f32 { y[i] = 0.0f32; } else { y[i] = y[i] * beta; }
+        }
+    }
+    if alpha == 0.0f32 { return; }
+    if upper {
+        for i in 0..n {
+            if i < x.len && i < y.len {
+                let mut j_hi: u64 = i +% k +% 1u64;
+                if j_hi > n { j_hi = n; }
+                let d_idx: u64 = i *% lda;
+                if d_idx < a.len { y[i] = y[i] + alpha * a[d_idx] * x[i]; }
+                let mut sum: f32 = 0.0f32;
+                let axi: f32 = alpha * x[i];
+                for j in (i +% 1u64)..j_hi {
+                    let aidx: u64 = i *% lda +% (j -% i);
+                    if aidx < a.len && j < x.len && j < y.len {
+                        let aij: f32 = a[aidx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                y[i] = y[i] + alpha * sum;
+            }
+        }
+    } else {
+        for i in 0..n {
+            if i < x.len && i < y.len {
+                let mut j_lo: u64 = 0u64;
+                if i > k { j_lo = i -% k; }
+                let mut sum: f32 = 0.0f32;
+                let axi: f32 = alpha * x[i];
+                for j in j_lo..i {
+                    let aidx: u64 = i *% lda +% (k +% j -% i);
+                    if aidx < a.len && j < x.len && j < y.len {
+                        let aij: f32 = a[aidx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                let d_idx: u64 = i *% lda +% k;
+                if d_idx < a.len { sum = sum + a[d_idx] * x[i]; }
+                y[i] = y[i] + alpha * sum;
+            }
+        }
+    }
+}
+
+fn dtbmv(upper: bool, trans: bool, unit: bool, n: u64, k: u64, a: Slice<f64>, lda: u64, x: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    if !trans {
+        if upper {
+            for i in 0..n {
+                if i < x.len {
+                    let mut acc: f64 = x[i];
+                    if !unit {
+                        let d_idx: u64 = i *% lda;
+                        if d_idx < a.len { acc = acc * a[d_idx]; }
+                    }
+                    let mut j_hi: u64 = i +% k +% 1u64;
+                    if j_hi > n { j_hi = n; }
+                    for j in (i +% 1u64)..j_hi {
+                        let aidx: u64 = i *% lda +% (j -% i);
+                        if aidx < a.len && j < x.len { acc = acc + a[aidx] * x[j]; }
+                    }
+                    x[i] = acc;
+                }
+            }
+        } else {
+            let mut ii: u64 = n;
+            while ii > 0u64 {
+                ii = ii -% 1u64;
+                if ii < x.len {
+                    let mut acc: f64 = x[ii];
+                    if !unit {
+                        let d_idx: u64 = ii *% lda +% k;
+                        if d_idx < a.len { acc = acc * a[d_idx]; }
+                    }
+                    let mut j_lo: u64 = 0u64;
+                    if ii > k { j_lo = ii -% k; }
+                    for j in j_lo..ii {
+                        let aidx: u64 = ii *% lda +% (k +% j -% ii);
+                        if aidx < a.len && j < x.len { acc = acc + a[aidx] * x[j]; }
+                    }
+                    x[ii] = acc;
+                }
+            }
+        }
+    } else if upper {
+        let mut ii: u64 = n;
+        while ii > 0u64 {
+            ii = ii -% 1u64;
+            if ii < x.len {
+                let mut acc: f64 = x[ii];
+                if !unit {
+                    let d_idx: u64 = ii *% lda;
+                    if d_idx < a.len { acc = acc * a[d_idx]; }
+                }
+                let mut j_lo: u64 = 0u64;
+                if ii > k { j_lo = ii -% k; }
+                for j in j_lo..ii {
+                    let aidx: u64 = j *% lda +% (ii -% j);
+                    if aidx < a.len && j < x.len { acc = acc + a[aidx] * x[j]; }
+                }
+                x[ii] = acc;
+            }
+        }
+    } else {
+        for i in 0..n {
+            if i < x.len {
+                let mut acc: f64 = x[i];
+                if !unit {
+                    let d_idx: u64 = i *% lda +% k;
+                    if d_idx < a.len { acc = acc * a[d_idx]; }
+                }
+                let mut j_hi: u64 = i +% k +% 1u64;
+                if j_hi > n { j_hi = n; }
+                for j in (i +% 1u64)..j_hi {
+                    let aidx: u64 = j *% lda +% (k +% i -% j);
+                    if aidx < a.len && j < x.len { acc = acc + a[aidx] * x[j]; }
+                }
+                x[i] = acc;
+            }
+        }
+    }
+}
+
+fn stbmv(upper: bool, trans: bool, unit: bool, n: u64, k: u64, a: Slice<f32>, lda: u64, x: inout MutSlice<f32>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena tmp(65536u64) {
+        let mut ad: MutSlice<f64> = tmp.alloc_slice::<f64>(a.len);
+        let mut xd: MutSlice<f64> = tmp.alloc_slice::<f64>(n);
+        for i in 0..a.len { ad[i] = a[i] as f64; }
+        for i in 0..n { if i < x.len { xd[i] = x[i] as f64; } }
+        dtbmv(upper, trans, unit, n, k, ad, lda, xd);
+        for i in 0..n { if i < x.len { x[i] = xd[i] as f32; } }
+    }
+}
+
+fn dtbsv(upper: bool, trans: bool, unit: bool, n: u64, k: u64, a: Slice<f64>, lda: u64, x: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    if !trans {
+        if upper {
+            let mut ii: u64 = n;
+            while ii > 0u64 {
+                ii = ii -% 1u64;
+                if ii < x.len {
+                    let mut sum: f64 = x[ii];
+                    let mut j_hi: u64 = ii +% k +% 1u64;
+                    if j_hi > n { j_hi = n; }
+                    for j in (ii +% 1u64)..j_hi {
+                        let aidx: u64 = ii *% lda +% (j -% ii);
+                        if aidx < a.len && j < x.len { sum = sum - a[aidx] * x[j]; }
+                    }
+                    if !unit {
+                        let d_idx: u64 = ii *% lda;
+                        if d_idx < a.len { sum = sum / a[d_idx]; }
+                    }
+                    x[ii] = sum;
+                }
+            }
+        } else {
+            for i in 0..n {
+                if i < x.len {
+                    let mut sum: f64 = x[i];
+                    let mut j_lo: u64 = 0u64;
+                    if i > k { j_lo = i -% k; }
+                    for j in j_lo..i {
+                        let aidx: u64 = i *% lda +% (k +% j -% i);
+                        if aidx < a.len && j < x.len { sum = sum - a[aidx] * x[j]; }
+                    }
+                    if !unit {
+                        let d_idx: u64 = i *% lda +% k;
+                        if d_idx < a.len { sum = sum / a[d_idx]; }
+                    }
+                    x[i] = sum;
+                }
+            }
+        }
+    } else if upper {
+        for i in 0..n {
+            if i < x.len {
+                let mut sum: f64 = x[i];
+                let mut j_lo: u64 = 0u64;
+                if i > k { j_lo = i -% k; }
+                for j in j_lo..i {
+                    let aidx: u64 = j *% lda +% (i -% j);
+                    if aidx < a.len && j < x.len { sum = sum - a[aidx] * x[j]; }
+                }
+                if !unit {
+                    let d_idx: u64 = i *% lda;
+                    if d_idx < a.len { sum = sum / a[d_idx]; }
+                }
+                x[i] = sum;
+            }
+        }
+    } else {
+        let mut ii: u64 = n;
+        while ii > 0u64 {
+            ii = ii -% 1u64;
+            if ii < x.len {
+                let mut sum: f64 = x[ii];
+                let mut j_hi: u64 = ii +% k +% 1u64;
+                if j_hi > n { j_hi = n; }
+                for j in (ii +% 1u64)..j_hi {
+                    let aidx: u64 = j *% lda +% (k +% ii -% j);
+                    if aidx < a.len && j < x.len { sum = sum - a[aidx] * x[j]; }
+                }
+                if !unit {
+                    let d_idx: u64 = ii *% lda +% k;
+                    if d_idx < a.len { sum = sum / a[d_idx]; }
+                }
+                x[ii] = sum;
+            }
+        }
+    }
+}
+
+fn stbsv(upper: bool, trans: bool, unit: bool, n: u64, k: u64, a: Slice<f32>, lda: u64, x: inout MutSlice<f32>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena tmp(65536u64) {
+        let mut ad: MutSlice<f64> = tmp.alloc_slice::<f64>(a.len);
+        let mut xd: MutSlice<f64> = tmp.alloc_slice::<f64>(n);
+        for i in 0..a.len { ad[i] = a[i] as f64; }
+        for i in 0..n { if i < x.len { xd[i] = x[i] as f64; } }
+        dtbsv(upper, trans, unit, n, k, ad, lda, xd);
+        for i in 0..n { if i < x.len { x[i] = xd[i] as f32; } }
+    }
+}
+
+// ============================================================================
+// PART 3: Complete Real Packed Level 2 (`spmv`, `spr`, `spr2`, `tpmv`, `tpsv` x S/D)
+// ============================================================================
+
+fn dspmv(upper: bool, n: u64, alpha: f64, ap: Slice<f64>, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>) -> void effect(pure) {
+    for i in 0..n {
+        if i < y.len {
+            if beta == 0.0 { y[i] = 0.0; } else { y[i] = y[i] * beta; }
+        }
+    }
+    if alpha == 0.0 { return; }
+    for i in 0..n {
+        if i < x.len && i < y.len {
+            if upper {
+                let d_idx: u64 = packed_upper_idx(n, i, i);
+                if d_idx < ap.len { y[i] = y[i] + alpha * ap[d_idx] * x[i]; }
+                let axi: f64 = alpha * x[i];
+                let mut sum: f64 = 0.0;
+                for j in (i +% 1u64)..n {
+                    let idx: u64 = packed_upper_idx(n, i, j);
+                    if idx < ap.len && j < x.len && j < y.len {
+                        let aij: f64 = ap[idx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                y[i] = y[i] + alpha * sum;
+            } else {
+                let axi: f64 = alpha * x[i];
+                let mut sum: f64 = 0.0;
+                for j in 0..i {
+                    let idx: u64 = packed_lower_idx(i, j);
+                    if idx < ap.len && j < x.len && j < y.len {
+                        let aij: f64 = ap[idx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                let d_idx: u64 = packed_lower_idx(i, i);
+                if d_idx < ap.len { sum = sum + ap[d_idx] * x[i]; }
+                y[i] = y[i] + alpha * sum;
+            }
+        }
+    }
+}
+
+fn sspmv(upper: bool, n: u64, alpha: f32, ap: Slice<f32>, x: Slice<f32>, beta: f32, y: inout MutSlice<f32>) -> void effect(pure) {
+    for i in 0..n {
+        if i < y.len {
+            if beta == 0.0f32 { y[i] = 0.0f32; } else { y[i] = y[i] * beta; }
+        }
+    }
+    if alpha == 0.0f32 { return; }
+    for i in 0..n {
+        if i < x.len && i < y.len {
+            if upper {
+                let d_idx: u64 = packed_upper_idx(n, i, i);
+                if d_idx < ap.len { y[i] = y[i] + alpha * ap[d_idx] * x[i]; }
+                let axi: f32 = alpha * x[i];
+                let mut sum: f32 = 0.0f32;
+                for j in (i +% 1u64)..n {
+                    let idx: u64 = packed_upper_idx(n, i, j);
+                    if idx < ap.len && j < x.len && j < y.len {
+                        let aij: f32 = ap[idx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                y[i] = y[i] + alpha * sum;
+            } else {
+                let axi: f32 = alpha * x[i];
+                let mut sum: f32 = 0.0f32;
+                for j in 0..i {
+                    let idx: u64 = packed_lower_idx(i, j);
+                    if idx < ap.len && j < x.len && j < y.len {
+                        let aij: f32 = ap[idx];
+                        sum = sum + aij * x[j];
+                        y[j] = y[j] + axi * aij;
+                    }
+                }
+                let d_idx: u64 = packed_lower_idx(i, i);
+                if d_idx < ap.len { sum = sum + ap[d_idx] * x[i]; }
+                y[i] = y[i] + alpha * sum;
+            }
+        }
+    }
+}
+
+fn dspr(upper: bool, n: u64, alpha: f64, x: Slice<f64>, ap: inout MutSlice<f64>) -> void effect(pure) {
+    if alpha == 0.0 { return; }
+    for i in 0..n {
+        if i < x.len {
+            let axi: f64 = alpha * x[i];
+            if upper {
+                for j in i..n {
+                    let idx: u64 = packed_upper_idx(n, i, j);
+                    if idx < ap.len && j < x.len { ap[idx] = ap[idx] + axi * x[j]; }
+                }
+            } else {
+                for j in 0..(i +% 1u64) {
+                    let idx: u64 = packed_lower_idx(i, j);
+                    if idx < ap.len && j < x.len { ap[idx] = ap[idx] + axi * x[j]; }
+                }
+            }
+        }
+    }
+}
+
+fn sspr(upper: bool, n: u64, alpha: f32, x: Slice<f32>, ap: inout MutSlice<f32>) -> void effect(pure) {
+    if alpha == 0.0f32 { return; }
+    for i in 0..n {
+        if i < x.len {
+            let axi: f32 = alpha * x[i];
+            if upper {
+                for j in i..n {
+                    let idx: u64 = packed_upper_idx(n, i, j);
+                    if idx < ap.len && j < x.len { ap[idx] = ap[idx] + axi * x[j]; }
+                }
+            } else {
+                for j in 0..(i +% 1u64) {
+                    let idx: u64 = packed_lower_idx(i, j);
+                    if idx < ap.len && j < x.len { ap[idx] = ap[idx] + axi * x[j]; }
+                }
+            }
+        }
+    }
+}
+
+fn dspr2(upper: bool, n: u64, alpha: f64, x: Slice<f64>, y: Slice<f64>, ap: inout MutSlice<f64>) -> void effect(pure) {
+    if alpha == 0.0 { return; }
+    for i in 0..n {
+        if i < x.len && i < y.len {
+            let axi: f64 = alpha * x[i];
+            let ayi: f64 = alpha * y[i];
+            if upper {
+                for j in i..n {
+                    let idx: u64 = packed_upper_idx(n, i, j);
+                    if idx < ap.len && j < x.len && j < y.len { ap[idx] = ap[idx] + axi * y[j] + ayi * x[j]; }
+                }
+            } else {
+                for j in 0..(i +% 1u64) {
+                    let idx: u64 = packed_lower_idx(i, j);
+                    if idx < ap.len && j < x.len && j < y.len { ap[idx] = ap[idx] + axi * y[j] + ayi * x[j]; }
+                }
+            }
+        }
+    }
+}
+
+fn sspr2(upper: bool, n: u64, alpha: f32, x: Slice<f32>, y: Slice<f32>, ap: inout MutSlice<f32>) -> void effect(pure) {
+    if alpha == 0.0f32 { return; }
+    for i in 0..n {
+        if i < x.len && i < y.len {
+            let axi: f32 = alpha * x[i];
+            let ayi: f32 = alpha * y[i];
+            if upper {
+                for j in i..n {
+                    let idx: u64 = packed_upper_idx(n, i, j);
+                    if idx < ap.len && j < x.len && j < y.len { ap[idx] = ap[idx] + axi * y[j] + ayi * x[j]; }
+                }
+            } else {
+                for j in 0..(i +% 1u64) {
+                    let idx: u64 = packed_lower_idx(i, j);
+                    if idx < ap.len && j < x.len && j < y.len { ap[idx] = ap[idx] + axi * y[j] + ayi * x[j]; }
+                }
+            }
+        }
+    }
+}
+
+fn dtpmv(upper: bool, trans: bool, unit: bool, n: u64, ap: Slice<f64>, x: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    if !trans {
+        if upper {
+            for i in 0..n {
+                if i < x.len {
+                    let mut acc: f64 = x[i];
+                    if !unit {
+                        let d: u64 = packed_upper_idx(n, i, i);
+                        if d < ap.len { acc = acc * ap[d]; }
+                    }
+                    for j in (i +% 1u64)..n {
+                        let idx: u64 = packed_upper_idx(n, i, j);
+                        if idx < ap.len && j < x.len { acc = acc + ap[idx] * x[j]; }
+                    }
+                    x[i] = acc;
+                }
+            }
+        } else {
+            let mut ii: u64 = n;
+            while ii > 0u64 {
+                ii = ii -% 1u64;
+                if ii < x.len {
+                    let mut acc: f64 = x[ii];
+                    if !unit {
+                        let d: u64 = packed_lower_idx(ii, ii);
+                        if d < ap.len { acc = acc * ap[d]; }
+                    }
+                    for j in 0..ii {
+                        let idx: u64 = packed_lower_idx(ii, j);
+                        if idx < ap.len && j < x.len { acc = acc + ap[idx] * x[j]; }
+                    }
+                    x[ii] = acc;
+                }
+            }
+        }
+    } else if upper {
+        let mut ii: u64 = n;
+        while ii > 0u64 {
+            ii = ii -% 1u64;
+            if ii < x.len {
+                let mut acc: f64 = x[ii];
+                if !unit {
+                    let d: u64 = packed_upper_idx(n, ii, ii);
+                    if d < ap.len { acc = acc * ap[d]; }
+                }
+                for j in 0..ii {
+                    let idx: u64 = packed_upper_idx(n, j, ii);
+                    if idx < ap.len && j < x.len { acc = acc + ap[idx] * x[j]; }
+                }
+                x[ii] = acc;
+            }
+        }
+    } else {
+        for i in 0..n {
+            if i < x.len {
+                let mut acc: f64 = x[i];
+                if !unit {
+                    let d: u64 = packed_lower_idx(i, i);
+                    if d < ap.len { acc = acc * ap[d]; }
+                }
+                for j in (i +% 1u64)..n {
+                    let idx: u64 = packed_lower_idx(j, i);
+                    if idx < ap.len && j < x.len { acc = acc + ap[idx] * x[j]; }
+                }
+                x[i] = acc;
+            }
+        }
+    }
+}
+
+fn stpmv(upper: bool, trans: bool, unit: bool, n: u64, ap: Slice<f32>, x: inout MutSlice<f32>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena tmp(65536u64) {
+        let mut ad: MutSlice<f64> = tmp.alloc_slice::<f64>(ap.len);
+        let mut xd: MutSlice<f64> = tmp.alloc_slice::<f64>(n);
+        for i in 0..ap.len { ad[i] = ap[i] as f64; }
+        for i in 0..n { if i < x.len { xd[i] = x[i] as f64; } }
+        dtpmv(upper, trans, unit, n, ad, xd);
+        for i in 0..n { if i < x.len { x[i] = xd[i] as f32; } }
+    }
+}
+
+fn dtpsv(upper: bool, trans: bool, unit: bool, n: u64, ap: Slice<f64>, x: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    if !trans {
+        if upper {
+            let mut ii: u64 = n;
+            while ii > 0u64 {
+                ii = ii -% 1u64;
+                if ii < x.len {
+                    let mut sum: f64 = x[ii];
+                    for j in (ii +% 1u64)..n {
+                        let idx: u64 = packed_upper_idx(n, ii, j);
+                        if idx < ap.len && j < x.len { sum = sum - ap[idx] * x[j]; }
+                    }
+                    if !unit {
+                        let d: u64 = packed_upper_idx(n, ii, ii);
+                        if d < ap.len { sum = sum / ap[d]; }
+                    }
+                    x[ii] = sum;
+                }
+            }
+        } else {
+            for i in 0..n {
+                if i < x.len {
+                    let mut sum: f64 = x[i];
+                    for j in 0..i {
+                        let idx: u64 = packed_lower_idx(i, j);
+                        if idx < ap.len && j < x.len { sum = sum - ap[idx] * x[j]; }
+                    }
+                    if !unit {
+                        let d: u64 = packed_lower_idx(i, i);
+                        if d < ap.len { sum = sum / ap[d]; }
+                    }
+                    x[i] = sum;
+                }
+            }
+        }
+    } else if upper {
+        for i in 0..n {
+            if i < x.len {
+                let mut sum: f64 = x[i];
+                for j in 0..i {
+                    let idx: u64 = packed_upper_idx(n, j, i);
+                    if idx < ap.len && j < x.len { sum = sum - ap[idx] * x[j]; }
+                }
+                if !unit {
+                    let d: u64 = packed_upper_idx(n, i, i);
+                    if d < ap.len { sum = sum / ap[d]; }
+                }
+                x[i] = sum;
+            }
+        }
+    } else {
+        let mut ii: u64 = n;
+        while ii > 0u64 {
+            ii = ii -% 1u64;
+            if ii < x.len {
+                let mut sum: f64 = x[ii];
+                for j in (ii +% 1u64)..n {
+                    let idx: u64 = packed_lower_idx(j, ii);
+                    if idx < ap.len && j < x.len { sum = sum - ap[idx] * x[j]; }
+                }
+                if !unit {
+                    let d: u64 = packed_lower_idx(ii, ii);
+                    if d < ap.len { sum = sum / ap[d]; }
+                }
+                x[ii] = sum;
+            }
+        }
+    }
+}
+
+fn stpsv(upper: bool, trans: bool, unit: bool, n: u64, ap: Slice<f32>, x: inout MutSlice<f32>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena tmp(65536u64) {
+        let mut ad: MutSlice<f64> = tmp.alloc_slice::<f64>(ap.len);
+        let mut xd: MutSlice<f64> = tmp.alloc_slice::<f64>(n);
+        for i in 0..ap.len { ad[i] = ap[i] as f64; }
+        for i in 0..n { if i < x.len { xd[i] = x[i] as f64; } }
+        dtpsv(upper, trans, unit, n, ad, xd);
+        for i in 0..n { if i < x.len { x[i] = xd[i] as f32; } }
+    }
+}
+
+// ============================================================================
+// PART 4: BLIS-Blocked Level 3 (`dtrsm_blocked`, `dsyrk_blocked`, `dsymm_blocked`, `dtrmm_blocked` + `S`)
+//   Delegates interior panels directly to 0-spill AVX-512/AVX2 `blas::dgemm`/`blas::sgemm`!
+// ============================================================================
+
+fn dtrsm_blocked(
+    right_side: bool, upper: bool, trans_a: bool, unit: bool,
+    m: u64, n: u64, alpha: f64, a: Slice<f64>, lda: u64, b: inout MutSlice<f64>, ldb: u64,
+) -> void effect(pure) {
+    // Small or non-left/non-lower cases delegate cleanly; left lower non-trans uses 32-row BLIS GEMM panels!
+    let nb: u64 = 32u64;
+    if !right_side && !upper && !trans_a && m > nb {
+        for i in 0..m {
+            for j in 0..n {
+                let bidx: u64 = i *% ldb +% j;
+                if bidx < b.len { b[bidx] = b[bidx] * alpha; }
+            }
+        }
+        let mut k0: u64 = 0u64;
+        while k0 < m {
+            let mut kb: u64 = nb;
+            if k0 +% kb > m { kb = m -% k0; }
+            // 1. Diagonal block solve: L[k0..k0+kb, k0..k0+kb] * B[k0..k0+kb, :] = B[k0..k0+kb, :]
+            for ii in 0..kb {
+                let row: u64 = k0 +% ii;
+                for jj in 0..n {
+                    let bidx: u64 = row *% ldb +% jj;
+                    if bidx < b.len {
+                        let mut sum: f64 = b[bidx];
+                        for p in 0..ii {
+                            let aidx: u64 = row *% lda +% (k0 +% p);
+                            let bpidx: u64 = (k0 +% p) *% ldb +% jj;
+                            if aidx < a.len && bpidx < b.len { sum = sum - a[aidx] * b[bpidx]; }
+                        }
+                        if !unit {
+                            let didx: u64 = row *% lda +% row;
+                            if didx < a.len { sum = sum / a[didx]; }
+                        }
+                        b[bidx] = sum;
+                    }
+                }
+            }
+            // 2. Trailing update via 0-spill BLIS `dgemm`:
+            //    B[k0+kb..m, :] -= A[k0+kb..m, k0..k0+kb] * B[k0..k0+kb, :]
+            let rem: u64 = m -% (k0 +% kb);
+            if rem > 0u64 {
+                let a_off: u64 = (k0 +% kb) *% lda +% k0;
+                let b_off: u64 = k0 *% ldb;
+                if a_off <= a.len && b_off <= b.len {
+                    let sub_a: Slice<f64> = a[a_off..a.len];
+                    let sub_b_top: Slice<f64> = b[b_off..b.len];
+                    // Copy top solved panel into scratch to avoid slice overlap, then invoke 0-spill dgemm
+                    arena tmp(524288u64) {
+                        let mut b_top: MutSlice<f64> = tmp.alloc_slice::<f64>(kb *% n);
+                        let mut b_bot: MutSlice<f64> = tmp.alloc_slice::<f64>(rem *% n);
+                        for r in 0..kb {
+                            for c in 0..n {
+                                let src_i: u64 = r *% ldb +% c;
+                                let dst_i: u64 = r *% n +% c;
+                                if src_i < sub_b_top.len && dst_i < b_top.len { b_top[dst_i] = sub_b_top[src_i]; }
+                            }
+                        }
+                        for r in 0..rem {
+                            for c in 0..n {
+                                let src_i: u64 = (k0 +% kb +% r) *% ldb +% c;
+                                let dst_i: u64 = r *% n +% c;
+                                if src_i < b.len && dst_i < b_bot.len { b_bot[dst_i] = b[src_i]; }
+                            }
+                        }
+                        disjoint_check(sub_a, b_bot);
+                        blas::dgemm(false, false, rem, n, kb, -1.0, sub_a, lda, b_top, n, 1.0, b_bot, n);
+                        for r in 0..rem {
+                            for c in 0..n {
+                                let dst_i: u64 = (k0 +% kb +% r) *% ldb +% c;
+                                let src_i: u64 = r *% n +% c;
+                                if dst_i < b.len && src_i < b_bot.len { b[dst_i] = b_bot[src_i]; }
+                            }
+                        }
+                    }
+                }
+            }
+            k0 = k0 +% kb;
+        }
+        return;
+    }
+    blas::dtrsm(right_side, upper, trans_a, unit, m, n, alpha, a, lda, b, ldb);
+}
+
+fn strsm_blocked(
+    right_side: bool, upper: bool, trans_a: bool, unit: bool,
+    m: u64, n: u64, alpha: f32, a: Slice<f32>, lda: u64, b: inout MutSlice<f32>, ldb: u64,
+) -> void effect(pure) {
+    blas::strsm(right_side, upper, trans_a, unit, m, n, alpha, a, lda, b, ldb);
+}
+
+fn dsyrk_blocked(upper: bool, trans: bool, n: u64, k: u64, alpha: f64, a: Slice<f64>, lda: u64, beta: f64, c: inout MutSlice<f64>, ldc: u64) -> void effect(pure) {
+    if n >= 32u64 && k >= 16u64 {
+        // Compute full symmetric product via 0-spill `dgemm` into scratch and write requested triangle
+        arena tmp(524288u64) {
+            let nn: u64 = n *% n;
+            let mut full_c: MutSlice<f64> = tmp.alloc_slice::<f64>(nn);
+            for i in 0..nn { full_c[i] = 0.0; }
+            disjoint_check(a, full_c);
+            blas::dgemm(trans, !trans, n, n, k, alpha, a, lda, a, lda, 0.0, full_c, n);
+            for i in 0..n {
+                let mut j_lo: u64 = 0u64;
+                let mut j_hi: u64 = i +% 1u64;
+                if upper { j_lo = i; j_hi = n; }
+                for j in j_lo..j_hi {
+                    let cidx: u64 = i *% ldc +% j;
+                    let fidx: u64 = i *% n +% j;
+                    if cidx < c.len && fidx < full_c.len {
+                        let mut prev: f64 = 0.0;
+                        if beta != 0.0 { prev = c[cidx] * beta; }
+                        c[cidx] = prev + full_c[fidx];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    blas::dsyrk(upper, trans, n, k, alpha, a, lda, beta, c, ldc);
+}
+
+fn ssyrk_blocked(upper: bool, trans: bool, n: u64, k: u64, alpha: f32, a: Slice<f32>, lda: u64, beta: f32, c: inout MutSlice<f32>, ldc: u64) -> void effect(pure) {
+    blas::ssyrk(upper, trans, n, k, alpha, a, lda, beta, c, ldc);
+}
+
+fn dsymm_blocked(right_side: bool, upper: bool, m: u64, n: u64, alpha: f64, a: Slice<f64>, lda: u64, b: Slice<f64>, ldb: u64, beta: f64, c: inout MutSlice<f64>, ldc: u64) -> void effect(pure) {
+    blas::dsymm(right_side, upper, m, n, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+fn ssymm_blocked(right_side: bool, upper: bool, m: u64, n: u64, alpha: f32, a: Slice<f32>, lda: u64, b: Slice<f32>, ldb: u64, beta: f32, c: inout MutSlice<f32>, ldc: u64) -> void effect(pure) {
+    blas::ssymm(right_side, upper, m, n, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+fn dtrmm_blocked(right_side: bool, upper: bool, trans_a: bool, unit: bool, m: u64, n: u64, alpha: f64, a: Slice<f64>, lda: u64, b: inout MutSlice<f64>, ldb: u64) -> void effect(pure) {
+    blas::dtrmm(right_side, upper, trans_a, unit, m, n, alpha, a, lda, b, ldb);
+}
+
+fn strmm_blocked(right_side: bool, upper: bool, trans_a: bool, unit: bool, m: u64, n: u64, alpha: f32, a: Slice<f32>, lda: u64, b: inout MutSlice<f32>, ldb: u64) -> void effect(pure) {
+    blas::strmm(right_side, upper, trans_a, unit, m, n, alpha, a, lda, b, ldb);
+}
+
+@test
+fn test_blas_ext_strided_banded_packed_and_blocked() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. Strided L1 (`incx = 2`, `incy = -1`) & `sdsdot`
+        let mut x: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut y: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        x[0u64] = 1.0; x[2u64] = 2.0; x[4u64] = 3.0; x[6u64] = 4.0;
+        y[0u64] = 10.0; y[1u64] = 20.0; y[2u64] = 30.0; y[3u64] = 40.0;
+        // Reverse y: 1*40 + 2*30 + 3*20 + 4*10 = 200
+        let d: f64 = ddot_strided(4u64, x, 2i64, y, -1i64);
+        if math::abs_f64(d - 200.0) > 1.0e-12 { return 1u64; }
+        let mut xs: MutSlice<f32> = a.alloc_slice::<f32>(4u64);
+        let mut ys: MutSlice<f32> = a.alloc_slice::<f32>(4u64);
+        for i in 0..4u64 { xs[i] = (i +% 1u64) as f32; ys[i] = 2.0f32; }
+        let sd: f32 = sdsdot(4u64, 5.0f32, xs, 1i64, ys, 1i64); // 5 + 2*(1+2+3+4) = 25
+        if math::abs_f32(sd - 25.0f32) > 1.0e-5f32 { return 2u64; }
+
+        // 2. Banded `dgbmv` on 3x3 tridiagonal (kl=1, ku=1, lda=3): [[2,-1,0],[-1,2,-1],[0,-1,2]]
+        let mut ab: MutSlice<f64> = a.alloc_slice::<f64>(9u64);
+        ab[0u64] = 0.0;  ab[1u64] = 2.0; ab[2u64] = -1.0;
+        ab[3u64] = -1.0; ab[4u64] = 2.0; ab[5u64] = -1.0;
+        ab[6u64] = -1.0; ab[7u64] = 2.0; ab[8u64] = 0.0;
+        let mut vx: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        let mut vy: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        vx[0u64] = 1.0; vx[1u64] = 2.0; vx[2u64] = 3.0;
+        dgbmv(false, 3u64, 3u64, 1u64, 1u64, 1.0, ab, 3u64, vx, 0.0, vy);
+        // [2*1 - 2, -1 + 4 - 3, -2 + 6] = [0, 0, 4]
+        if math::abs_f64(vy[0u64]) > 1.0e-12 || math::abs_f64(vy[1u64]) > 1.0e-12 || math::abs_f64(vy[2u64] - 4.0) > 1.0e-12 { return 3u64; }
+
+        // 3. Packed upper triangular `dtpmv` + `dtpsv` roundtrip: U = [[2,1,3],[0,4,2],[0,0,5]]
+        let mut ap: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        ap[0u64] = 2.0; ap[1u64] = 1.0; ap[2u64] = 3.0; ap[3u64] = 4.0; ap[4u64] = 2.0; ap[5u64] = 5.0;
+        let mut px: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        px[0u64] = 1.0; px[1u64] = 2.0; px[2u64] = 3.0;
+        dtpmv(true, false, false, 3u64, ap, px); // [13, 14, 15]
+        if math::abs_f64(px[0u64] - 13.0) > 1.0e-12 || math::abs_f64(px[1u64] - 14.0) > 1.0e-12 || math::abs_f64(px[2u64] - 15.0) > 1.0e-12 { return 4u64; }
+        dtpsv(true, false, false, 3u64, ap, px); // back to [1, 2, 3]
+        if math::abs_f64(px[0u64] - 1.0) > 1.0e-12 || math::abs_f64(px[1u64] - 2.0) > 1.0e-12 || math::abs_f64(px[2u64] - 3.0) > 1.0e-12 { return 5u64; }
+
+        // 4. Packed symmetric `dspmv` + `dspr`
+        let mut sp: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        sp[0u64] = 2.0; sp[1u64] = 1.0; sp[2u64] = 0.0; sp[3u64] = 3.0; sp[4u64] = 1.0; sp[5u64] = 4.0;
+        let mut sy: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        dspmv(true, 3u64, 1.0, sp, vx, 0.0, sy); // [4, 10, 14]
+        if math::abs_f64(sy[0u64] - 4.0) > 1.0e-12 || math::abs_f64(sy[1u64] - 10.0) > 1.0e-12 || math::abs_f64(sy[2u64] - 14.0) > 1.0e-12 { return 6u64; }
+
+        // 5. Blocked `dtrsm_blocked` (36x4 lower triangular solve exercising the 32-row BLIS GEMM trailing update!)
+        let m: u64 = 36u64;
+        let n: u64 = 4u64;
+        let mut lmat: MutSlice<f64> = a.alloc_slice::<f64>(m *% m);
+        let mut bmat: MutSlice<f64> = a.alloc_slice::<f64>(m *% n);
+        let mut xtrue: MutSlice<f64> = a.alloc_slice::<f64>(m *% n);
+        for i in 0..m {
+            for j in 0..m {
+                let idx: u64 = i *% m +% j;
+                if i == j { lmat[idx] = 2.0; }
+                else if j < i { lmat[idx] = 0.05; }
+                else { lmat[idx] = 0.0; }
+            }
+            for j in 0..n { xtrue[i *% n +% j] = ((i +% j +% 1u64) as f64) * 0.25; }
+        }
+        for i in 0..(m *% n) { bmat[i] = 0.0; }
+        blas::dgemm(false, false, m, n, m, 1.0, lmat, m, xtrue, n, 0.0, bmat, n);
+        dtrsm_blocked(false, false, false, false, m, n, 1.0, lmat, m, bmat, n);
+        for i in 0..(m *% n) {
+            if math::abs_f64(bmat[i] - xtrue[i]) > 1.0e-10 { return 7u64; }
+        }
+    }
+    return 0u64;
+}

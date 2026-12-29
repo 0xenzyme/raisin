@@ -1039,6 +1039,21 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RParen)?;
                 Some(e)
             }
+            TokenKind::LBracket => {
+                self.bump();
+                let mut elems = Vec::new();
+                while self.kind() != TokenKind::RBracket && self.kind() != TokenKind::Eof {
+                    let elem = self.parse_expr(0)?;
+                    elems.push(elem);
+                    if self.kind() == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBracket)?;
+                Some(self.arena.push_expr(ExprKind::ArrayLit(elems), sp))
+            }
             TokenKind::Ident | TokenKind::KwSimd | TokenKind::KwArena => {
                 self.bump();
                 let mut name = self.text(t).to_string();

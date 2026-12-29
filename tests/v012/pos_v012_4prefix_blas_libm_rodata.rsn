@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v012::pos_v012_4prefix_blas_libm_rodata;
+
+import stdlib::math;
+import stdlib::complex;
+import stdlib::blas;
+import stdlib::blas_ext;
+import stdlib::blas_complex;
+
+// #39: 64B-aligned `.rodata` numeric const slices (exact issue #39 repro + f64/u64/i32)
+const T_F32: Slice<f32> = [0.0f32, 0.5f32, 1.0f32, 1.5f32];
+const T_F64: Slice<f64> = [-2.5, 0.0, 1.25, 4.0];
+const T_U64: Slice<u64> = [10u64, 20u64, 30u64, 40u64];
+const T_I32: Slice<i32> = [-7i32, 0i32, 7i32];
+
+@test
+fn test_v012_issue39_const_numeric_slices_and_4prefix_blas() -> u64 effect(pure) {
+    if T_F32.len != 4u64 || T_F64.len != 4u64 || T_U64.len != 4u64 || T_I32.len != 3u64 { return 1u64; }
+    if math::abs_f32(T_F32[1u64] - 0.5f32) > 1.0e-6f32 { return 2u64; }
+    if math::abs_f64(T_F64[0u64] - (-2.5)) > 1.0e-12 { return 3u64; }
+    if T_U64[3u64] != 40u64 || T_I32[0u64] != -7i32 { return 4u64; }
+
+    // Inline constant slice literal inside function body
+    let inline_s: Slice<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32];
+    if inline_s.len != 4u64 || math::abs_f32(inline_s[2u64] - 3.0f32) > 1.0e-6f32 { return 5u64; }
+
+    // Full C99 libm + complex + 4-prefix BLAS integration
+    let p: f64 = math::pow_f64(T_F64[3u64], 0.5);
+    if math::abs_f64(p - 2.0) > 1.0e-12 { return 6u64; }
+    let z: complex::Complex64 = complex::c64_sqrt(complex::c64(T_F64[3u64], 0.0));
+    if math::abs_f64(z.re - 2.0) > 1.0e-12 { return 7u64; }
+    let d: f64 = blas_ext::ddot_strided(4u64, T_F64, 1i64, T_F64, 1i64);
+    // (-2.5)^2 + 0 + 1.25^2 + 4^2 = 6.25 + 1.5625 + 16 = 23.8125
+    if math::abs_f64(d - 23.8125) > 1.0e-12 { return 8u64; }
+    return 0u64;
+}

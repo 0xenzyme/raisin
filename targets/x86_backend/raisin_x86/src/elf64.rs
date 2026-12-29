@@ -248,7 +248,7 @@ pub fn emit_elf64_exec_with_stub_full_opts(
         let shnum: usize = if with_debug_info { 8 } else { 7 };
         let mut shdrs = vec![0u8; shnum * 64];
         write_shdr_vaddr(&mut shdrs, 1, sh_text, 1, 6, text_vaddr, TEXT_FILE_OFF as usize, text.len(), 0, 0, 16, 0);
-        write_shdr_vaddr(&mut shdrs, 2, sh_rodata, 1, 2, rodata_vaddr, rodata_file_off as usize, rodata_bytes.len(), 0, 0, 16, 0);
+        write_shdr_vaddr(&mut shdrs, 2, sh_rodata, 1, 2, rodata_vaddr, rodata_file_off as usize, rodata_bytes.len(), 0, 0, 64, 0);
         write_shdr_vaddr(&mut shdrs, 3, sh_bss, 8, 3, bss_vaddr, bss_file_off as usize, BSS_SIZE as usize, 0, 0, 16, 0);
         write_shdr_vaddr(&mut shdrs, 4, sh_symtab, 2, 0, 0, sym_off, sym_sz, 5, 1, 8, 24);
         write_shdr_vaddr(&mut shdrs, 5, sh_strtab, 3, 0, 0, str_off, str_sz, 0, 0, 1, 0);
@@ -586,7 +586,7 @@ pub fn emit_elf64_obj_opts(compiled: &CompiledModule, with_debug_info: bool) -> 
     let text_sz = compiled.code.len();
 
     let (rodata_off, rodata_sz) = if has_rodata {
-        align_vec(&mut out, 16);
+        align_vec(&mut out, 64);
         let ro = out.len();
         out.extend_from_slice(&compiled.rodata);
         (ro, compiled.rodata.len())
@@ -640,7 +640,7 @@ pub fn emit_elf64_obj_opts(compiled: &CompiledModule, with_debug_info: bool) -> 
     let mut shdrs = vec![0u8; shnum * 64];
     write_shdr(&mut shdrs, sec_text as usize, sh_text, 1 /* SHT_PROGBITS */, 6 /* ALLOC|EXECINSTR */, text_off, text_sz, 0, 0, 16, 0);
     if let Some(s) = sec_rodata {
-        write_shdr(&mut shdrs, s as usize, sh_rodata, 1 /* SHT_PROGBITS */, 2 /* SHF_ALLOC */, rodata_off, rodata_sz, 0, 0, 16, 0);
+        write_shdr(&mut shdrs, s as usize, sh_rodata, 1 /* SHT_PROGBITS */, 2 /* SHF_ALLOC */, rodata_off, rodata_sz, 0, 0, 64, 0);
     }
     if let Some(s) = sec_bss {
         write_shdr(&mut shdrs, s as usize, sh_bss, 8 /* SHT_NOBITS */, 3 /* ALLOC|WRITE */, shstr_off, 128, 0, 0, 8, 0);

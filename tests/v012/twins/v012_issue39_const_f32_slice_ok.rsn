@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v012::twins::v012_issue39_const_f32_slice_ok;
+
+const T: Slice<f32> = [0.0f32, 0.5f32, 1.0f32];
+
+fn read_mid() -> f32 effect(pure) {
+    return T[1u64];
+}

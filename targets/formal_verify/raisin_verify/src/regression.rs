@@ -2861,6 +2861,134 @@ fn m164() -> MutationResult {
     MutationResult { id: 164, name: "v011_pos_v011_blas_and_23_issues_e2e_o0_o3", killed, detail }
 }
 
+fn m165() -> MutationResult {
+    // #39: 64B-aligned `.rodata` const numeric slices (f32/f64/u64/i32) prove static len + Aligned64 and O0==O3 exact!
+    let src = r#"
+module m165;
+const T_F32: Slice<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32];
+const T_F64: Slice<f64> = [10.0, 20.0, 30.0, 40.0];
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    if T_F32.len != 4u64 || T_F64.len != 4u64 { return 1u64; }
+    let s: f64 = (T_F32[0u64] as f64) + (T_F32[3u64] as f64) + T_F64[1u64] + T_F64[2u64];
+    if s == 55.0 { return 0u64; }
+    return 2u64;
+}
+"#;
+    let mut m0 = compile_to_mir(src).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "run", &[], &mut h0);
+    let r3 = eval_fn(&m3, "run", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 165, name: "v012_issue39_const_numeric_slices_strict_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m166() -> MutationResult {
+    // #39: Writing to a const `.rodata` numeric slice is rejected with E_IMMUT_SLICE!
+    check_twin_rejects(
+        166, "v012_issue39_const_slice_readonly_rejected",
+        "module m166_ok; const T: Slice<f32> = [1.0f32, 2.0f32]; fn ok() -> f32 effect(pure) { let s: Slice<f32> = T; return s[0u64]; }",
+        "module m166; const T: Slice<f32> = [1.0f32, 2.0f32]; fn bad() -> void effect(pure) { let s: Slice<f32> = T; s[0u64] = 9.0f32; }",
+        "E_IMMUT_SLICE",
+    )
+}
+
+fn m167() -> MutationResult {
+    // #39: Type mismatch inside const numeric slice literal is rejected with E_TYPE_MISMATCH!
+    check_twin_rejects(
+        167, "v012_issue39_const_slice_elem_type_rejected",
+        "module m167_ok; const T: Slice<f32> = [0.0f32, 1.5f32]; fn ok() -> f32 effect(pure) { return T[1u64]; }",
+        "module m167; const T: Slice<f32> = [0.0f32, 1u64]; fn bad() -> f32 effect(pure) { return T[0u64]; }",
+        "E_TYPE_MISMATCH",
+    )
+}
+
+fn m168() -> MutationResult {
+    // BitCast IEEE-754 type checking twin (f32_to_bits rejects f64)
+    check_twin_rejects(
+        168, "v012_bitcast_type_mismatch_rejected",
+        "module m168_ok; fn ok(x: f32) -> u32 effect(pure) { return bit::f32_to_bits(x); }",
+        "module m168; fn bad(x: f64) -> u32 effect(pure) { return bit::f32_to_bits(x); }",
+        "E_CALL_ARG_TYPE",
+    )
+}
+
+fn m169() -> MutationResult {
+    // stdlib/math.rsn full C99 libm + Quake III Q_rsqrt + #39 MATH_FACTORIALS_F64 O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/math.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h1 = EvalHeap::default();
+    let mut h2 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let mut h4 = EvalHeap::default();
+    let a0 = eval_fn(&m0, "test_math_v012_full_c99_libm_and_rodata_slice", &[], &mut h1);
+    let a3 = eval_fn(&m3, "test_math_v012_full_c99_libm_and_rodata_slice", &[], &mut h2);
+    let b0 = eval_fn(&m0, "test_math_quake3_fast_inv_sqrt", &[], &mut h3);
+    let b3 = eval_fn(&m3, "test_math_quake3_fast_inv_sqrt", &[], &mut h4);
+    let killed = ps.unproven_ops == 0 && a0 == Ok(Val::Int(0)) && a3 == Ok(Val::Int(0)) && b0 == Ok(Val::Int(0)) && b3 == Ok(Val::Int(0));
+    MutationResult { id: 169, name: "v012_stdlib_math_c99_libm_quake3_rodata_o0_o3", killed, detail: format!("unp={} libm=({:?},{:?}) q3=({:?},{:?})", ps.unproven_ops, a0, a3, b0, b3) }
+}
+
+fn m170() -> MutationResult {
+    // stdlib/complex.rsn Complex32/Complex64 Smith's division & transcendentals O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/complex.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_complex_arithmetic_and_transcendentals", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_complex_arithmetic_and_transcendentals", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 170, name: "v012_stdlib_complex_smith_div_transcendentals_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m171() -> MutationResult {
+    // stdlib/blas_ext.rsn strided L1 + banded/packed L2 + blocked L3 O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/blas_ext.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_blas_ext_strided_banded_packed_and_blocked", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_blas_ext_strided_banded_packed_and_blocked", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 171, name: "v012_stdlib_blas_ext_strided_banded_packed_l3_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m172() -> MutationResult {
+    // stdlib/blas_complex.rsn Netlib C/Z L1/L2/L3 + 3M Gauss BLIS GEMM O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/blas_complex.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_blas_complex_l1_l2_l3_3m_and_hermitian", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_blas_complex_l1_l2_l3_3m_and_hermitian", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 172, name: "v012_stdlib_blas_complex_3m_gemm_ztrsm_zherk_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3026,6 +3154,14 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 162, name: "v011_stdlib_blas_strict_0_unproven_0_simd_copy_o0_o3", run: m162 },
     RegressionCase { id: 163, name: "v011_stdlib_ndarray_and_linalg_o0_o3_parity", run: m163 },
     RegressionCase { id: 164, name: "v011_pos_v011_blas_and_23_issues_e2e_o0_o3", run: m164 },
+    RegressionCase { id: 165, name: "v012_issue39_const_numeric_slices_strict_o0_o3", run: m165 },
+    RegressionCase { id: 166, name: "v012_issue39_const_slice_readonly_rejected", run: m166 },
+    RegressionCase { id: 167, name: "v012_issue39_const_slice_elem_type_rejected", run: m167 },
+    RegressionCase { id: 168, name: "v012_bitcast_type_mismatch_rejected", run: m168 },
+    RegressionCase { id: 169, name: "v012_stdlib_math_c99_libm_quake3_rodata_o0_o3", run: m169 },
+    RegressionCase { id: 170, name: "v012_stdlib_complex_smith_div_transcendentals_o0_o3", run: m170 },
+    RegressionCase { id: 171, name: "v012_stdlib_blas_ext_strided_banded_packed_l3_o0_o3", run: m171 },
+    RegressionCase { id: 172, name: "v012_stdlib_blas_complex_3m_gemm_ztrsm_zherk_o0_o3", run: m172 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

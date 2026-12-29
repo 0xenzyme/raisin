@@ -363,7 +363,9 @@ fn log_f32(x: f32) -> f32 effect(pure) {
 
 fn sin_kernel_f64(r: f64) -> f64 effect(pure) {
     let r2: f64 = r * r;
-    let mut p: f64 = -1.0 / 6227020800.0;
+    let mut p: f64 = -1.0 / 355687428096000.0;
+    p = p * r2 + 1.0 / 1307674368000.0;
+    p = p * r2 - 1.0 / 6227020800.0;
     p = p * r2 + 1.0 / 39916800.0;
     p = p * r2 - 1.0 / 362880.0;
     p = p * r2 + 1.0 / 5040.0;
@@ -375,7 +377,9 @@ fn sin_kernel_f64(r: f64) -> f64 effect(pure) {
 
 fn cos_kernel_f64(r: f64) -> f64 effect(pure) {
     let r2: f64 = r * r;
-    let mut p: f64 = 1.0 / 479001600.0;
+    let mut p: f64 = 1.0 / 20922789888000.0;
+    p = p * r2 - 1.0 / 87178291200.0;
+    p = p * r2 + 1.0 / 479001600.0;
     p = p * r2 - 1.0 / 3628800.0;
     p = p * r2 + 1.0 / 40320.0;
     p = p * r2 - 1.0 / 720.0;
@@ -484,6 +488,395 @@ fn tanh_f64(x: f64) -> f64 effect(pure) {
 
 fn tanh_f32(x: f32) -> f32 effect(pure) {
     return tanh_f64(x as f64) as f32;
+}
+
+// ---- v0.12 (Wave-13): Full C99 `libm` & IEEE-754 Classification/Manipulation ----
+
+const MATH_PI: f64 = 3.141592653589793;
+const MATH_TAU: f64 = 6.283185307179586;
+const MATH_FRAC_PI_2: f64 = 1.5707963267948966;
+const MATH_FRAC_PI_4: f64 = 0.7853981633974483;
+const MATH_E: f64 = 2.718281828459045;
+const MATH_LN2: f64 = 0.6931471805599453;
+const MATH_LN10: f64 = 2.302585092994046;
+const MATH_LOG2_E: f64 = 1.4426950408889634;
+const MATH_LOG10_E: f64 = 0.4342944819032518;
+const MATH_SQRT2: f64 = 1.4142135623730951;
+
+// #39: 64B-aligned `.rodata` numeric slice constants (zero startup init!)
+const MATH_FACTORIALS_F64: Slice<f64> = [
+    1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0,
+    40320.0, 362880.0, 3628800.0, 39916800.0, 479001600.0, 6227020800.0,
+    87178291200.0, 1307674368000.0,
+];
+
+fn nan_f32() -> f32 effect(pure) { return bit::bits_to_f32(0x7fc00000u32); }
+fn nan_f64() -> f64 effect(pure) { return bit::bits_to_f64(0x7ff8000000000000u64); }
+fn inf_f32() -> f32 effect(pure) { return bit::bits_to_f32(0x7f800000u32); }
+fn inf_f64() -> f64 effect(pure) { return bit::bits_to_f64(0x7ff0000000000000u64); }
+fn neg_inf_f32() -> f32 effect(pure) { return bit::bits_to_f32(0xff800000u32); }
+fn neg_inf_f64() -> f64 effect(pure) { return bit::bits_to_f64(0xfff0000000000000u64); }
+
+fn isnan_f32(x: f32) -> bool effect(pure) {
+    let b: u32 = bit::f32_to_bits(x) & 0x7fffffffu32;
+    return b > 0x7f800000u32;
+}
+
+fn isnan_f64(x: f64) -> bool effect(pure) {
+    let b: u64 = bit::f64_to_bits(x) & 0x7fffffffffffffffu64;
+    return b > 0x7ff0000000000000u64;
+}
+
+fn isinf_f32(x: f32) -> bool effect(pure) {
+    let b: u32 = bit::f32_to_bits(x) & 0x7fffffffu32;
+    return b == 0x7f800000u32;
+}
+
+fn isinf_f64(x: f64) -> bool effect(pure) {
+    let b: u64 = bit::f64_to_bits(x) & 0x7fffffffffffffffu64;
+    return b == 0x7ff0000000000000u64;
+}
+
+fn isfinite_f32(x: f32) -> bool effect(pure) {
+    let b: u32 = bit::f32_to_bits(x) & 0x7fffffffu32;
+    return b < 0x7f800000u32;
+}
+
+fn isfinite_f64(x: f64) -> bool effect(pure) {
+    let b: u64 = bit::f64_to_bits(x) & 0x7fffffffffffffffu64;
+    return b < 0x7ff0000000000000u64;
+}
+
+fn signbit_f32(x: f32) -> bool effect(pure) {
+    return (bit::f32_to_bits(x) >> 31u32) != 0u32;
+}
+
+fn signbit_f64(x: f64) -> bool effect(pure) {
+    return (bit::f64_to_bits(x) >> 63u64) != 0u64;
+}
+
+fn copysign_f32(mag: f32, sgn: f32) -> f32 effect(pure) {
+    let mb: u32 = bit::f32_to_bits(mag) & 0x7fffffffu32;
+    let sb: u32 = bit::f32_to_bits(sgn) & 0x80000000u32;
+    return bit::bits_to_f32(mb | sb);
+}
+
+fn copysign_f64(mag: f64, sgn: f64) -> f64 effect(pure) {
+    let mb: u64 = bit::f64_to_bits(mag) & 0x7fffffffffffffffu64;
+    let sb: u64 = bit::f64_to_bits(sgn) & 0x8000000000000000u64;
+    return bit::bits_to_f64(mb | sb);
+}
+
+fn fma_f32(a: f32, b: f32, c: f32) -> f32 effect(pure) {
+    return ((a as f64) * (b as f64) + (c as f64)) as f32;
+}
+
+fn fma_f64(a: f64, b: f64, c: f64) -> f64 effect(pure) {
+    return a * b + c;
+}
+
+fn ldexp_f64(x: f64, exp: i64) -> f64 effect(pure) {
+    if !isfinite_f64(x) || x == 0.0 || exp == 0i64 { return x; }
+    if exp > 2098i64 { return copysign_f64(inf_f64(), x); }
+    if exp < -2098i64 { return copysign_f64(0.0, x); }
+    return ldexp_pow2_f64(x, exp);
+}
+
+fn ldexp_f32(x: f32, exp: i64) -> f32 effect(pure) {
+    return ldexp_f64(x as f64, exp) as f32;
+}
+
+fn frexp_f64(x: f64, out_exp: inout i64) -> f64 effect(pure) {
+    if x == 0.0 || !isfinite_f64(x) {
+        out_exp = 0i64;
+        return x;
+    }
+    let mut b: u64 = bit::f64_to_bits(x);
+    let sign: u64 = b & 0x8000000000000000u64;
+    let mut exp_raw: i64 = ((b >> 52u64) & 0x7ffu64) as i64;
+    if exp_raw == 0i64 {
+        let scaled: f64 = x * 18014398509481984.0; // 2^54
+        b = bit::f64_to_bits(scaled);
+        exp_raw = (((b >> 52u64) & 0x7ffu64) as i64) -% 54i64;
+    }
+    out_exp = exp_raw -% 1022i64;
+    let mant_bits: u64 = sign | (0x3feu64 << 52u64) | (b & 0x000fffffffffffffu64);
+    return bit::bits_to_f64(mant_bits);
+}
+
+fn nextafter_f64(x: f64, y: f64) -> f64 effect(pure) {
+    if isnan_f64(x) || isnan_f64(y) { return nan_f64(); }
+    if x == y { return y; }
+    if x == 0.0 {
+        if y > 0.0 { return bit::bits_to_f64(1u64); }
+        return bit::bits_to_f64(0x8000000000000001u64);
+    }
+    let bx: u64 = bit::f64_to_bits(x);
+    let inc: bool = (x > 0.0 && y > x) || (x < 0.0 && y < x);
+    if inc { return bit::bits_to_f64(bx +% 1u64); }
+    return bit::bits_to_f64(bx -% 1u64);
+}
+
+fn trunc_f64(x: f64) -> f64 effect(pure) {
+    if !isfinite_f64(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 { return x; }
+    return (x as i64) as f64;
+}
+
+fn trunc_f32(x: f32) -> f32 effect(pure) {
+    return trunc_f64(x as f64) as f32;
+}
+
+fn round_f64(x: f64) -> f64 effect(pure) {
+    if !isfinite_f64(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 { return x; }
+    if x >= 0.0 { return floor_f64(x + 0.5); }
+    return ceil_f64(x - 0.5);
+}
+
+fn round_f32(x: f32) -> f32 effect(pure) {
+    return round_f64(x as f64) as f32;
+}
+
+fn fract_f64(x: f64) -> f64 effect(pure) { return x - trunc_f64(x); }
+fn fract_f32(x: f32) -> f32 effect(pure) { return x - trunc_f32(x); }
+
+fn fmod_f64(x: f64, y: f64) -> f64 effect(pure) {
+    if !isfinite_f64(x) || isnan_f64(y) || y == 0.0 { return nan_f64(); }
+    if isinf_f64(y) { return x; }
+    let q: f64 = trunc_f64(x / y);
+    return x - q * y;
+}
+
+fn fmod_f32(x: f32, y: f32) -> f32 effect(pure) {
+    return fmod_f64(x as f64, y as f64) as f32;
+}
+
+fn remainder_f64(x: f64, y: f64) -> f64 effect(pure) {
+    if !isfinite_f64(x) || isnan_f64(y) || y == 0.0 { return nan_f64(); }
+    let q: f64 = round_f64(x / y);
+    return x - q * y;
+}
+
+fn exp2_f64(x: f64) -> f64 effect(pure) { return exp_f64(x * MATH_LN2); }
+fn exp2_f32(x: f32) -> f32 effect(pure) { return exp2_f64(x as f64) as f32; }
+
+fn expm1_f64(x: f64) -> f64 effect(pure) {
+    if abs_f64(x) < 1.0e-5 {
+        return x * (1.0 + x * (0.5 + x * ((1.0 / 6.0) + x * ((1.0 / 24.0) + x * (1.0 / 120.0)))));
+    }
+    return exp_f64(x) - 1.0;
+}
+
+fn expm1_f32(x: f32) -> f32 effect(pure) { return expm1_f64(x as f64) as f32; }
+
+fn log2_f64(x: f64) -> f64 effect(pure) { return log_f64(x) * MATH_LOG2_E; }
+fn log2_f32(x: f32) -> f32 effect(pure) { return log2_f64(x as f64) as f32; }
+
+fn log10_f64(x: f64) -> f64 effect(pure) { return log_f64(x) * MATH_LOG10_E; }
+fn log10_f32(x: f32) -> f32 effect(pure) { return log10_f64(x as f64) as f32; }
+
+fn log1p_f64(x: f64) -> f64 effect(pure) {
+    if abs_f64(x) < 1.0e-4 {
+        return x * (1.0 - x * (0.5 - x * ((1.0 / 3.0) - x * (0.25 - x * (0.2 - x * (1.0 / 6.0))))));
+    }
+    return log_f64(1.0 + x);
+}
+
+fn log1p_f32(x: f32) -> f32 effect(pure) { return log1p_f64(x as f64) as f32; }
+
+fn pow_f64(x: f64, y: f64) -> f64 effect(pure) {
+    if y == 0.0 { return 1.0; }
+    if x == 1.0 { return 1.0; }
+    if x == 0.0 {
+        if y > 0.0 { return 0.0; }
+        return inf_f64();
+    }
+    if x > 0.0 {
+        return exp_f64(y * log_f64(x));
+    }
+    let yi: f64 = trunc_f64(y);
+    if yi == y {
+        let p: f64 = exp_f64(y * log_f64(-x));
+        let even: bool = fmod_f64(abs_f64(yi), 2.0) == 0.0;
+        if even { return p; }
+        return -p;
+    }
+    return nan_f64();
+}
+
+fn pow_f32(x: f32, y: f32) -> f32 effect(pure) { return pow_f64(x as f64, y as f64) as f32; }
+
+fn cbrt_f64(x: f64) -> f64 effect(pure) {
+    if x == 0.0 || !isfinite_f64(x) { return x; }
+    let neg: bool = x < 0.0;
+    let ax: f64 = abs_f64(x);
+    let mut e: i64 = 0i64;
+    let m: f64 = frexp_f64(ax, e);
+    let mut r: i64 = e % 3i64;
+    let mut q: i64 = e / 3i64;
+    if r < 0i64 {
+        r = r +% 3i64;
+        q = q -% 1i64;
+    }
+    let mut ms: f64 = m;
+    if r == 1i64 { ms = ms * 2.0; }
+    if r == 2i64 { ms = ms * 4.0; }
+    // Initial Halley/Newton seed for cbrt on [0.5, 4.0]
+    let mut y: f64 = 0.45 + 0.55 * ms;
+    for _ in 0..6u64 {
+        let y3: f64 = y * y * y;
+        y = y * (y3 + 2.0 * ms) / (2.0 * y3 + ms);
+    }
+    let res: f64 = ldexp_f64(y, q);
+    if neg { return -res; }
+    return res;
+}
+
+fn cbrt_f32(x: f32) -> f32 effect(pure) { return cbrt_f64(x as f64) as f32; }
+
+fn hypot_f64(x: f64, y: f64) -> f64 effect(pure) {
+    let ax: f64 = abs_f64(x);
+    let ay: f64 = abs_f64(y);
+    let hi: f64 = max_f64(ax, ay);
+    let lo: f64 = min_f64(ax, ay);
+    if hi == 0.0 { return 0.0; }
+    if isinf_f64(hi) { return inf_f64(); }
+    let r: f64 = lo / hi;
+    return hi * sqrt_f64(1.0 + r * r);
+}
+
+fn hypot_f32(x: f32, y: f32) -> f32 effect(pure) { return hypot_f64(x as f64, y as f64) as f32; }
+
+fn tan_f64(x: f64) -> f64 effect(pure) {
+    return sin_f64(x) / cos_f64(x);
+}
+
+fn tan_f32(x: f32) -> f32 effect(pure) { return tan_f64(x as f64) as f32; }
+
+fn atan_f64(x: f64) -> f64 effect(pure) {
+    if x < 0.0 { return -atan_pos_f64(-x); }
+    return atan_pos_f64(x);
+}
+
+fn atan_f32(x: f32) -> f32 effect(pure) { return atan_f64(x as f64) as f32; }
+
+fn asin_f64(x: f64) -> f64 effect(pure) {
+    if x < -1.0 || x > 1.0 { return nan_f64(); }
+    if x == 1.0 { return MATH_FRAC_PI_2; }
+    if x == -1.0 { return -MATH_FRAC_PI_2; }
+    return atan2_f64(x, sqrt_f64(1.0 - x * x));
+}
+
+fn asin_f32(x: f32) -> f32 effect(pure) { return asin_f64(x as f64) as f32; }
+
+fn acos_f64(x: f64) -> f64 effect(pure) {
+    if x < -1.0 || x > 1.0 { return nan_f64(); }
+    return atan2_f64(sqrt_f64(1.0 - x * x), x);
+}
+
+fn acos_f32(x: f32) -> f32 effect(pure) { return acos_f64(x as f64) as f32; }
+
+fn sinh_f64(x: f64) -> f64 effect(pure) {
+    let ax: f64 = abs_f64(x);
+    if ax < 1.0e-4 {
+        let x2: f64 = x * x;
+        return x * (1.0 + x2 * ((1.0 / 6.0) + x2 * (1.0 / 120.0)));
+    }
+    if ax > 709.0 { return copysign_f64(inf_f64(), x); }
+    let ex: f64 = exp_f64(ax);
+    let r: f64 = 0.5 * (ex - 1.0 / ex);
+    if x < 0.0 { return -r; }
+    return r;
+}
+
+fn sinh_f32(x: f32) -> f32 effect(pure) { return sinh_f64(x as f64) as f32; }
+
+fn cosh_f64(x: f64) -> f64 effect(pure) {
+    let ax: f64 = abs_f64(x);
+    if ax > 709.0 { return inf_f64(); }
+    let ex: f64 = exp_f64(ax);
+    return 0.5 * (ex + 1.0 / ex);
+}
+
+fn cosh_f32(x: f32) -> f32 effect(pure) { return cosh_f64(x as f64) as f32; }
+
+fn asinh_f64(x: f64) -> f64 effect(pure) {
+    let ax: f64 = abs_f64(x);
+    if ax < 1.0e-4 {
+        let x2: f64 = x * x;
+        return x * (1.0 - x2 * ((1.0 / 6.0) - x2 * (3.0 / 40.0)));
+    }
+    let mut r: f64 = 0.0;
+    if ax > 1.0e8 {
+        r = log_f64(ax) + MATH_LN2;
+    } else {
+        r = log1p_f64(ax + ax * ax / (1.0 + sqrt_f64(1.0 + ax * ax)));
+    }
+    if x < 0.0 { return -r; }
+    return r;
+}
+
+fn asinh_f32(x: f32) -> f32 effect(pure) { return asinh_f64(x as f64) as f32; }
+
+fn acosh_f64(x: f64) -> f64 effect(pure) {
+    if x < 1.0 { return nan_f64(); }
+    if x > 1.0e8 { return log_f64(x) + MATH_LN2; }
+    let t: f64 = x - 1.0;
+    return log1p_f64(t + sqrt_f64(2.0 * t + t * t));
+}
+
+fn acosh_f32(x: f32) -> f32 effect(pure) { return acosh_f64(x as f64) as f32; }
+
+fn atanh_f64(x: f64) -> f64 effect(pure) {
+    let ax: f64 = abs_f64(x);
+    if ax > 1.0 { return nan_f64(); }
+    if ax == 1.0 { return copysign_f64(inf_f64(), x); }
+    let r: f64 = 0.5 * log1p_f64(2.0 * ax / (1.0 - ax));
+    if x < 0.0 { return -r; }
+    return r;
+}
+
+fn atanh_f32(x: f32) -> f32 effect(pure) { return atanh_f64(x as f64) as f32; }
+
+fn degrees_f64(rad: f64) -> f64 effect(pure) { return rad * (180.0 / MATH_PI); }
+fn radians_f64(deg: f64) -> f64 effect(pure) { return deg * (MATH_PI / 180.0); }
+
+@test
+fn test_math_v012_full_c99_libm_and_rodata_slice() -> u64 effect(pure) {
+    // #39: Verify 64B-aligned `.rodata` numeric slice constant
+    if MATH_FACTORIALS_F64.len != 16u64 { return 1u64; }
+    if abs_f64(MATH_FACTORIALS_F64[5u64] - 120.0) > 1.0e-12 { return 2u64; }
+    if abs_f64(MATH_FACTORIALS_F64[10u64] - 3628800.0) > 1.0e-9 { return 3u64; }
+
+    // IEEE-754 classification & manipulation
+    if !isnan_f64(nan_f64()) || isnan_f64(1.0) { return 4u64; }
+    if !isinf_f64(inf_f64()) || !isinf_f64(neg_inf_f64()) { return 5u64; }
+    if !isfinite_f64(42.0) || isfinite_f64(inf_f64()) || isfinite_f64(nan_f64()) { return 6u64; }
+    if copysign_f64(3.5, -1.0) != -3.5 || !signbit_f64(-0.0) { return 7u64; }
+    let mut fe: i64 = 0i64;
+    let fm: f64 = frexp_f64(12.0, fe);
+    if abs_f64(fm - 0.75) > 1.0e-15 || fe != 4i64 { return 8u64; }
+    if abs_f64(ldexp_f64(0.75, 4i64) - 12.0) > 1.0e-15 { return 9u64; }
+
+    // Full C99 libm accuracy checks
+    if abs_f64(pow_f64(2.5, 3.2) - 18.767569280959865) > 1.0e-11 { return 10u64; }
+    if abs_f64(cbrt_f64(-27.0) - (-3.0)) > 1.0e-13 { return 11u64; }
+    if abs_f64(hypot_f64(3.0e150, 4.0e150) - 5.0e150) > 1.0e137 { return 12u64; }
+    if abs_f64(expm1_f64(1.0e-8) - 1.000000005e-8) > 1.0e-17 { return 13u64; }
+    if abs_f64(log1p_f64(1.0e-8) - 9.99999995e-9) > 1.0e-17 { return 14u64; }
+    if abs_f64(log2_f64(1024.0) - 10.0) > 1.0e-12 { return 15u64; }
+    if abs_f64(log10_f64(1000.0) - 3.0) > 1.0e-12 { return 16u64; }
+    if abs_f64(tan_f64(MATH_FRAC_PI_4) - 1.0) > 1.0e-13 { return 17u64; }
+    if abs_f64(asin_f64(0.5) - (MATH_PI / 6.0)) > 1.0e-13 { return 18u64; }
+    if abs_f64(acos_f64(0.5) - (MATH_PI / 3.0)) > 1.0e-13 { return 19u64; }
+    if abs_f64(atan_f64(1.0) - MATH_FRAC_PI_4) > 1.0e-13 { return 20u64; }
+    if abs_f64(sinh_f64(1.0) - 1.1752011936438014) > 1.0e-13 { return 21u64; }
+    if abs_f64(cosh_f64(1.0) - 1.5430806348152437) > 1.0e-13 { return 22u64; }
+    if abs_f64(asinh_f64(sinh_f64(1.2)) - 1.2) > 1.0e-12 { return 23u64; }
+    if abs_f64(acosh_f64(cosh_f64(1.2)) - 1.2) > 1.0e-12 { return 24u64; }
+    if abs_f64(atanh_f64(tanh_f64(0.7)) - 0.7) > 1.0e-12 { return 25u64; }
+    if abs_f64(fmod_f64(5.5, 2.0) - 1.5) > 1.0e-14 { return 26u64; }
+    if trunc_f64(-2.7) != -2.0 || round_f64(-2.6) != -3.0 { return 27u64; }
+    return 0u64;
 }
 
 @test

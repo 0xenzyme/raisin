@@ -918,6 +918,7 @@ fn rebase_expr(
         ExprKind::FloatLit { value, is_f32 } => ExprKind::FloatLit { value: *value, is_f32: *is_f32 },
         ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
         ExprKind::ByteStrLit(v) => ExprKind::ByteStrLit(v.clone()),
+        ExprKind::ArrayLit(elems) => ExprKind::ArrayLit(elems.iter().map(|e| e + e_off).collect()),
         ExprKind::Ident(s) => {
             if s.contains("::") {
                 if let Some(target) = env.qual_const.get(s) {

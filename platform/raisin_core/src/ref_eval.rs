@@ -605,7 +605,11 @@ pub fn eval_fn_with_config(
                     let blob = module.rodata.get(*rodata_id as usize)
                         .ok_or_else(|| format!("invalid rodata_id {}", rodata_id))?
                         .clone();
-                    regs[*dst as usize] = heap.alloc_slice_from_bytes(PrimType::U8, blob);
+                    let elem = match cur.mf.vreg_types.get(*dst as usize) {
+                        Some(MirType::Slice { elem, .. }) => *elem,
+                        _ => PrimType::U8,
+                    };
+                    regs[*dst as usize] = heap.alloc_slice_from_bytes(elem, blob);
                     regs[*len_dst as usize] = Val::Int(*len);
                 }
                 MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {

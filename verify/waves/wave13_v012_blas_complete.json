@@ -1,0 +1,54 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.12",
+  "wave": "wave13_v012_4prefix_blas_c99_libm_issue39_rodata_slices",
+  "status": "PASS",
+  "blueprint": "docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md",
+  "issues_closed_in_v012": [39],
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V12Soundness.lean",
+    "v012_public_theorems": 28,
+    "lean_public_theorem_count": 660,
+    "lean_total_theorem_count": 792,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 172,
+    "regression_total": 172,
+    "disk_twins_passed": 93,
+    "disk_twins_total": 93,
+    "live_pass_mutants_killed": 98,
+    "live_pass_mutants_total": 98,
+    "mutation_kill": 270,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "scientific_stdlib_and_parity": {
+    "new_or_expanded_modules": [
+      "stdlib/math.rsn",
+      "stdlib/complex.rsn",
+      "stdlib/blas_ext.rsn",
+      "stdlib/blas_complex.rsn"
+    ],
+    "total_stdlib_modules": 30,
+    "blas_prefixes": ["S", "D", "C", "Z"],
+    "c99_libm_parity_max_err_f64": 1e-12,
+    "complex_blas_3m_gemm_parity_max_err_f64": 1e-11,
+    "reference_oracle_versions": {
+      "numpy": "2.0.2",
+      "scipy": "1.13.1"
+    },
+    "parity_failures": 0
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "target_arch": "x86_64-unknown-linux-none (ELF64 ET_EXEC & ET_REL + DWARF v4 .debug_line + 64B .rodata)",
+    "profiles": {
+      "dispatch": { "stack_compile_ms": 70.54, "dwarf_compile_ms": 69.34, "obj_compile_ms": 69.79, "elf_kib": 40.0, "elf_dwarf_kib": 44.9, "obj_dwarf_kib": 34.9, "peak_fmas_per_k_iter": 24, "k_loop_spills": 0, "rodata_align_bytes": 64 },
+      "avx512":   { "stack_compile_ms": 67.82, "dwarf_compile_ms": 69.22, "obj_compile_ms": 69.49, "elf_kib": 36.0, "elf_dwarf_kib": 40.7, "obj_dwarf_kib": 30.7, "peak_fmas_per_k_iter": 24, "k_loop_spills": 0, "rodata_align_bytes": 64 },
+      "avx2":     { "stack_compile_ms": 68.69, "dwarf_compile_ms": 68.86, "obj_compile_ms": 67.07, "elf_kib": 32.0, "elf_dwarf_kib": 36.5, "obj_dwarf_kib": 29.0, "peak_fmas_per_k_iter": 8,  "k_loop_spills": 0, "rodata_align_bytes": 64 },
+      "scalar":   { "stack_compile_ms": 68.28, "dwarf_compile_ms": 68.70, "obj_compile_ms": 68.69, "elf_kib": 32.0, "elf_dwarf_kib": 36.2, "obj_dwarf_kib": 26.9, "peak_fmas_per_k_iter": 1,  "k_loop_spills": 0, "rodata_align_bytes": 64 }
+    }
+  }
+}

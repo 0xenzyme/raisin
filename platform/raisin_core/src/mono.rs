@@ -472,6 +472,10 @@ impl<'a> MonoCtx<'a> {
                     ExprKind::StructLit { name, type_args: rew_ta, fields }
                 }
             }
+            ExprKind::ArrayLit(elems) => {
+                for &e in &elems { self.rewrite_expr_in_place(e); }
+                ExprKind::ArrayLit(elems)
+            }
             other => other,
         };
         self.out.exprs[eid as usize] = ExprNode { kind: new_kind, span: sp };
@@ -547,6 +551,7 @@ impl<'a> MonoCtx<'a> {
             ExprKind::FloatLit { value, is_f32 } => ExprKind::FloatLit { value, is_f32 },
             ExprKind::BoolLit(b) => ExprKind::BoolLit(b),
             ExprKind::ByteStrLit(v) => ExprKind::ByteStrLit(v),
+            ExprKind::ArrayLit(elems) => ExprKind::ArrayLit(elems.iter().map(|&e| self.clone_expr_subst(e, subst)).collect()),
             ExprKind::Ident(s) => ExprKind::Ident(s),
             ExprKind::GenericIdent { name, type_args } => ExprKind::GenericIdent {
                 name,

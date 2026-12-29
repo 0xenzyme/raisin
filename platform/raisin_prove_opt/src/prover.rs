@@ -4885,6 +4885,8 @@ fn transfer_single_inst_non_diag(
             env.insert_slice_len(*dst, *len_dst);
             env.insert_interval(*len_dst, Interval::exact(*len as i128));
             if *len > 0 { env.insert_nonzero(*len_dst); }
+            // v0.12 (#39): Every `.rodata` blob is 64-byte aligned in ELF64 ET_EXEC & ET_REL.
+            env.insert_aligned64(*dst);
         }
         MirInst::AggregateGet { dst, agg, field_idx, .. } => {
             let agg_origins = env.region_origins.get(agg).cloned();

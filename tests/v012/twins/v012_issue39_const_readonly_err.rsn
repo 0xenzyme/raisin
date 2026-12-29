@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_TYPE_MISMATCH")
+module tests::v012::twins::v012_issue39_const_readonly_err;
+
+const T: MutSlice<u64> = [1u64, 2u64, 3u64];
+
+fn read_first() -> u64 effect(pure) {
+    return T[0u64];
+}

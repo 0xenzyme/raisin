@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v012::twins::v012_bitcast_type_ok;
+
+fn f32_bits(x: f32) -> u32 effect(pure) {
+    return bit::f32_to_bits(x);
+}

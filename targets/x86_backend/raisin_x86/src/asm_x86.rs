@@ -1286,6 +1286,8 @@ impl X86Asm {
     pub fn mulsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x59, dst, src); }
     pub fn divsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x5E, dst, src); }
     pub fn sqrtsd(&mut self, dst: u8, src: u8) { self.scalar_fp_op(true, 0x51, dst, src); }
+    /// Scalar SSE `rsqrtss xmm_dst, xmm_src` (`F3 0F 52 /r`) — 12-bit hardware reciprocal sqrt approximation.
+    pub fn rsqrtss(&mut self, dst: u8, src: u8) { self.scalar_fp_op(false, 0x52, dst, src); }
 
     /// `cpuid` (`0F A2`) — queries hardware ISA flags (`eax`/`ecx` in -> `eax,ebx,ecx,edx` out).
     pub fn cpuid(&mut self) {
@@ -1774,6 +1776,8 @@ impl X86Asm {
     pub fn vfnmadd132ps_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_zmm(0x9C, dst, src1, src2); }
     pub fn vfnmadd213ps_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_zmm(0xAC, dst, src1, src2); }
     pub fn vfnmadd231ps_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_zmm(0xBC, dst, src1, src2); }
+    /// AVX-512 complex interleaved FMA `vfmaddsub231ps zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F38.W0 B6 /r`).
+    pub fn vfmaddsub231ps_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_zmm(0xB6, dst, src1, src2); }
 
     /// AVX-512 VPCLMULQDQ 512-bit carryless multiply: `vpclmulqdq zmm_dst, zmm_src1, zmm_src2, imm8`
     /// Encoding: `EVEX.512.66.0F3A.WIG 44 /r ib`
@@ -2235,6 +2239,8 @@ impl X86Asm {
     pub fn vfnmadd132ps_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_ymm(0x9C, dst, src1, src2); }
     pub fn vfnmadd213ps_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_ymm(0xAC, dst, src1, src2); }
     pub fn vfnmadd231ps_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_ymm(0xBC, dst, src1, src2); }
+    /// AVX2 complex interleaved FMA `vfmaddsub231ps ymm_dst, ymm_src1, ymm_src2` (`VEX.256.66.0F38.W0 B6 /r`).
+    pub fn vfmaddsub231ps_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_ps_ymm(0xB6, dst, src1, src2); }
     pub fn vsqrtps_ymm(&mut self, dst: u8, src: u8) {
         self.vex3(1, 0, true, false, dst, 0, 0, src);
         self.emit(0x51);
@@ -2466,6 +2472,8 @@ impl X86Asm {
         self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
     pub fn vfmadd231pd_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_pd_zmm(0xB8, dst, src1, src2); }
+    /// AVX-512 complex interleaved FMA `vfmaddsub231pd zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F38.W1 B6 /r`).
+    pub fn vfmaddsub231pd_zmm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_pd_zmm(0xB6, dst, src1, src2); }
 
     /// `vsqrtpd zmm_dst, zmm_src` (`EVEX.512.66.0F.W1 51 /r`)
     pub fn vsqrtpd_zmm(&mut self, dst: u8, src: u8) {
@@ -2503,6 +2511,8 @@ impl X86Asm {
         self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
     pub fn vfmadd231pd_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_pd_ymm(0xB8, dst, src1, src2); }
+    /// AVX2 complex interleaved FMA `vfmaddsub231pd ymm_dst, ymm_src1, ymm_src2` (`VEX.256.66.0F38.W1 B6 /r`).
+    pub fn vfmaddsub231pd_ymm(&mut self, dst: u8, src1: u8, src2: u8) { self.vfma_pd_ymm(0xB6, dst, src1, src2); }
 
     /// `vsqrtpd ymm_dst, ymm_src` (`VEX.256.66.0F.WIG 51 /r`)
     pub fn vsqrtpd_ymm(&mut self, dst: u8, src: u8) {

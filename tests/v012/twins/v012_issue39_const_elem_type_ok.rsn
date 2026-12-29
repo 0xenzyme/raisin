@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v012::twins::v012_issue39_const_elem_type_ok;
+
+const T: Slice<f64> = [-1.0, 0.5, 2.0];
+
+fn sum3() -> f64 effect(pure) {
+    return T[0u64] + T[1u64] + T[2u64];
+}

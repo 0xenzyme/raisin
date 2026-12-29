@@ -1426,6 +1426,103 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
     };
     push(&mut results, "MUT-92", "v011_dispatch", "v011_strip_runtime_cpu_caps_dispatch_mutant", k92);
 
+    // ========================================================================
+    // Wave-13 v0.12 #39 `.rodata` Const Numeric Slices, C99 libm, Complex & 4-Prefix BLAS Mutants (MUT-93..MUT-98)
+    // ========================================================================
+
+    // MUT-93 (#39): Mutant dropping Aligned64 or static len on `.rodata` numeric const slice
+    let k93 = {
+        let src = "module mut93; const T: Slice<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32, 15.0f32, 16.0f32]; @verify(strict) fn f() -> f32 effect(pure) { let v: v16f32 = simd::load::<v16f32>(T, 0u64); return simd::hsum(v); }";
+        let mut m = compile_to_mir(src).unwrap();
+        let ps = prove_module(&mut m).unwrap();
+        if ps.unproven_ops == 0 && ps.aligned64_ops >= 1 && !m.rodata.is_empty() && m.rodata[0].len() == 64 {
+            Some("v0.12 #39 proves Aligned64 + static len=16 on 64B-aligned .rodata Slice<f32>".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-93", "v012_rodata_prover", "v012_issue39_drop_rodata_align64_or_len_mutant", k93);
+
+    // MUT-94 (#39): Mutant allowing mutation or OOB indexing on const `.rodata` numeric slice
+    let k94 = {
+        let bad_mut = "module mut94a; const T: Slice<f64> = [1.0, 2.0]; fn bad() -> void effect(pure) { let s: Slice<f64> = T; s[0u64] = 3.0; }";
+        let bad_oob = "module mut94b; const T: Slice<f64> = [1.0, 2.0]; @verify(strict) fn bad() -> f64 effect(pure) { return T[2u64]; }";
+        let e1 = compile_to_mir(bad_mut).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        let e2 = compile_to_mir(bad_oob).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if matches!(e1, Err(ref es) if es.iter().any(|d| d.code == "E_IMMUT_SLICE"))
+            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"))
+        {
+            Some("v0.12 #39 rejects write (E_IMMUT_SLICE) and OOB read (E_BOUNDS_UNPROVEN) on const .rodata slice".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-94", "v012_rodata_safety", "v012_issue39_const_slice_mut_or_oob_mutant", k94);
+
+    // MUT-95 (BitCast & Quake III): Mutant breaking IEEE-754 BitCast roundtrip or type checking
+    let k95 = {
+        let src = "module mut95; fn f(x: f32) -> u32 effect(pure) { return bit::f32_to_bits(bit::bits_to_f32(bit::f32_to_bits(x))); }";
+        let mut m = compile_to_mir(src).unwrap();
+        let has_bc = m.funcs[0].blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::BitCast { .. }));
+        prove_module(&mut m).unwrap();
+        let mut h = EvalHeap::default();
+        let r = eval_fn(&m, "f", &[Val::F32(1.0)], &mut h);
+        if has_bc && r == Ok(Val::Int(0x3f800000)) {
+            Some("v0.12 BitCast preserves exact 0x3f800000 IEEE-754 representation".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-95", "v012_bitcast", "v012_bitcast_ieee754_roundtrip_mutant", k95);
+
+    // MUT-96 (C99 libm): Mutant regressing full C99 libm stdlib/math.rsn accuracy
+    let k96 = {
+        let p = repo_root.join("stdlib/math.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                prove_module(&mut m).ok();
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if eval_fn(&m, "test_math_v012_full_c99_libm_and_rodata_slice", &[], &mut h) == Ok(Val::Int(0)) {
+                    Some("v0.12 stdlib::math passes full C99 libm + .rodata table suite at O3".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-96", "v012_libm", "v012_stdlib_math_c99_libm_regression_mutant", k96);
+
+    // MUT-97 (BLAS Ext): Mutant breaking strided/banded/packed/blocked BLAS in stdlib/blas_ext.rsn
+    let k97 = {
+        let p = repo_root.join("stdlib/blas_ext.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                let ps_ok = prove_module(&mut m).map(|s| s.unproven_ops == 0).unwrap_or(false);
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if ps_ok && eval_fn(&m, "test_blas_ext_strided_banded_packed_and_blocked", &[], &mut h) == Ok(Val::Int(0)) {
+                    Some("v0.12 stdlib::blas_ext proves 0 unproven ops and passes strided/banded/packed/L3 suite".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-97", "v012_blas_ext", "v012_stdlib_blas_ext_strided_banded_packed_mutant", k97);
+
+    // MUT-98 (Complex BLAS): Mutant breaking 3M Gauss complex GEMM / Hermitian BLAS in stdlib/blas_complex.rsn
+    let k98 = {
+        let p = repo_root.join("stdlib/blas_complex.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                let ps_ok = prove_module(&mut m).map(|s| s.unproven_ops == 0).unwrap_or(false);
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if ps_ok && eval_fn(&m, "test_blas_complex_l1_l2_l3_3m_and_hermitian", &[], &mut h) == Ok(Val::Int(0)) {
+                    Some("v0.12 stdlib::blas_complex proves 0 unproven ops and passes C/Z L1/L2/L3 + 3M GEMM suite".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-98", "v012_blas_complex", "v012_stdlib_blas_complex_3m_gemm_mutant", k98);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1642,6 +1739,17 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "pack_a_panel_bijective_bounds",
         "cpuid_dispatch_avx512_requires_osxsave_and_xcr0",
         "buggy_unguarded_avx512_without_xcr0_sigill",
+        "rodata_align64_mod_zero",
+        "rodata_vaddr_plus_offset_aligned64",
+        "buggy_unaligned_rodata_offset_faults",
+        "packed_lower_idx_in_bounds",
+        "packed_lower_idx_injective",
+        "band_flat_idx_in_bounds",
+        "netlib_stride_pos_negative_bounds",
+        "complex_3m_gauss_eq_4m",
+        "hermitian_self_product_imag_zero",
+        "quake3_magic_f32_one_in_normal_range",
+        "blocked_trsm_panel_progress",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

@@ -270,11 +270,11 @@ pub fn compile_module_x86_with_features(
     let specialized = specialize_static_cpu_caps(module, features);
     let module = specialized.as_ref().unwrap_or(module);
     let cpu = features.effective_target();
-    // Pack `.rodata` blobs 16-byte aligned with exact deterministic offsets
+    // Pack `.rodata` blobs 64-byte aligned (#39) so const numeric slices support aligned AVX-512/AVX2 loads!
     let mut rodata = Vec::new();
     let mut rodata_offsets = Vec::with_capacity(module.rodata.len() + 2);
     for blob in &module.rodata {
-        while rodata.len() % 16 != 0 {
+        while rodata.len() % 64 != 0 {
             rodata.push(0);
         }
         rodata_offsets.push(rodata.len());

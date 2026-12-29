@@ -1527,4 +1527,63 @@ fn q_rsqrt_f64(x: f64) -> f64 effect(pure) {
             );
         }
     }
+
+    #[test]
+    fn oracle_verifies_v012_rodata_align64_and_complex_fma() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        // 1. Decode new Wave-13 v0.12 complex FMA & rsqrtss encoders
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+        a.vfmaddsub231ps_ymm(4, 5, 6); expected.push(("vfmaddsub231ps", "ymm6"));
+        a.vfmaddsub231pd_ymm(8, 9, 10); expected.push(("vfmaddsub231pd", "ymm10"));
+        a.vfmaddsub231ps_zmm(16, 17, 18); expected.push(("vfmaddsub231ps", "zmm18"));
+        a.vfmaddsub231pd_zmm(20, 21, 22); expected.push(("vfmaddsub231pd", "zmm22"));
+        a.rsqrtss(0, 1); expected.push(("rsqrtss", "xmm1"));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+        a.finalize().unwrap();
+        let obj_ops = wrap_asm_as_obj(a, "oracle_v012_ops");
+        let insns = disassemble_and_check_clean(&obj_ops, "v012_ops");
+        assert_eq!(insns.len(), expected.len(), "v0.12 op count mismatch:\n{}", insns.join("\n"));
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(g.starts_with(exp_mnem), "v0.12 insn #{}: expected `{}`, got `{}`", i, exp_mnem, g);
+            if !exp_sub.is_empty() {
+                assert!(g.contains(exp_sub), "v0.12 insn #{}: expected `{}` in `{}`", i, exp_sub, g);
+            }
+        }
+
+        // 2. #39: 64-byte aligned `.rodata` numeric const slices in both ET_EXEC and ET_REL + vmovaps/vmovapd
+        let src = r#"
+module m_v012_rodata;
+const TAB_F32: Slice<f32> = [0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32, 2.5f32, 3.0f32, 3.5f32, 4.0f32, 4.5f32, 5.0f32, 5.5f32, 6.0f32, 6.5f32, 7.0f32, 7.5f32];
+const TAB_F64: Slice<f64> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+fn sum_tables() -> f64 effect(pure) {
+    let v: v16f32 = simd::load::<v16f32>(TAB_F32, 0u64);
+    let w: v8f64 = simd::load::<v8f64>(TAB_F64, 0u64);
+    return (simd::hsum(v) as f64) + simd::hsum(w);
+}
+fn main() -> i32 effect(pure) {
+    let s: f64 = sum_tables();
+    if s > 90.0 { return 0i32; }
+    return 1i32;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        let ps = prove_module(&mut mir).unwrap();
+        assert_eq!(ps.unproven_ops, 0, "#39 const numeric slices must prove 0 unproven ops");
+        assert!(ps.aligned64_ops >= 2, "#39 const numeric slices must prove Aligned64 for SIMD loads");
+        optimize_module(&mut mir, OptLevel::O3);
+        let cm = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Avx512), OptLevel::O3).unwrap();
+        assert!(!cm.rodata.is_empty(), "#39 .rodata must hold numeric table bytes");
+        assert!(!cm.rodata_offsets.is_empty(), "#39 .rodata_offsets must be populated");
+        assert!(cm.rodata_offsets.iter().all(|&off| off % 64 == 0), "#39 numeric rodata entries must be 64B aligned: {:?}", cm.rodata_offsets);
+        let exec = emit_elf64_exec(&cm).unwrap();
+        assert_eq!(&exec[0..4], b"\x7fELF");
+        let obj = emit_elf64_obj(&cm);
+        let dis = disassemble_and_check_clean(&obj, "v012_rodata").join("\n");
+        assert!(dis.contains("vmovaps") || dis.contains("vmovups"), "#39 AVX-512 load from .rodata missing:\n{}", dis);
+    }
 }

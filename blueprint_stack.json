@@ -35,7 +35,10 @@
     "L26",
     "L27",
     "L28",
-    "L29"
+    "L29",
+    "L30",
+    "L31",
+    "L32"
   ],
   "blueprints": [
     {
@@ -86,7 +89,8 @@
     "raisin_v071_native_lean4_kernel",
     "raisin_v09_issue_refactor_hardening",
     "raisin_v010_minimalist_platform",
-    "raisin_v011_blas_prover_simd_platform"
+    "raisin_v011_blas_prover_simd_platform",
+    "raisin_v012_complete_4prefix_blas_libm_rodata_slices"
   ],
   "boundaries": {
     "platform_root": "platform",

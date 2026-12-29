@@ -142,3 +142,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 960
   - estimate_basis: wave12_v011_blas.json verification & benchmark receipt (~240 LOC) + verified unified per-column medal GRAND_TABLE_V011.md (~180 LOC) + README.md & docs/GUIDE.md v0.11 BLAS/NumPy/SciPy/Pandas/FFI updates (~420 LOC) + M-013.sh chaining PLT-013/X86-013/VER-013/M-012 & b3ehive validate (~120 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-014] Wave-13 `v0.12` Complete 4-Prefix Netlib BLAS (`S`/`D`/`C`/`Z`), Full C99 `libm`, `#39` 64B-Aligned `.rodata` Const Numeric Slices & Blocked L3 (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.12 Stack (`plt#PLT-014` + `x86#X86-014` + `ver#VER-014`), Close `#39` (`const T: Slice<f32|f64|u64|...> = [...]` in 64B-aligned `.rodata`), Run Out-of-Tree Netlib CBLAS/OpenBLAS & C99 `libm` Differential Parity Audit (`0` Failures Across `S`/`D`/`C`/`Z` L1/L2/L3 + Banded/Packed + Full `math`), Record `verify/waves/wave13_v012_blas_complete.json`, Render & Mechanically Lint Unified Per-Column Medal `verify/GRAND_TABLE_V012.md` & `README.md`, Preserve `M-001.sh`–`M-013.sh` / `VER-007.sh`–`VER-013.sh` / `formal/coverage_obligations.json` Untouched & Green (`0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`), and Certify Full `b3ehive` Stack
+  - layer: L32
+  - depends_on: [M-013, x86#X86-014, ver#VER-014]
+  - owned_paths: verify/waves/wave13_v012_blas_complete.json, verify/GRAND_TABLE_V012.md, README.md, docs/GUIDE.md, verify/gates/M-014.sh
+  - oracle: verify/gates/M-014.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: wave13_v012_blas_complete.json receipt (~220 LOC) + verified unified GRAND_TABLE_V012.md (~160 LOC) + README.md & docs/GUIDE.md v0.12 updates (~360 LOC) + M-014.sh chaining PLT-014/X86-014/VER-014/M-013 (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

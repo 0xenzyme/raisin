@@ -629,7 +629,7 @@ enum ConstVal {
     Int(PrimType, u64),
     Float(PrimType, u64),
     Bool(bool),
-    Bytes(u32, u64),
+    Slice { elem: PrimType, rodata_id: u32, len: u64 },
 }
 
 struct FnSig {
@@ -972,7 +972,7 @@ fn const_val_type(cv: &ConstVal) -> MirType {
     match cv {
         ConstVal::Int(p, _) | ConstVal::Float(p, _) => MirType::Prim(*p),
         ConstVal::Bool(_) => MirType::Prim(PrimType::Bool),
-        ConstVal::Bytes(_, _) => MirType::Slice { elem: PrimType::U8, region: None, prov: Provenance::Owned(0) },
+        ConstVal::Slice { elem, .. } => MirType::Slice { elem: *elem, region: None, prov: Provenance::Owned(0) },
     }
 }
 
@@ -981,7 +981,7 @@ fn const_val_matches_type(cv: &ConstVal, expected: &MirType) -> bool {
         (ConstVal::Int(p, _), MirType::Prim(ep)) => p == ep && ep.is_int(),
         (ConstVal::Float(p, _), MirType::Prim(ep)) => p == ep && ep.is_float(),
         (ConstVal::Bool(_), MirType::Prim(PrimType::Bool)) => true,
-        (ConstVal::Bytes(_, _), MirType::Slice { elem: PrimType::U8, .. }) => true,
+        (ConstVal::Slice { elem, .. }, MirType::Slice { elem: ep, .. }) => elem == ep,
         _ => false,
     }
 }
@@ -1079,7 +1079,48 @@ fn eval_const_expr(
         ExprKind::BoolLit(b) => Some(ConstVal::Bool(*b)),
         ExprKind::ByteStrLit(bytes) => {
             let id = intern_rodata(bytes, rodata, rodata_dedup);
-            Some(ConstVal::Bytes(id, bytes.len() as u64))
+            Some(ConstVal::Slice { elem: PrimType::U8, rodata_id: id, len: bytes.len() as u64 })
+        }
+        ExprKind::ArrayLit(elems) => {
+            let elem_prim = match expected_ty {
+                MirType::Slice { elem, .. } => *elem,
+                MirType::MutSlice { .. } => {
+                    errs.push(Diagnostic::err("E_TYPE_MISMATCH", "const slice literal is read-only (.rodata) and requires Slice<T>, not MutSlice<T>", node.span));
+                    return None;
+                }
+                _ => {
+                    errs.push(Diagnostic::err("E_TYPE_MISMATCH", "const array literal requires an explicit Slice<T> type annotation", node.span));
+                    return None;
+                }
+            };
+            let elem_ty = MirType::Prim(elem_prim);
+            let elem_sz = elem_prim.byte_size().max(1) as usize;
+            let mut bytes = Vec::with_capacity(elems.len().saturating_mul(elem_sz));
+            for &el_id in elems {
+                let cv = eval_const_expr(ast, el_id, &elem_ty, consts, rodata, rodata_dedup, errs)?;
+                if !const_val_matches_type(&cv, &elem_ty) {
+                    errs.push(Diagnostic::err(
+                        "E_TYPE_MISMATCH",
+                        format!("const slice element type mismatch: expected {:?}, got {:?}", elem_ty, const_val_type(&cv)),
+                        ast.expr(el_id).span,
+                    ));
+                    return None;
+                }
+                match (elem_prim, cv) {
+                    (PrimType::U8, ConstVal::Int(_, v)) => bytes.push(v as u8),
+                    (PrimType::Bool, ConstVal::Bool(b)) => bytes.push(if b { 1 } else { 0 }),
+                    (PrimType::I32 | PrimType::U32, ConstVal::Int(_, v)) => bytes.extend_from_slice(&(v as u32).to_le_bytes()),
+                    (PrimType::I64 | PrimType::U64, ConstVal::Int(_, v)) => bytes.extend_from_slice(&v.to_le_bytes()),
+                    (PrimType::F32, ConstVal::Float(_, bits)) => bytes.extend_from_slice(&(bits as u32).to_le_bytes()),
+                    (PrimType::F64, ConstVal::Float(_, bits)) => bytes.extend_from_slice(&bits.to_le_bytes()),
+                    _ => {
+                        errs.push(Diagnostic::err("E_CONST_EVAL", format!("unsupported const slice element type {:?}", elem_prim), ast.expr(el_id).span));
+                        return None;
+                    }
+                }
+            }
+            let id = intern_rodata(&bytes, rodata, rodata_dedup);
+            Some(ConstVal::Slice { elem: elem_prim, rodata_id: id, len: elems.len() as u64 })
         }
         ExprKind::Ident(name) => {
             if let Some(cv) = consts.get(name.as_str()) {
@@ -1237,6 +1278,38 @@ fn eval_const_expr(
                             None
                         }
                     }
+                }
+                (ConstVal::Float(p1, a_bits), ConstVal::Float(p2, b_bits)) if p1 == p2 => {
+                    let res_bits = if p1 == PrimType::F32 {
+                        let a = f32::from_bits(a_bits as u32);
+                        let b = f32::from_bits(b_bits as u32);
+                        let r = match op {
+                            BinOp::Add => a + b,
+                            BinOp::Sub => a - b,
+                            BinOp::Mul => a * b,
+                            BinOp::Div if b != 0.0f32 => a / b,
+                            _ => {
+                                errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported float binary op in const expression", node.span));
+                                return None;
+                            }
+                        };
+                        r.to_bits() as u64
+                    } else {
+                        let a = f64::from_bits(a_bits);
+                        let b = f64::from_bits(b_bits);
+                        let r = match op {
+                            BinOp::Add => a + b,
+                            BinOp::Sub => a - b,
+                            BinOp::Mul => a * b,
+                            BinOp::Div if b != 0.0 => a / b,
+                            _ => {
+                                errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported float binary op in const expression", node.span));
+                                return None;
+                            }
+                        };
+                        r.to_bits()
+                    };
+                    Some(ConstVal::Float(p1, res_bits))
                 }
                 (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
                     BinOp::And => Some(ConstVal::Bool(a && b)),
@@ -3114,6 +3187,36 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::RodataSlice { dst, len_dst, rodata_id, len });
                 dst
             }
+            ExprKind::ArrayLit(elems) => {
+                let expected_slice = match hint {
+                    Some(t @ MirType::Slice { .. }) => t.clone(),
+                    Some(MirType::MutSlice { .. }) => {
+                        self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "array literal produces read-only Slice<T>, not MutSlice<T>", sp));
+                        return self.alloc_vreg(MirType::Slice { elem: PrimType::U8, region: None, prov: Provenance::Owned(0) }, None);
+                    }
+                    _ => {
+                        let inferred = elems.first().and_then(|&first| match &self.ast.expr(first).kind {
+                            ExprKind::FloatLit { is_f32: true, .. } => Some(PrimType::F32),
+                            ExprKind::FloatLit { is_f32: false, .. } => Some(PrimType::F64),
+                            ExprKind::BoolLit(_) => Some(PrimType::Bool),
+                            ExprKind::IntLit { suffix: Some(s), .. } => PrimType::from_name(s),
+                            ExprKind::IntLit { suffix: None, .. } => Some(PrimType::U64),
+                            _ => None,
+                        }).unwrap_or(PrimType::U64);
+                        MirType::Slice { elem: inferred, region: None, prov: Provenance::Owned(0) }
+                    }
+                };
+                if let Some(ConstVal::Slice { elem, rodata_id, len }) = eval_const_expr(
+                    self.ast, eid, &expected_slice, self.const_vals, self.rodata, self.rodata_dedup, self.errs,
+                ) {
+                    let dst = self.alloc_vreg(MirType::Slice { elem, region: None, prov: Provenance::Owned(0x8000_0000 | rodata_id) }, None);
+                    let len_dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                    self.emit(MirInst::RodataSlice { dst, len_dst, rodata_id, len });
+                    dst
+                } else {
+                    self.alloc_vreg(expected_slice, None)
+                }
+            }
             ExprKind::Ident(name) => {
                 if let Some((r, _)) = self.lookup_var(name) {
                     r
@@ -3134,8 +3237,8 @@ impl<'a> FnLower<'a> {
                             self.emit(MirInst::ConstBool { dst, val: b });
                             dst
                         }
-                        ConstVal::Bytes(rodata_id, len) => {
-                            let dst = self.alloc_vreg(MirType::Slice { elem: PrimType::U8, region: None, prov: Provenance::Owned(0x8000_0000 | rodata_id) }, None);
+                        ConstVal::Slice { elem, rodata_id, len } => {
+                            let dst = self.alloc_vreg(MirType::Slice { elem, region: None, prov: Provenance::Owned(0x8000_0000 | rodata_id) }, None);
                             let len_dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                             self.emit(MirInst::RodataSlice { dst, len_dst, rodata_id, len });
                             dst

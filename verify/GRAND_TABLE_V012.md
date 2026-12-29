@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+# Raisin v0.12 Wave-13 — Complete 4-Prefix Netlib BLAS (`S`/`D`/`C`/`Z`), Full C99 `libm`, Quake III `Q_rsqrt` & `#39` 64B-Aligned `.rodata` Numeric Slices Grand Table
+
+Certified `b3ehive v3.3` Wave-13 (**Raisin v0.12**, [`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`](../docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md)): delivers `#39` 64-byte aligned `.rodata` constant numeric slices (`const T: Slice<f32|f64|u64|...> = [...]` with static `.len` & `Aligned64`), zero-memory `MirInst::BitCast` (`movd`/`movq`) + Quake III `Q_rsqrt`, full freestanding C99 `libm` (`stdlib::math`), complete `Complex32`/`Complex64` arithmetic + Smith's division + transcendentals (`stdlib::complex`), complete Netlib strided L1 + Banded/Packed L2 + Blocked L3 (`stdlib::blas_ext`), and complete `C`/`Z` complex BLAS L1/L2/L3 including 3M Gauss BLIS `cgemm`/`zgemm` (`stdlib::blas_complex`), plus `vfmaddsub231ps`/`vfmaddsub231pd` (YMM/ZMM) and `rsqrtss` x86-64 encoders.
+
+Mechanized in Lean 4.29 ([`V12Soundness.lean`](../formal/Specs/V12Soundness.lean): `28` new public theorems, **`660`** total public / `792` total Lean theorems, `0 sorry`, `0 warnings`, standard axioms `{propext, Classical.choice, Quot.sound}` only; **`172/172`** twin regressions, **`93/93`** disk twins, **`98/98`** live pass mutants killed, `0` survivors, **`270`** total mutation kills, **`100.00/100`** formal score; `0` parity failures vs NumPy 2.0.2 / SciPy 1.13.1; [`wave13_v012_blas_complete.json`](waves/wave13_v012_blas_complete.json)).
+
+| Raisin v0.12 x86-64 Profile (5-Run Medians & Audits) | 4-Prefix BLAS+libm Compile (ms ↓) | +DWARF Compile (ms ↓) | `ET_REL` `.o` Compile (ms ↓) | ELF64 Size (KiB ↓) | `ET_REL`+DWARF (KiB ↓) | `.rodata` Align (B ↑) | Peak GEMM FMAs/iter (↑) | K-Loop Vec Spills (↓) | NumPy/SciPy Parity Fails (↓) | Lean Public Thms (↑) | Mut Kills (↑) | Formal Score (↑) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raisin v0.12 `--cpu dispatch` (CPUID+XGETBV)** | `70.54` | `69.34` | `69.79` | `40.0` | `34.9` | 🏅 `64` | 🏅 `24` | 🏅 `0` | 🏅 `0` | 🏅 `660` | 🏅 `270` | 🏅 `100.00` |
+| **Raisin v0.12 `--cpu avx512` (Static AVX-512)** | 🏅 `67.82` | 🥉 `69.22` | 🥉 `69.49` | 🥉 `36.0` | 🥉 `30.7` | 🏅 `64` | 🏅 `24` | 🏅 `0` | 🏅 `0` | 🏅 `660` | 🏅 `270` | 🏅 `100.00` |
+| **Raisin v0.12 `--cpu avx2` (Static AVX2)** | 🥉 `68.69` | 🥈 `68.86` | 🏅 `67.07` | 🏅 `32.0` | 🥈 `29.0` | 🏅 `64` | 🥉 `8` | 🏅 `0` | 🏅 `0` | 🏅 `660` | 🏅 `270` | 🏅 `100.00` |
+| **Raisin v0.12 `--cpu scalar` (Pure x86-64)** | 🥈 `68.28` | 🏅 `68.70` | 🥈 `68.69` | 🏅 `32.0` | 🏅 `26.9` | 🏅 `64` | `1` | 🏅 `0` | 🏅 `0` | 🏅 `660` | 🏅 `270` | 🏅 `100.00` |

@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::complex;
+
+import stdlib::math;
+
+// ============================================================================
+// Raisin v0.12 (Wave-13) Pure-`.rsn` Complex Numbers (`Complex32` / `Complex64`)
+//
+// Overflow-safe Smith's complex division, `hypot`-based modulus, principal-branch
+// `sqrt`/`log`/`exp`/`sin`/`cos`/`pow`, and interleaved `[re, im]` slice helpers
+// matching Netlib BLAS `C`/`Z` memory layout bit-for-bit.
+// ============================================================================
+
+struct Complex32 {
+    re: f32,
+    im: f32,
+}
+
+struct Complex64 {
+    re: f64,
+    im: f64,
+}
+
+// ---- Complex32 (`f32`) ----
+
+fn c32(re: f32, im: f32) -> Complex32 effect(pure) { return Complex32 { re: re, im: im }; }
+fn c32_zero() -> Complex32 effect(pure) { return Complex32 { re: 0.0f32, im: 0.0f32 }; }
+fn c32_one() -> Complex32 effect(pure) { return Complex32 { re: 1.0f32, im: 0.0f32 }; }
+fn c32_i() -> Complex32 effect(pure) { return Complex32 { re: 0.0f32, im: 1.0f32 }; }
+
+fn c32_from_polar(r: f32, theta: f32) -> Complex32 effect(pure) {
+    return Complex32 { re: r * math::cos_f32(theta), im: r * math::sin_f32(theta) };
+}
+
+fn c32_add(a: Complex32, b: Complex32) -> Complex32 effect(pure) {
+    return Complex32 { re: a.re + b.re, im: a.im + b.im };
+}
+
+fn c32_sub(a: Complex32, b: Complex32) -> Complex32 effect(pure) {
+    return Complex32 { re: a.re - b.re, im: a.im - b.im };
+}
+
+fn c32_neg(a: Complex32) -> Complex32 effect(pure) {
+    return Complex32 { re: -a.re, im: -a.im };
+}
+
+fn c32_conj(a: Complex32) -> Complex32 effect(pure) {
+    return Complex32 { re: a.re, im: -a.im };
+}
+
+fn c32_scale(a: Complex32, s: f32) -> Complex32 effect(pure) {
+    return Complex32 { re: a.re * s, im: a.im * s };
+}
+
+fn c32_mul(a: Complex32, b: Complex32) -> Complex32 effect(pure) {
+    return Complex32 {
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re,
+    };
+}
+
+/// Smith's overflow-safe complex division `a / b`.
+fn c32_div(a: Complex32, b: Complex32) -> Complex32 effect(pure) {
+    if math::abs_f32(b.re) >= math::abs_f32(b.im) {
+        let r: f32 = b.im / b.re;
+        let denom: f32 = b.re + b.im * r;
+        return Complex32 {
+            re: (a.re + a.im * r) / denom,
+            im: (a.im - a.re * r) / denom,
+        };
+    }
+    let r: f32 = b.re / b.im;
+    let denom: f32 = b.im + b.re * r;
+    return Complex32 {
+        re: (a.re * r + a.im) / denom,
+        im: (a.im * r - a.re) / denom,
+    };
+}
+
+fn c32_norm_sq(a: Complex32) -> f32 effect(pure) { return a.re * a.re + a.im * a.im; }
+fn c32_abs(a: Complex32) -> f32 effect(pure) { return math::hypot_f32(a.re, a.im); }
+fn c32_abs1(a: Complex32) -> f32 effect(pure) { return math::abs_f32(a.re) + math::abs_f32(a.im); }
+fn c32_arg(a: Complex32) -> f32 effect(pure) { return math::atan2_f32(a.im, a.re); }
+
+fn c32_exp(z: Complex32) -> Complex32 effect(pure) {
+    let er: f32 = math::exp_f32(z.re);
+    return Complex32 { re: er * math::cos_f32(z.im), im: er * math::sin_f32(z.im) };
+}
+
+fn c32_log(z: Complex32) -> Complex32 effect(pure) {
+    return Complex32 { re: math::log_f32(c32_abs(z)), im: c32_arg(z) };
+}
+
+fn c32_sqrt(z: Complex32) -> Complex32 effect(pure) {
+    let r: f32 = c32_abs(z);
+    if r == 0.0f32 { return c32_zero(); }
+    if z.re >= 0.0f32 {
+        let re: f32 = math::sqrt_f32(0.5f32 * (r + z.re));
+        return Complex32 { re: re, im: z.im / (2.0f32 * re) };
+    }
+    let im_mag: f32 = math::sqrt_f32(0.5f32 * (r - z.re));
+    let mut im: f32 = im_mag;
+    if z.im < 0.0f32 { im = -im_mag; }
+    return Complex32 { re: z.im / (2.0f32 * im), im: im };
+}
+
+fn c32_sin(z: Complex32) -> Complex32 effect(pure) {
+    return Complex32 {
+        re: math::sin_f32(z.re) * math::cosh_f32(z.im),
+        im: math::cos_f32(z.re) * math::sinh_f32(z.im),
+    };
+}
+
+fn c32_cos(z: Complex32) -> Complex32 effect(pure) {
+    return Complex32 {
+        re: math::cos_f32(z.re) * math::cosh_f32(z.im),
+        im: -math::sin_f32(z.re) * math::sinh_f32(z.im),
+    };
+}
+
+// ---- Complex64 (`f64`) ----
+
+fn c64(re: f64, im: f64) -> Complex64 effect(pure) { return Complex64 { re: re, im: im }; }
+fn c64_zero() -> Complex64 effect(pure) { return Complex64 { re: 0.0, im: 0.0 }; }
+fn c64_one() -> Complex64 effect(pure) { return Complex64 { re: 1.0, im: 0.0 }; }
+fn c64_i() -> Complex64 effect(pure) { return Complex64 { re: 0.0, im: 1.0 }; }
+
+fn c64_from_polar(r: f64, theta: f64) -> Complex64 effect(pure) {
+    return Complex64 { re: r * math::cos_f64(theta), im: r * math::sin_f64(theta) };
+}
+
+fn c64_add(a: Complex64, b: Complex64) -> Complex64 effect(pure) {
+    return Complex64 { re: a.re + b.re, im: a.im + b.im };
+}
+
+fn c64_sub(a: Complex64, b: Complex64) -> Complex64 effect(pure) {
+    return Complex64 { re: a.re - b.re, im: a.im - b.im };
+}
+
+fn c64_neg(a: Complex64) -> Complex64 effect(pure) {
+    return Complex64 { re: -a.re, im: -a.im };
+}
+
+fn c64_conj(a: Complex64) -> Complex64 effect(pure) {
+    return Complex64 { re: a.re, im: -a.im };
+}
+
+fn c64_scale(a: Complex64, s: f64) -> Complex64 effect(pure) {
+    return Complex64 { re: a.re * s, im: a.im * s };
+}
+
+fn c64_mul(a: Complex64, b: Complex64) -> Complex64 effect(pure) {
+    return Complex64 {
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re,
+    };
+}
+
+/// Smith's overflow-safe complex division `a / b`.
+fn c64_div(a: Complex64, b: Complex64) -> Complex64 effect(pure) {
+    if math::abs_f64(b.re) >= math::abs_f64(b.im) {
+        let r: f64 = b.im / b.re;
+        let denom: f64 = b.re + b.im * r;
+        return Complex64 {
+            re: (a.re + a.im * r) / denom,
+            im: (a.im - a.re * r) / denom,
+        };
+    }
+    let r: f64 = b.re / b.im;
+    let denom: f64 = b.im + b.re * r;
+    return Complex64 {
+        re: (a.re * r + a.im) / denom,
+        im: (a.im * r - a.re) / denom,
+    };
+}
+
+fn c64_norm_sq(a: Complex64) -> f64 effect(pure) { return a.re * a.re + a.im * a.im; }
+fn c64_abs(a: Complex64) -> f64 effect(pure) { return math::hypot_f64(a.re, a.im); }
+fn c64_abs1(a: Complex64) -> f64 effect(pure) { return math::abs_f64(a.re) + math::abs_f64(a.im); }
+fn c64_arg(a: Complex64) -> f64 effect(pure) { return math::atan2_f64(a.im, a.re); }
+
+fn c64_exp(z: Complex64) -> Complex64 effect(pure) {
+    let er: f64 = math::exp_f64(z.re);
+    return Complex64 { re: er * math::cos_f64(z.im), im: er * math::sin_f64(z.im) };
+}
+
+fn c64_log(z: Complex64) -> Complex64 effect(pure) {
+    return Complex64 { re: math::log_f64(c64_abs(z)), im: c64_arg(z) };
+}
+
+fn c64_sqrt(z: Complex64) -> Complex64 effect(pure) {
+    let r: f64 = c64_abs(z);
+    if r == 0.0 { return c64_zero(); }
+    if z.re >= 0.0 {
+        let re: f64 = math::sqrt_f64(0.5 * (r + z.re));
+        return Complex64 { re: re, im: z.im / (2.0 * re) };
+    }
+    let im_mag: f64 = math::sqrt_f64(0.5 * (r - z.re));
+    let mut im: f64 = im_mag;
+    if z.im < 0.0 { im = -im_mag; }
+    return Complex64 { re: z.im / (2.0 * im), im: im };
+}
+
+fn c64_sin(z: Complex64) -> Complex64 effect(pure) {
+    return Complex64 {
+        re: math::sin_f64(z.re) * math::cosh_f64(z.im),
+        im: math::cos_f64(z.re) * math::sinh_f64(z.im),
+    };
+}
+
+fn c64_cos(z: Complex64) -> Complex64 effect(pure) {
+    return Complex64 {
+        re: math::cos_f64(z.re) * math::cosh_f64(z.im),
+        im: -math::sin_f64(z.re) * math::sinh_f64(z.im),
+    };
+}
+
+fn c64_pow_real(z: Complex64, p: f64) -> Complex64 effect(pure) {
+    if p == 0.0 { return c64_one(); }
+    let r: f64 = c64_abs(z);
+    if r == 0.0 { return c64_zero(); }
+    return c64_from_polar(math::pow_f64(r, p), c64_arg(z) * p);
+}
+
+@test
+fn test_complex_arithmetic_and_transcendentals() -> u64 effect(pure) {
+    let a: Complex64 = c64(3.0, 4.0);
+    let b: Complex64 = c64(1.0, -2.0);
+    let p: Complex64 = c64_mul(a, b); // (3+8) + (-6+4)i = 11 - 2i
+    if math::abs_f64(p.re - 11.0) > 1.0e-12 || math::abs_f64(p.im - (-2.0)) > 1.0e-12 { return 1u64; }
+    let q: Complex64 = c64_div(p, b);
+    if math::abs_f64(q.re - 3.0) > 1.0e-12 || math::abs_f64(q.im - 4.0) > 1.0e-12 { return 2u64; }
+    if math::abs_f64(c64_abs(a) - 5.0) > 1.0e-12 { return 3u64; }
+    // Euler's identity: exp(i * pi) + 1 == 0
+    let eip: Complex64 = c64_exp(c64(0.0, math::MATH_PI));
+    if math::abs_f64(eip.re + 1.0) > 1.0e-12 || math::abs_f64(eip.im) > 1.0e-12 { return 4u64; }
+    // sqrt(-4) = 2i, sqrt(3 + 4i) = 2 + i
+    let s1: Complex64 = c64_sqrt(c64(-4.0, 0.0));
+    if math::abs_f64(s1.re) > 1.0e-12 || math::abs_f64(s1.im - 2.0) > 1.0e-12 { return 5u64; }
+    let s2: Complex64 = c64_sqrt(a);
+    if math::abs_f64(s2.re - 2.0) > 1.0e-12 || math::abs_f64(s2.im - 1.0) > 1.0e-12 { return 6u64; }
+    let lg: Complex64 = c64_log(c64_exp(c64(1.5, -0.7)));
+    if math::abs_f64(lg.re - 1.5) > 1.0e-12 || math::abs_f64(lg.im - (-0.7)) > 1.0e-12 { return 7u64; }
+    return 0u64;
+}
