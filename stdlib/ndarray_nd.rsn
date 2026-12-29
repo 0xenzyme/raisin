@@ -1,0 +1,1205 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::ndarray_nd;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.15 Wave-16: True N-D NumPy Tensor Engine (`ndim <= 8`)
+//
+// Zero-GC Arena-backed strided N-D metadata (`NdMeta`) & typed views:
+//   - Arbitrary `ndim <= 8`, `shape`, `strides`, `offset`
+//   - C-order & Fortran-order contiguity predicates
+//   - O(1)-alloc general NumPy broadcasting (`nd_broadcast_shapes`, `nd_broadcast_strides`)
+//   - Zero-copy views: `reshape`, `ravel`, `transpose`, `swapaxes`, `moveaxis`,
+//     `squeeze`, `expand_dims`, `slice_axis` (arbitrary step)
+//   - Multi-dtype views: `NdF64`, `NdF32`, `NdI64`, `NdU64`, `NdBool`, `NdC64`
+//   - N-D creation: `arange`, `linspace`, `logspace`, `geomspace`, `meshgrid_2d`,
+//     `diag_extract`, `diag_construct`, `tril`, `triu`
+//   - Broadcasted binary ufuncs (`add`/`sub`/`mul`/`div`/`pow`/`maximum`/`minimum`)
+//   - Structural transforms: `concatenate`, `stack`, `vstack`, `hstack`, `split`,
+//     `tile`, `repeat`, `pad` (constant/edge/reflect), `roll`, `flip`, `rot90`
+// ============================================================================
+
+const ND_MAX_DIMS: u64 = 8u64;
+
+const ND_OP_ADD: u64 = 0u64;
+const ND_OP_SUB: u64 = 1u64;
+const ND_OP_MUL: u64 = 2u64;
+const ND_OP_DIV: u64 = 3u64;
+const ND_OP_POW: u64 = 4u64;
+const ND_OP_MAX: u64 = 5u64;
+const ND_OP_MIN: u64 = 6u64;
+
+const PAD_CONSTANT: u64 = 0u64;
+const PAD_EDGE: u64 = 1u64;
+const PAD_REFLECT: u64 = 2u64;
+
+struct NdMeta {
+    ndim: u64,
+    offset: u64,
+    shape: MutSlice<u64>,
+    strides: MutSlice<u64>,
+}
+
+struct NdF64 {
+    data: MutSlice<f64>,
+    meta: NdMeta,
+}
+
+struct NdF32 {
+    data: MutSlice<f32>,
+    meta: NdMeta,
+}
+
+struct NdI64 {
+    data: MutSlice<i64>,
+    meta: NdMeta,
+}
+
+struct NdU64 {
+    data: MutSlice<u64>,
+    meta: NdMeta,
+}
+
+struct NdBool {
+    data: MutSlice<bool>,
+    meta: NdMeta,
+}
+
+/// Complex64 N-D tensor storing interleaved `(re, im)` pairs (`data.len >= 2 * numel`).
+struct NdC64 {
+    data: MutSlice<f64>,
+    meta: NdMeta,
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn f32get(s: Slice<f32>, idx: u64) -> f32 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0f32;
+}
+
+@verify(strict)
+fn f32set(s: inout MutSlice<f32>, idx: u64, v: f32) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn i64get(s: Slice<i64>, idx: u64) -> i64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0i64;
+}
+
+@verify(strict)
+fn i64set(s: inout MutSlice<i64>, idx: u64, v: i64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Metadata Constructors, Contiguity & Index Mapping
+// ============================================================================
+
+@verify(strict)
+fn nd_numel_slice(ndim: u64, shape: Slice<u64>) -> u64 effect(pure) {
+    if ndim == 0u64 { return 1u64; }
+    let mut prod: u64 = 1u64;
+    for d in 0..ndim {
+        prod = prod *% uget(shape, d);
+    }
+    return prod;
+}
+
+@verify(strict)
+fn nd_numel(m: NdMeta) -> u64 effect(pure) {
+    return nd_numel_slice(m.ndim, m.shape);
+}
+
+@verify(strict)
+fn nd_c_strides_into(ndim: u64, shape: Slice<u64>, strides_out: inout MutSlice<u64>) -> void effect(pure) {
+    if ndim == 0u64 { return; }
+    let mut acc: u64 = 1u64;
+    let mut i: u64 = ndim;
+    while i > 0u64 {
+        i = i -% 1u64;
+        uset(strides_out, i, acc);
+        acc = acc *% uget(shape, i);
+    }
+}
+
+@verify(strict)
+fn nd_f_strides_into(ndim: u64, shape: Slice<u64>, strides_out: inout MutSlice<u64>) -> void effect(pure) {
+    let mut acc: u64 = 1u64;
+    for d in 0..ndim {
+        uset(strides_out, d, acc);
+        acc = acc *% uget(shape, d);
+    }
+}
+
+@verify(strict)
+fn nd_meta_c(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdMeta effect(pure) {
+    let mut nd: u64 = ndim;
+    if ndim > ND_MAX_DIMS { nd = ND_MAX_DIMS; }
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS {
+        uset(sh, d, 0u64);
+        uset(st, d, 0u64);
+    }
+    for d in 0..nd {
+        uset(sh, d, uget(dims, d));
+    }
+    nd_c_strides_into(nd, sh, st);
+    return NdMeta { ndim: nd, offset: 0u64, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_meta_f(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdMeta effect(pure) {
+    let mut nd: u64 = ndim;
+    if ndim > ND_MAX_DIMS { nd = ND_MAX_DIMS; }
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS {
+        uset(sh, d, 0u64);
+        uset(st, d, 0u64);
+    }
+    for d in 0..nd {
+        uset(sh, d, uget(dims, d));
+    }
+    nd_f_strides_into(nd, sh, st);
+    return NdMeta { ndim: nd, offset: 0u64, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_meta_1d(a: inout Arena, n0: u64) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    uset(sh, 0u64, n0);
+    uset(st, 0u64, 1u64);
+    return NdMeta { ndim: 1u64, offset: 0u64, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_meta_2d(a: inout Arena, n0: u64, n1: u64) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    uset(sh, 0u64, n0); uset(sh, 1u64, n1);
+    uset(st, 0u64, n1); uset(st, 1u64, 1u64);
+    return NdMeta { ndim: 2u64, offset: 0u64, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_meta_3d(a: inout Arena, n0: u64, n1: u64, n2: u64) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    uset(sh, 0u64, n0); uset(sh, 1u64, n1); uset(sh, 2u64, n2);
+    uset(st, 0u64, n1 *% n2); uset(st, 1u64, n2); uset(st, 2u64, 1u64);
+    return NdMeta { ndim: 3u64, offset: 0u64, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_meta_4d(a: inout Arena, n0: u64, n1: u64, n2: u64, n3: u64) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    uset(sh, 0u64, n0); uset(sh, 1u64, n1); uset(sh, 2u64, n2); uset(sh, 3u64, n3);
+    uset(st, 3u64, 1u64);
+    uset(st, 2u64, n3);
+    uset(st, 1u64, n2 *% n3);
+    uset(st, 0u64, n1 *% n2 *% n3);
+    return NdMeta { ndim: 4u64, offset: 0u64, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_is_c_contiguous(m: NdMeta) -> bool effect(pure) {
+    if m.ndim == 0u64 { return true; }
+    if nd_numel(m) == 0u64 { return true; }
+    let mut expected: u64 = 1u64;
+    let mut i: u64 = m.ndim;
+    while i > 0u64 {
+        i = i -% 1u64;
+        let dim: u64 = uget(m.shape, i);
+        if dim > 1u64 {
+            if uget(m.strides, i) != expected { return false; }
+            expected = expected *% dim;
+        }
+    }
+    return true;
+}
+
+@verify(strict)
+fn nd_is_f_contiguous(m: NdMeta) -> bool effect(pure) {
+    if m.ndim == 0u64 { return true; }
+    if nd_numel(m) == 0u64 { return true; }
+    let mut expected: u64 = 1u64;
+    for i in 0..m.ndim {
+        let dim: u64 = uget(m.shape, i);
+        if dim > 1u64 {
+            if uget(m.strides, i) != expected { return false; }
+            expected = expected *% dim;
+        }
+    }
+    return true;
+}
+
+@verify(strict)
+fn nd_flat_index(m: NdMeta, coords: Slice<u64>) -> u64 effect(pure) {
+    let mut idx: u64 = m.offset;
+    for d in 0..m.ndim {
+        idx = idx +% uget(coords, d) *% uget(m.strides, d);
+    }
+    return idx;
+}
+
+@verify(strict)
+fn nd_unravel_index(flat: u64, ndim: u64, shape: Slice<u64>, coords_out: inout MutSlice<u64>) -> void effect(pure) {
+    let mut rem: u64 = flat;
+    let mut i: u64 = ndim;
+    while i > 0u64 {
+        i = i -% 1u64;
+        let dim: u64 = uget(shape, i);
+        if dim > 0u64 {
+            uset(coords_out, i, rem % dim);
+            rem = rem / dim;
+        } else {
+            uset(coords_out, i, 0u64);
+        }
+    }
+}
+
+/// Evaluate strided flat offset directly from logical C-order linear index `lin`.
+@verify(strict)
+fn nd_linear_to_strided_offset(lin: u64, ndim: u64, shape: Slice<u64>, strides: Slice<u64>, base_offset: u64) -> u64 effect(pure) {
+    let mut rem: u64 = lin;
+    let mut off: u64 = base_offset;
+    let mut i: u64 = ndim;
+    while i > 0u64 {
+        i = i -% 1u64;
+        let dim: u64 = uget(shape, i);
+        if dim > 0u64 {
+            let c: u64 = rem % dim;
+            rem = rem / dim;
+            off = off +% c *% uget(strides, i);
+        }
+    }
+    return off;
+}
+
+// ============================================================================
+// 2. General NumPy Broadcasting Engine (Right-Aligned Shape & Stride-0 Virtual Axes)
+// ============================================================================
+
+/// Compute NumPy broadcasted shape of `shape_a` (`ndim_a`) and `shape_b` (`ndim_b`).
+/// Returns `out_ndim` (>= 0) on success, or `-1` if shapes are incompatible.
+@verify(strict)
+fn nd_broadcast_shapes(
+    ndim_a: u64,
+    shape_a: Slice<u64>,
+    ndim_b: u64,
+    shape_b: Slice<u64>,
+    out_shape: inout MutSlice<u64>
+) -> i64 effect(pure) {
+    let mut out_nd: u64 = ndim_b;
+    if ndim_a > ndim_b { out_nd = ndim_a; }
+    if out_nd > ND_MAX_DIMS { return -1i64; }
+    for d in 0..out_nd {
+        let rev: u64 = out_nd -% 1u64 -% d;
+        let mut da: u64 = 1u64;
+        if rev < ndim_a { da = uget(shape_a, ndim_a -% 1u64 -% rev); }
+        let mut db: u64 = 1u64;
+        if rev < ndim_b { db = uget(shape_b, ndim_b -% 1u64 -% rev); }
+        if da == db {
+            uset(out_shape, d, da);
+        } else if da == 1u64 {
+            uset(out_shape, d, db);
+        } else if db == 1u64 {
+            uset(out_shape, d, da);
+        } else {
+            return -1i64;
+        }
+    }
+    return out_nd as i64;
+}
+
+/// Synthesize broadcast strides for `src` to match `dst_shape` (`dst_ndim`).
+/// Axes where `src_dim == 1` (or prepended axes) receive virtual stride `0`!
+@verify(strict)
+fn nd_broadcast_strides(
+    src_ndim: u64,
+    src_shape: Slice<u64>,
+    src_strides: Slice<u64>,
+    dst_ndim: u64,
+    dst_shape: Slice<u64>,
+    out_strides: inout MutSlice<u64>
+) -> i64 effect(pure) {
+    if src_ndim > dst_ndim || dst_ndim > ND_MAX_DIMS { return -1i64; }
+    let pad: u64 = dst_ndim -% src_ndim;
+    for d in 0..dst_ndim {
+        if d < pad {
+            uset(out_strides, d, 0u64);
+        } else {
+            let sd: u64 = uget(src_shape, d -% pad);
+            let dd: u64 = uget(dst_shape, d);
+            if sd == dd {
+                uset(out_strides, d, uget(src_strides, d -% pad));
+            } else if sd == 1u64 {
+                uset(out_strides, d, 0u64);
+            } else {
+                return -1i64;
+            }
+        }
+    }
+    return 0i64;
+}
+
+// ============================================================================
+// 3. Zero-Copy View Transforms (`reshape`, `transpose`, `swapaxes`, `moveaxis`,
+//    `squeeze`, `expand_dims`, `slice_axis`)
+// ============================================================================
+
+@verify(strict)
+fn nd_reshape_meta(a: inout Arena, m: NdMeta, new_ndim: u64, new_shape: Slice<u64>) -> NdMeta effect(pure) {
+    let old_n: u64 = nd_numel(m);
+    let new_n: u64 = nd_numel_slice(new_ndim, new_shape);
+    if old_n != new_n || !nd_is_c_contiguous(m) || new_ndim > ND_MAX_DIMS {
+        return NdMeta { ndim: 0u64, offset: m.offset, shape: m.shape, strides: m.strides };
+    }
+    let mut res: NdMeta = nd_meta_c(a, new_ndim, new_shape);
+    res.offset = m.offset;
+    return res;
+}
+
+@verify(strict)
+fn nd_transpose_meta(a: inout Arena, m: NdMeta, perm: Slice<u64>) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    for d in 0..m.ndim {
+        let ax: u64 = uget(perm, d);
+        uset(sh, d, uget(m.shape, ax));
+        uset(st, d, uget(m.strides, ax));
+    }
+    return NdMeta { ndim: m.ndim, offset: m.offset, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_swapaxes_meta(a: inout Arena, m: NdMeta, ax0: u64, ax1: u64) -> NdMeta effect(pure) {
+    let mut perm: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..m.ndim { uset(perm, d, d); }
+    if ax0 < m.ndim && ax1 < m.ndim {
+        uset(perm, ax0, ax1);
+        uset(perm, ax1, ax0);
+    }
+    return nd_transpose_meta(a, m, perm);
+}
+
+@verify(strict)
+fn nd_moveaxis_meta(a: inout Arena, m: NdMeta, src: u64, dst: u64) -> NdMeta effect(pure) {
+    let mut perm: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut order: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut k: u64 = 0u64;
+    for d in 0..m.ndim {
+        if d != src {
+            uset(order, k, d);
+            k = k +% 1u64;
+        }
+    }
+    let mut j: u64 = 0u64;
+    for d in 0..m.ndim {
+        if d == dst {
+            uset(perm, d, src);
+        } else {
+            uset(perm, d, uget(order, j));
+            j = j +% 1u64;
+        }
+    }
+    return nd_transpose_meta(a, m, perm);
+}
+
+@verify(strict)
+fn nd_squeeze_meta(a: inout Arena, m: NdMeta) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    let mut out_nd: u64 = 0u64;
+    for d in 0..m.ndim {
+        let dim: u64 = uget(m.shape, d);
+        if dim != 1u64 {
+            uset(sh, out_nd, dim);
+            uset(st, out_nd, uget(m.strides, d));
+            out_nd = out_nd +% 1u64;
+        }
+    }
+    return NdMeta { ndim: out_nd, offset: m.offset, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_expand_dims_meta(a: inout Arena, m: NdMeta, axis: u64) -> NdMeta effect(pure) {
+    let mut new_nd: u64 = ND_MAX_DIMS;
+    if m.ndim < ND_MAX_DIMS { new_nd = m.ndim +% 1u64; }
+    let mut ins: u64 = axis;
+    if axis > m.ndim { ins = m.ndim; }
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(sh, d, 0u64); uset(st, d, 0u64); }
+    let mut src: u64 = 0u64;
+    for d in 0..new_nd {
+        if d == ins {
+            uset(sh, d, 1u64);
+            uset(st, d, 0u64);
+        } else {
+            uset(sh, d, uget(m.shape, src));
+            uset(st, d, uget(m.strides, src));
+            src = src +% 1u64;
+        }
+    }
+    return NdMeta { ndim: new_nd, offset: m.offset, shape: sh, strides: st };
+}
+
+@verify(strict)
+fn nd_slice_axis_meta(a: inout Arena, m: NdMeta, axis: u64, start: u64, stop: u64, step: u64) -> NdMeta effect(pure) {
+    let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS {
+        uset(sh, d, uget(m.shape, d));
+        uset(st, d, uget(m.strides, d));
+    }
+    let mut off: u64 = m.offset;
+    if axis < m.ndim && step > 0u64 {
+        let dim: u64 = uget(m.shape, axis);
+        let mut s0: u64 = start;
+        if start > dim { s0 = dim; }
+        let mut s1: u64 = stop;
+        if stop > dim { s1 = dim; }
+        let mut new_len: u64 = (s1 -% s0 +% step -% 1u64) / step;
+        if s1 <= s0 { new_len = 0u64; }
+        off = off +% s0 *% uget(m.strides, axis);
+        uset(sh, axis, new_len);
+        uset(st, axis, uget(m.strides, axis) *% step);
+    }
+    return NdMeta { ndim: m.ndim, offset: off, shape: sh, strides: st };
+}
+
+// ============================================================================
+// 4. Multi-DType Typed Constructors & Casts (`f64`, `f32`, `i64`, `u64`, `bool`, `c64`)
+// ============================================================================
+
+@verify(strict)
+fn nd_full_f64(a: inout Arena, ndim: u64, dims: Slice<u64>, val: f64) -> NdF64 effect(pure) {
+    let meta: NdMeta = nd_meta_c(a, ndim, dims);
+    let n: u64 = nd_numel(meta);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    for i in 0..n { fset(data, i, val); }
+    return NdF64 { data: data, meta: meta };
+}
+
+@verify(strict)
+fn nd_zeros_f64(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdF64 effect(pure) {
+    return nd_full_f64(a, ndim, dims, 0.0);
+}
+
+@verify(strict)
+fn nd_ones_f64(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdF64 effect(pure) {
+    return nd_full_f64(a, ndim, dims, 1.0);
+}
+
+@verify(strict)
+fn nd_zeros_f32(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdF32 effect(pure) {
+    let meta: NdMeta = nd_meta_c(a, ndim, dims);
+    let n: u64 = nd_numel(meta);
+    let mut data: MutSlice<f32> = a.alloc_slice::<f32>(n);
+    for i in 0..n { f32set(data, i, 0.0f32); }
+    return NdF32 { data: data, meta: meta };
+}
+
+@verify(strict)
+fn nd_zeros_i64(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdI64 effect(pure) {
+    let meta: NdMeta = nd_meta_c(a, ndim, dims);
+    let n: u64 = nd_numel(meta);
+    let mut data: MutSlice<i64> = a.alloc_slice::<i64>(n);
+    for i in 0..n { i64set(data, i, 0i64); }
+    return NdI64 { data: data, meta: meta };
+}
+
+@verify(strict)
+fn nd_zeros_u64(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdU64 effect(pure) {
+    let meta: NdMeta = nd_meta_c(a, ndim, dims);
+    let n: u64 = nd_numel(meta);
+    let mut data: MutSlice<u64> = a.alloc_slice::<u64>(n);
+    for i in 0..n { uset(data, i, 0u64); }
+    return NdU64 { data: data, meta: meta };
+}
+
+@verify(strict)
+fn nd_zeros_bool(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdBool effect(pure) {
+    let meta: NdMeta = nd_meta_c(a, ndim, dims);
+    let n: u64 = nd_numel(meta);
+    let mut data: MutSlice<bool> = a.alloc_slice::<bool>(n);
+    for i in 0..n {
+        if i < data.len { data[i] = false; }
+    }
+    return NdBool { data: data, meta: meta };
+}
+
+@verify(strict)
+fn nd_zeros_c64(a: inout Arena, ndim: u64, dims: Slice<u64>) -> NdC64 effect(pure) {
+    let meta: NdMeta = nd_meta_c(a, ndim, dims);
+    let n2: u64 = nd_numel(meta) *% 2u64;
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(n2);
+    for i in 0..n2 { fset(data, i, 0.0); }
+    return NdC64 { data: data, meta: meta };
+}
+
+@verify(strict)
+fn nd_cast_f32_to_f64(a: inout Arena, src: NdF32) -> NdF64 effect(pure) {
+    let n: u64 = nd_numel(src.meta);
+    let out: NdF64 = nd_zeros_f64(a, src.meta.ndim, src.meta.shape);
+    for lin in 0..n {
+        let off: u64 = nd_linear_to_strided_offset(lin, src.meta.ndim, src.meta.shape, src.meta.strides, src.meta.offset);
+        fset(out.data, lin, f32get(src.data, off) as f64);
+    }
+    return out;
+}
+
+@verify(strict)
+fn nd_cast_i64_to_f64(a: inout Arena, src: NdI64) -> NdF64 effect(pure) {
+    let n: u64 = nd_numel(src.meta);
+    let out: NdF64 = nd_zeros_f64(a, src.meta.ndim, src.meta.shape);
+    for lin in 0..n {
+        let off: u64 = nd_linear_to_strided_offset(lin, src.meta.ndim, src.meta.shape, src.meta.strides, src.meta.offset);
+        fset(out.data, lin, i64get(src.data, off) as f64);
+    }
+    return out;
+}
+
+/// Materialize any strided/transposed/sliced `NdF64` view into a fresh C-contiguous `NdF64`.
+@verify(strict)
+fn nd_materialize_f64(a: inout Arena, src: NdF64) -> NdF64 effect(pure) {
+    let n: u64 = nd_numel(src.meta);
+    let out: NdF64 = nd_zeros_f64(a, src.meta.ndim, src.meta.shape);
+    if nd_is_c_contiguous(src.meta) && src.meta.offset == 0u64 {
+        for i in 0..n { fset(out.data, i, fget(src.data, i)); }
+        return out;
+    }
+    for lin in 0..n {
+        let off: u64 = nd_linear_to_strided_offset(lin, src.meta.ndim, src.meta.shape, src.meta.strides, src.meta.offset);
+        fset(out.data, lin, fget(src.data, off));
+    }
+    return out;
+}
+
+@verify(strict)
+fn nd_ravel_f64(a: inout Arena, src: NdF64) -> NdF64 effect(pure) {
+    let n: u64 = nd_numel(src.meta);
+    let m1: NdMeta = nd_meta_1d(a, n);
+    if nd_is_c_contiguous(src.meta) && src.meta.offset == 0u64 {
+        return NdF64 { data: src.data, meta: m1 };
+    }
+    let mat: NdF64 = nd_materialize_f64(a, src);
+    return NdF64 { data: mat.data, meta: m1 };
+}
+
+// ============================================================================
+// 5. N-D Creation Routines (`arange`, `linspace`, `logspace`, `geomspace`,
+//    `meshgrid_2d`, `diag`, `tril`, `triu`)
+// ============================================================================
+
+@verify(strict)
+fn nd_arange_f64(a: inout Arena, start: f64, step: f64, count: u64) -> NdF64 effect(pure) {
+    let m: NdMeta = nd_meta_1d(a, count);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(count);
+    for i in 0..count {
+        fset(data, i, start + (i as f64) * step);
+    }
+    return NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn nd_linspace_f64(a: inout Arena, start: f64, stop: f64, num: u64, endpoint: bool) -> NdF64 effect(pure) {
+    let m: NdMeta = nd_meta_1d(a, num);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(num);
+    if num == 0u64 { return NdF64 { data: data, meta: m }; }
+    if num == 1u64 {
+        fset(data, 0u64, start);
+        return NdF64 { data: data, meta: m };
+    }
+    let mut denom: f64 = num as f64;
+    if endpoint { denom = (num -% 1u64) as f64; }
+    let step: f64 = (stop - start) / denom;
+    for i in 0..num {
+        if endpoint && i == num -% 1u64 {
+            fset(data, i, stop);
+        } else {
+            fset(data, i, start + (i as f64) * step);
+        }
+    }
+    return NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn nd_logspace_f64(a: inout Arena, start_exp: f64, stop_exp: f64, num: u64, base: f64) -> NdF64 effect(pure) {
+    let lin: NdF64 = nd_linspace_f64(a, start_exp, stop_exp, num, true);
+    for i in 0..num {
+        fset(lin.data, i, math::pow_f64(base, fget(lin.data, i)));
+    }
+    return lin;
+}
+
+@verify(strict)
+fn nd_geomspace_f64(a: inout Arena, start: f64, stop: f64, num: u64) -> NdF64 effect(pure) {
+    let m: NdMeta = nd_meta_1d(a, num);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(num);
+    if num == 0u64 { return NdF64 { data: data, meta: m }; }
+    if num == 1u64 {
+        fset(data, 0u64, start);
+        return NdF64 { data: data, meta: m };
+    }
+    let mut sign: f64 = 1.0;
+    if start < 0.0 { sign = -1.0; }
+    let l0: f64 = math::log_f64(math::abs_f64(start));
+    let l1: f64 = math::log_f64(math::abs_f64(stop));
+    let step: f64 = (l1 - l0) / ((num -% 1u64) as f64);
+    for i in 0..num {
+        if i == 0u64 {
+            fset(data, i, start);
+        } else if i == num -% 1u64 {
+            fset(data, i, stop);
+        } else {
+            fset(data, i, sign * math::exp_f64(l0 + (i as f64) * step));
+        }
+    }
+    return NdF64 { data: data, meta: m };
+}
+
+/// 2D `meshgrid` (`indexing="xy"` -> shape `(ny, nx)` when `ij_indexing == false`; `"ij"` -> `(nx, ny)` when `true`).
+@verify(strict)
+fn nd_meshgrid_2d_f64(
+    x: Slice<f64>,
+    y: Slice<f64>,
+    ij_indexing: bool,
+    xx_out: inout MutSlice<f64>,
+    yy_out: inout MutSlice<f64>
+) -> void effect(pure) {
+    let nx: u64 = x.len;
+    let ny: u64 = y.len;
+    if ij_indexing {
+        for i in 0..nx {
+            for j in 0..ny {
+                let idx: u64 = i *% ny +% j;
+                fset(xx_out, idx, fget(x, i));
+                fset(yy_out, idx, fget(y, j));
+            }
+        }
+    } else {
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx: u64 = j *% nx +% i;
+                fset(xx_out, idx, fget(x, i));
+                fset(yy_out, idx, fget(y, j));
+            }
+        }
+    }
+}
+
+@verify(strict)
+fn nd_diag_extract_f64(rows: u64, cols: u64, mat: Slice<f64>, k: i64, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let mut cnt: u64 = 0u64;
+    for r in 0..rows {
+        let c_signed: i64 = (r as i64) +% k;
+        if c_signed >= 0i64 {
+            let c: u64 = c_signed as u64;
+            if c < cols {
+                fset(out, cnt, fget(mat, r *% cols +% c));
+                cnt = cnt +% 1u64;
+            }
+        }
+    }
+    return cnt;
+}
+
+@verify(strict)
+fn nd_diag_construct_f64(a: inout Arena, v: Slice<f64>, k: i64) -> NdF64 effect(pure) {
+    let mut ak_i: i64 = k;
+    if k < 0i64 { ak_i = 0i64 -% k; }
+    let ak: u64 = ak_i as u64;
+    let n: u64 = v.len +% ak;
+    let m: NdMeta = nd_meta_2d(a, n, n);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(n *% n);
+    for i in 0..(n *% n) { fset(data, i, 0.0); }
+    for i in 0..v.len {
+        let mut r: u64 = i;
+        if k < 0i64 { r = i +% ak; }
+        let mut c: u64 = i;
+        if k > 0i64 { c = i +% ak; }
+        fset(data, r *% n +% c, fget(v, i));
+    }
+    return NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn nd_tril_f64(rows: u64, cols: u64, src: Slice<f64>, k: i64, out: inout MutSlice<f64>) -> void effect(pure) {
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx: u64 = r *% cols +% c;
+            if (c as i64) <= (r as i64) +% k {
+                fset(out, idx, fget(src, idx));
+            } else {
+                fset(out, idx, 0.0);
+            }
+        }
+    }
+}
+
+@verify(strict)
+fn nd_triu_f64(rows: u64, cols: u64, src: Slice<f64>, k: i64, out: inout MutSlice<f64>) -> void effect(pure) {
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx: u64 = r *% cols +% c;
+            if (c as i64) >= (r as i64) +% k {
+                fset(out, idx, fget(src, idx));
+            } else {
+                fset(out, idx, 0.0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. General N-D Broadcasted Binary Ufuncs (`add`, `sub`, `mul`, `div`, `pow`, `max`, `min`)
+// ============================================================================
+
+@verify(strict)
+fn eval_binop_f64(op: u64, x: f64, y: f64) -> f64 effect(pure) {
+    if op == ND_OP_ADD { return x + y; }
+    if op == ND_OP_SUB { return x - y; }
+    if op == ND_OP_MUL { return x * y; }
+    if op == ND_OP_DIV { return x / y; }
+    if op == ND_OP_POW { return math::pow_f64(x, y); }
+    if op == ND_OP_MAX {
+        if x != x || y != y { return 0.0 / 0.0; }
+        if x >= y { return x; }
+        return y;
+    }
+    if x != x || y != y { return 0.0 / 0.0; }
+    if x <= y { return x; }
+    return y;
+}
+
+@verify(strict)
+fn nd_binary_f64(a: inout Arena, lhs: NdF64, rhs: NdF64, op: u64) -> NdF64 effect(pure) {
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st_l: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st_r: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..ND_MAX_DIMS { uset(out_sh, d, 0u64); uset(st_l, d, 0u64); uset(st_r, d, 0u64); }
+    disjoint_check(lhs.meta.shape, out_sh);
+    disjoint_check(rhs.meta.shape, out_sh);
+    let nd_i: i64 = nd_broadcast_shapes(lhs.meta.ndim, lhs.meta.shape, rhs.meta.ndim, rhs.meta.shape, out_sh);
+    if nd_i < 0i64 {
+        return nd_zeros_f64(a, 0u64, out_sh);
+    }
+    let out_nd: u64 = nd_i as u64;
+    disjoint_check(lhs.meta.shape, st_l);
+    disjoint_check(lhs.meta.strides, st_l);
+    disjoint_check(out_sh, st_l);
+    let _rc: i64 = nd_broadcast_strides(lhs.meta.ndim, lhs.meta.shape, lhs.meta.strides, out_nd, out_sh, st_l);
+    disjoint_check(rhs.meta.shape, st_r);
+    disjoint_check(rhs.meta.strides, st_r);
+    disjoint_check(out_sh, st_r);
+    let _rc: i64 = nd_broadcast_strides(rhs.meta.ndim, rhs.meta.shape, rhs.meta.strides, out_nd, out_sh, st_r);
+    let out: NdF64 = nd_zeros_f64(a, out_nd, out_sh);
+    let total: u64 = nd_numel(out.meta);
+    // Fast path: identical contiguous zero-offset shapes
+    if lhs.meta.ndim == rhs.meta.ndim && lhs.meta.offset == 0u64 && rhs.meta.offset == 0u64
+        && nd_is_c_contiguous(lhs.meta) && nd_is_c_contiguous(rhs.meta)
+        && nd_numel(lhs.meta) == total && nd_numel(rhs.meta) == total
+    {
+        for i in 0..total {
+            fset(out.data, i, eval_binop_f64(op, fget(lhs.data, i), fget(rhs.data, i)));
+        }
+        return out;
+    }
+    for lin in 0..total {
+        let ol: u64 = nd_linear_to_strided_offset(lin, out_nd, out_sh, st_l, lhs.meta.offset);
+        let or_: u64 = nd_linear_to_strided_offset(lin, out_nd, out_sh, st_r, rhs.meta.offset);
+        fset(out.data, lin, eval_binop_f64(op, fget(lhs.data, ol), fget(rhs.data, or_)));
+    }
+    return out;
+}
+
+@verify(strict)
+fn nd_add_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_ADD); }
+@verify(strict)
+fn nd_sub_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_SUB); }
+@verify(strict)
+fn nd_mul_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_MUL); }
+@verify(strict)
+fn nd_div_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_DIV); }
+@verify(strict)
+fn nd_pow_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_POW); }
+@verify(strict)
+fn nd_maximum_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_MAX); }
+@verify(strict)
+fn nd_minimum_f64(a: inout Arena, lhs: NdF64, rhs: NdF64) -> NdF64 effect(pure) { return nd_binary_f64(a, lhs, rhs, ND_OP_MIN); }
+
+@verify(strict)
+fn nd_add_f32(a: inout Arena, lhs: NdF32, rhs: NdF32) -> NdF32 effect(pure) {
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st_l: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st_r: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    disjoint_check(lhs.meta.shape, out_sh);
+    disjoint_check(rhs.meta.shape, out_sh);
+    let nd_i: i64 = nd_broadcast_shapes(lhs.meta.ndim, lhs.meta.shape, rhs.meta.ndim, rhs.meta.shape, out_sh);
+    if nd_i < 0i64 { return nd_zeros_f32(a, 0u64, out_sh); }
+    let out_nd: u64 = nd_i as u64;
+    disjoint_check(lhs.meta.shape, st_l);
+    disjoint_check(lhs.meta.strides, st_l);
+    disjoint_check(out_sh, st_l);
+    let _rc: i64 = nd_broadcast_strides(lhs.meta.ndim, lhs.meta.shape, lhs.meta.strides, out_nd, out_sh, st_l);
+    disjoint_check(rhs.meta.shape, st_r);
+    disjoint_check(rhs.meta.strides, st_r);
+    disjoint_check(out_sh, st_r);
+    let _rc: i64 = nd_broadcast_strides(rhs.meta.ndim, rhs.meta.shape, rhs.meta.strides, out_nd, out_sh, st_r);
+    let out: NdF32 = nd_zeros_f32(a, out_nd, out_sh);
+    let total: u64 = nd_numel(out.meta);
+    for lin in 0..total {
+        let ol: u64 = nd_linear_to_strided_offset(lin, out_nd, out_sh, st_l, lhs.meta.offset);
+        let or_: u64 = nd_linear_to_strided_offset(lin, out_nd, out_sh, st_r, rhs.meta.offset);
+        f32set(out.data, lin, f32get(lhs.data, ol) + f32get(rhs.data, or_));
+    }
+    return out;
+}
+
+@verify(strict)
+fn nd_add_i64(a: inout Arena, lhs: NdI64, rhs: NdI64) -> NdI64 effect(pure) {
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st_l: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let mut st_r: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    disjoint_check(lhs.meta.shape, out_sh);
+    disjoint_check(rhs.meta.shape, out_sh);
+    let nd_i: i64 = nd_broadcast_shapes(lhs.meta.ndim, lhs.meta.shape, rhs.meta.ndim, rhs.meta.shape, out_sh);
+    if nd_i < 0i64 { return nd_zeros_i64(a, 0u64, out_sh); }
+    let out_nd: u64 = nd_i as u64;
+    disjoint_check(lhs.meta.shape, st_l);
+    disjoint_check(lhs.meta.strides, st_l);
+    disjoint_check(out_sh, st_l);
+    let _rc: i64 = nd_broadcast_strides(lhs.meta.ndim, lhs.meta.shape, lhs.meta.strides, out_nd, out_sh, st_l);
+    disjoint_check(rhs.meta.shape, st_r);
+    disjoint_check(rhs.meta.strides, st_r);
+    disjoint_check(out_sh, st_r);
+    let _rc: i64 = nd_broadcast_strides(rhs.meta.ndim, rhs.meta.shape, rhs.meta.strides, out_nd, out_sh, st_r);
+    let out: NdI64 = nd_zeros_i64(a, out_nd, out_sh);
+    let total: u64 = nd_numel(out.meta);
+    for lin in 0..total {
+        let ol: u64 = nd_linear_to_strided_offset(lin, out_nd, out_sh, st_l, lhs.meta.offset);
+        let or_: u64 = nd_linear_to_strided_offset(lin, out_nd, out_sh, st_r, rhs.meta.offset);
+        i64set(out.data, lin, i64get(lhs.data, ol) +% i64get(rhs.data, or_));
+    }
+    return out;
+}
+
+// ============================================================================
+// 7. Structural Array Transforms (`concatenate`, `stack`, `vstack`, `hstack`,
+//    `split`, `tile`, `repeat`, `pad`, `roll`, `flip`, `rot90`)
+// ============================================================================
+
+@verify(strict)
+fn nd_concatenate2_f64(a: inout Arena, x: NdF64, y: NdF64, axis: u64) -> NdF64 effect(pure) {
+    let nd: u64 = x.meta.ndim;
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..nd {
+        if d == axis {
+            uset(out_sh, d, uget(x.meta.shape, d) +% uget(y.meta.shape, d));
+        } else {
+            uset(out_sh, d, uget(x.meta.shape, d));
+        }
+    }
+    let out: NdF64 = nd_zeros_f64(a, nd, out_sh);
+    let x_ax: u64 = uget(x.meta.shape, axis);
+    let mut coords: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let total: u64 = nd_numel(out.meta);
+    for lin in 0..total {
+        nd_unravel_index(lin, nd, out_sh, coords);
+        let c_ax: u64 = uget(coords, axis);
+        if c_ax < x_ax {
+            let ox: u64 = nd_flat_index(x.meta, coords);
+            fset(out.data, lin, fget(x.data, ox));
+        } else {
+            uset(coords, axis, c_ax -% x_ax);
+            let oy: u64 = nd_flat_index(y.meta, coords);
+            fset(out.data, lin, fget(y.data, oy));
+        }
+    }
+    return out;
+}
+
+@verify(strict)
+fn nd_stack2_f64(a: inout Arena, x: NdF64, y: NdF64, axis: u64) -> NdF64 effect(pure) {
+    let xm: NdMeta = nd_expand_dims_meta(a, x.meta, axis);
+    let ym: NdMeta = nd_expand_dims_meta(a, y.meta, axis);
+    let xe: NdF64 = NdF64 { data: x.data, meta: xm };
+    let ye: NdF64 = NdF64 { data: y.data, meta: ym };
+    return nd_concatenate2_f64(a, xe, ye, axis);
+}
+
+@verify(strict)
+fn nd_vstack2_f64(a: inout Arena, x: NdF64, y: NdF64) -> NdF64 effect(pure) {
+    if x.meta.ndim == 1u64 {
+        return nd_stack2_f64(a, x, y, 0u64);
+    }
+    return nd_concatenate2_f64(a, x, y, 0u64);
+}
+
+@verify(strict)
+fn nd_hstack2_f64(a: inout Arena, x: NdF64, y: NdF64) -> NdF64 effect(pure) {
+    if x.meta.ndim == 1u64 {
+        return nd_concatenate2_f64(a, x, y, 0u64);
+    }
+    return nd_concatenate2_f64(a, x, y, 1u64);
+}
+
+@verify(strict)
+fn nd_split_part_f64(a: inout Arena, x: NdF64, axis: u64, n_parts: u64, part_idx: u64) -> NdF64 effect(pure) {
+    let dim: u64 = uget(x.meta.shape, axis);
+    let mut chunk: u64 = dim;
+    if n_parts > 0u64 { chunk = dim / n_parts; }
+    let s0: u64 = part_idx *% chunk;
+    let s1: u64 = s0 +% chunk;
+    let vm: NdMeta = nd_slice_axis_meta(a, x.meta, axis, s0, s1, 1u64);
+    return NdF64 { data: x.data, meta: vm };
+}
+
+@verify(strict)
+fn nd_tile_f64(a: inout Arena, x: NdF64, reps: Slice<u64>) -> NdF64 effect(pure) {
+    let nd: u64 = x.meta.ndim;
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..nd {
+        let mut r: u64 = 1u64;
+        if d < reps.len { r = uget(reps, d); }
+        uset(out_sh, d, uget(x.meta.shape, d) *% r);
+    }
+    let out: NdF64 = nd_zeros_f64(a, nd, out_sh);
+    let mut coords: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let total: u64 = nd_numel(out.meta);
+    for lin in 0..total {
+        nd_unravel_index(lin, nd, out_sh, coords);
+        for d in 0..nd {
+            let sd: u64 = uget(x.meta.shape, d);
+            if sd > 0u64 { uset(coords, d, uget(coords, d) % sd); }
+        }
+        fset(out.data, lin, fget(x.data, nd_flat_index(x.meta, coords)));
+    }
+    return out;
+}
+
+@verify(strict)
+fn nd_repeat_axis_f64(a: inout Arena, x: NdF64, repeats: u64, axis: u64) -> NdF64 effect(pure) {
+    let nd: u64 = x.meta.ndim;
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    for d in 0..nd {
+        if d == axis {
+            uset(out_sh, d, uget(x.meta.shape, d) *% repeats);
+        } else {
+            uset(out_sh, d, uget(x.meta.shape, d));
+        }
+    }
+    let out: NdF64 = nd_zeros_f64(a, nd, out_sh);
+    let mut coords: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let total: u64 = nd_numel(out.meta);
+    for lin in 0..total {
+        nd_unravel_index(lin, nd, out_sh, coords);
+        if repeats > 0u64 {
+            uset(coords, axis, uget(coords, axis) / repeats);
+        }
+        fset(out.data, lin, fget(x.data, nd_flat_index(x.meta, coords)));
+    }
+    return out;
+}
+
+@verify(strict)
+fn pad_reflect_coord(idx: i64, n: u64) -> u64 effect(pure) {
+    if n <= 1u64 { return 0u64; }
+    let mut p: i64 = idx;
+    let last: i64 = (n -% 1u64) as i64;
+    let mut iter: u64 = 0u64;
+    while (p < 0i64 || p > last) && iter < 64u64 {
+        if p < 0i64 { p = 0i64 -% p; }
+        if p > last { p = 2i64 *% last -% p; }
+        iter = iter +% 1u64;
+    }
+    if p < 0i64 { return 0u64; }
+    if p > last { return n -% 1u64; }
+    return p as u64;
+}
+
+@verify(strict)
+fn nd_pad_1d_f64(a: inout Arena, x: Slice<f64>, pad_left: u64, pad_right: u64, mode: u64, const_val: f64) -> NdF64 effect(pure) {
+    let n: u64 = x.len;
+    let out_n: u64 = n +% pad_left +% pad_right;
+    let m: NdMeta = nd_meta_1d(a, out_n);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(out_n);
+    for i in 0..out_n {
+        if i >= pad_left && i < pad_left +% n {
+            fset(data, i, fget(x, i -% pad_left));
+        } else if mode == PAD_CONSTANT {
+            fset(data, i, const_val);
+        } else if mode == PAD_EDGE {
+            if n == 0u64 {
+                fset(data, i, const_val);
+            } else if i < pad_left {
+                fset(data, i, fget(x, 0u64));
+            } else {
+                fset(data, i, fget(x, n -% 1u64));
+            }
+        } else {
+            let src_i: i64 = (i as i64) -% (pad_left as i64);
+            fset(data, i, fget(x, pad_reflect_coord(src_i, n)));
+        }
+    }
+    return NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn nd_roll_1d_f64(a: inout Arena, x: Slice<f64>, shift: i64) -> NdF64 effect(pure) {
+    let n: u64 = x.len;
+    let m: NdMeta = nd_meta_1d(a, n);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(n);
+    if n == 0u64 { return NdF64 { data: data, meta: m }; }
+    let ni: i64 = n as i64;
+    let mut s: i64 = shift % ni;
+    if s < 0i64 { s = s +% ni; }
+    let su: u64 = s as u64;
+    for i in 0..n {
+        let dst: u64 = (i +% su) % n;
+        fset(data, dst, fget(x, i));
+    }
+    return NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn nd_flip_axis_f64(a: inout Arena, x: NdF64, axis: u64) -> NdF64 effect(pure) {
+    let nd: u64 = x.meta.ndim;
+    let out: NdF64 = nd_zeros_f64(a, nd, x.meta.shape);
+    let dim_ax: u64 = uget(x.meta.shape, axis);
+    let mut coords: MutSlice<u64> = a.alloc_slice::<u64>(ND_MAX_DIMS);
+    let total: u64 = nd_numel(out.meta);
+    disjoint_check(x.meta.shape, coords);
+    for lin in 0..total {
+        nd_unravel_index(lin, nd, x.meta.shape, coords);
+        if dim_ax > 0u64 {
+            uset(coords, axis, dim_ax -% 1u64 -% uget(coords, axis));
+        }
+        fset(out.data, lin, fget(x.data, nd_flat_index(x.meta, coords)));
+    }
+    return out;
+}
+
+/// Counter-clockwise 90-degree rotation of a 2D matrix `k` times (`k mod 4`).
+@verify(strict)
+fn nd_rot90_f64(a: inout Arena, rows: u64, cols: u64, mat: Slice<f64>, k: u64) -> NdF64 effect(pure) {
+    let rot: u64 = k & 3u64;
+    if rot == 0u64 {
+        let m: NdMeta = nd_meta_2d(a, rows, cols);
+        let mut d: MutSlice<f64> = a.alloc_slice::<f64>(rows *% cols);
+        for i in 0..(rows *% cols) { fset(d, i, fget(mat, i)); }
+        return NdF64 { data: d, meta: m };
+    }
+    if rot == 1u64 {
+        let m: NdMeta = nd_meta_2d(a, cols, rows);
+        let mut d: MutSlice<f64> = a.alloc_slice::<f64>(rows *% cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                fset(d, (cols -% 1u64 -% c) *% rows +% r, fget(mat, r *% cols +% c));
+            }
+        }
+        return NdF64 { data: d, meta: m };
+    }
+    if rot == 2u64 {
+        let m: NdMeta = nd_meta_2d(a, rows, cols);
+        let mut d: MutSlice<f64> = a.alloc_slice::<f64>(rows *% cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                fset(d, (rows -% 1u64 -% r) *% cols +% (cols -% 1u64 -% c), fget(mat, r *% cols +% c));
+            }
+        }
+        return NdF64 { data: d, meta: m };
+    }
+    let m: NdMeta = nd_meta_2d(a, cols, rows);
+    let mut d: MutSlice<f64> = a.alloc_slice::<f64>(rows *% cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            fset(d, c *% rows +% (rows -% 1u64 -% r), fget(mat, r *% cols +% c));
+        }
+    }
+    return NdF64 { data: d, meta: m };
+}
+
+@test
+@verify(strict)
+fn test_ndarray_nd_views_broadcast_and_transforms() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 3D broadcast: (2, 1, 3) + (1, 4, 1) -> (2, 4, 3)
+        let mut s1: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(s1, 0u64, 2u64); uset(s1, 1u64, 1u64); uset(s1, 2u64, 3u64);
+        let mut s2: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(s2, 0u64, 1u64); uset(s2, 1u64, 4u64); uset(s2, 2u64, 1u64);
+        let x: NdF64 = nd_zeros_f64(a, 3u64, s1);
+        let y: NdF64 = nd_zeros_f64(a, 3u64, s2);
+        for i in 0..6u64 { fset(x.data, i, (i +% 1u64) as f64); }
+        for j in 0..4u64 { fset(y.data, j, ((j +% 1u64) *% 10u64) as f64); }
+        let z: NdF64 = nd_add_f64(a, x, y);
+        if z.meta.ndim != 3u64 || uget(z.meta.shape, 0u64) != 2u64 || uget(z.meta.shape, 1u64) != 4u64 || uget(z.meta.shape, 2u64) != 3u64 {
+            return 1u64;
+        }
+        // z[1, 3, 2] = x[1, 0, 2] + y[0, 3, 0] = 6 + 40 = 46
+        if math::abs_f64(fget(z.data, 23u64) - 46.0) > 1.0e-12 { return 2u64; }
+
+        // Zero-copy transpose (2, 4, 3) -> (3, 2, 4) and materialize
+        let mut perm: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(perm, 0u64, 2u64); uset(perm, 1u64, 0u64); uset(perm, 2u64, 1u64);
+        let tm: NdMeta = nd_transpose_meta(a, z.meta, perm);
+        if nd_is_c_contiguous(tm) { return 3u64; }
+        let tv: NdF64 = NdF64 { data: z.data, meta: tm };
+        let mat: NdF64 = nd_materialize_f64(a, tv);
+        // mat[2, 1, 3] == z[1, 3, 2] == 46
+        if math::abs_f64(fget(mat.data, 2u64 *% 8u64 +% 1u64 *% 4u64 +% 3u64) - 46.0) > 1.0e-12 { return 4u64; }
+
+        // Pad reflect [10, 20, 30] with (2, 2) -> [30, 20, 10, 20, 30, 20, 10]
+        let mut v: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        fset(v, 0u64, 10.0); fset(v, 1u64, 20.0); fset(v, 2u64, 30.0);
+        let p: NdF64 = nd_pad_1d_f64(a, v, 2u64, 2u64, PAD_REFLECT, 0.0);
+        if math::abs_f64(fget(p.data, 0u64) - 30.0) > 1.0e-12 || math::abs_f64(fget(p.data, 6u64) - 10.0) > 1.0e-12 {
+            return 5u64;
+        }
+
+        // Roll [10, 20, 30] by +1 -> [30, 10, 20]
+        let rl: NdF64 = nd_roll_1d_f64(a, v, 1i64);
+        if math::abs_f64(fget(rl.data, 0u64) - 30.0) > 1.0e-12 || math::abs_f64(fget(rl.data, 1u64) - 10.0) > 1.0e-12 {
+            return 6u64;
+        }
+    }
+    return 0u64;
+}

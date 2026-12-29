@@ -3129,6 +3129,113 @@ fn m186() -> MutationResult {
     MutationResult { id: 186, name: "v014_expm_pade13_rodata_table_strict", killed: ps.unproven_ops == 0 && has_pade, detail: format!("unp={} has_pade={}", ps.unproven_ops, has_pade) }
 }
 
+fn m187() -> MutationResult { eval_stdlib_strict_o0_o3(187, "v015_stdlib_ndarray_nd_views_broadcast_o0_o3", "../../../stdlib/ndarray_nd.rsn", "test_ndarray_nd_views_broadcast_and_transforms") }
+fn m188() -> MutationResult { eval_stdlib_strict_o0_o3(188, "v015_stdlib_ndarray_ops_einsum_tensordot_o0_o3", "../../../stdlib/ndarray_ops.rsn", "test_ndarray_ops_einsum_tensordot_nan_and_signal") }
+fn m189() -> MutationResult { eval_stdlib_strict_o0_o3(189, "v015_pos_nd_numpy_4d_attention_e2e_o0_o3", "../../../tests/v015/pos_v015_nd_numpy.rsn", "test_v015_4d_attention_einsum_and_numpy_pipeline") }
+fn write_unique_tmp_rsn(tag: &str, src: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("raisin_{}_{}_{}.rsn", tag, std::process::id(), id));
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+fn m190() -> MutationResult {
+    // Verify incompatible shapes (3 vs 4) return -1 in nd_broadcast_shapes
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m190_bcast_reject;
+import stdlib::ndarray_nd;
+@verify(strict)
+fn run() -> i64 effect(pure) {
+    arena a(4096u64) {
+        let mut s1: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut s2: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut out: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        s1[0u64] = 2u64; s1[1u64] = 3u64;
+        s2[0u64] = 2u64; s2[1u64] = 4u64;
+        return ndarray_nd::nd_broadcast_shapes(2u64, s1, 2u64, s2, out);
+    }
+    return 0i64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m190", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    let killed = ps.unproven_ops == 0 && r == Ok(Val::Int((-1i64) as u64));
+    MutationResult { id: 190, name: "v015_nd_broadcast_incompatible_rejected", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m191() -> MutationResult {
+    // Verify zero-copy reshape rejects volume mismatch (ndim==0) and preserves C-contig volume
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m191_reshape;
+import stdlib::ndarray_nd;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(8192u64) {
+        let m: ndarray_nd::NdMeta = ndarray_nd::nd_meta_2d(a, 2u64, 6u64);
+        let mut bad: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        bad[0u64] = 3u64; bad[1u64] = 5u64;
+        let mb: ndarray_nd::NdMeta = ndarray_nd::nd_reshape_meta(a, m, 2u64, bad);
+        let mut good: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        good[0u64] = 2u64; good[1u64] = 2u64; good[2u64] = 3u64;
+        let mg: ndarray_nd::NdMeta = ndarray_nd::nd_reshape_meta(a, m, 3u64, good);
+        if mb.ndim == 0u64 && mg.ndim == 3u64 && ndarray_nd::nd_numel(mg) == 12u64 { return 0u64; }
+    }
+    return 1u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m191", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    let killed = ps.unproven_ops == 0 && r == Ok(Val::Int(0));
+    MutationResult { id: 191, name: "v015_nd_reshape_volume_guard_strict", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m192() -> MutationResult {
+    // Verify rot90 4x returns exact original matrix
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m192_rot90;
+import stdlib::ndarray_nd;
+import stdlib::math;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(16384u64) {
+        let mut x: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        for i in 0..6u64 { x[i] = (i +% 1u64) as f64; }
+        let r1: ndarray_nd::NdF64 = ndarray_nd::nd_rot90_f64(a, 2u64, 3u64, x, 1u64);
+        let r2: ndarray_nd::NdF64 = ndarray_nd::nd_rot90_f64(a, 3u64, 2u64, r1.data, 1u64);
+        let r3: ndarray_nd::NdF64 = ndarray_nd::nd_rot90_f64(a, 2u64, 3u64, r2.data, 1u64);
+        let r4: ndarray_nd::NdF64 = ndarray_nd::nd_rot90_f64(a, 3u64, 2u64, r3.data, 1u64);
+        for i in 0..6u64 {
+            if math::abs_f64(ndarray_nd::fget(r4.data, i) - x[i]) > 1.0e-12 { return 1u64; }
+        }
+        return 0u64;
+    }
+    return 2u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m192", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    let killed = ps.unproven_ops == 0 && r == Ok(Val::Int(0));
+    MutationResult { id: 192, name: "v015_nd_rot90_period4_identity_strict", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3316,6 +3423,12 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 184, name: "v014_stdlib_linalg_high_lstsq_expm_logm_sqrtm_o0_o3", run: m184 },
     RegressionCase { id: 185, name: "v014_pos_core_lapack_hilbert_rank_nullspace_o0_o3", run: m185 },
     RegressionCase { id: 186, name: "v014_expm_pade13_rodata_table_strict", run: m186 },
+    RegressionCase { id: 187, name: "v015_stdlib_ndarray_nd_views_broadcast_o0_o3", run: m187 },
+    RegressionCase { id: 188, name: "v015_stdlib_ndarray_ops_einsum_tensordot_o0_o3", run: m188 },
+    RegressionCase { id: 189, name: "v015_pos_nd_numpy_4d_attention_e2e_o0_o3", run: m189 },
+    RegressionCase { id: 190, name: "v015_nd_broadcast_incompatible_rejected", run: m190 },
+    RegressionCase { id: 191, name: "v015_nd_reshape_volume_guard_strict", run: m191 },
+    RegressionCase { id: 192, name: "v015_nd_rot90_period4_identity_strict", run: m192 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

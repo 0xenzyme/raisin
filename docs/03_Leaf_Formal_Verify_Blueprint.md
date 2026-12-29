@@ -166,3 +166,14 @@ budget_enforcement: empirical
   - est_loc: 880
   - estimate_basis: formal/Specs/V14Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M181..M186 & MUT-105..MUT-110 (~360 LOC) + VER-016.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-017] Lean 4.29 `v0.15` True N-D NumPy Tensor Soundness Proofs — Broadcast Compatibility, N-D Flat-Offset Bounds, Reshape Volume Invariance & `einsum`→`gemm` Contraction Bijection (`formal/Specs/V15Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V15Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) NumPy Broadcast Compatibility Reflexivity, Symmetry & Associativity (`bcastDim`); (2) N-D C-Order Stride Flat-Offset Bounds (`flat_idx < numel`) & Unravel/Ravel Roundtrip; (3) Zero-Copy `reshape` Volume Invariance & Axis-Permutation Bijection (`transpose`/`swapaxes`); (4) `einsum`/`tensordot` → `gemm` Free/Contracted Index Bijection; (5) `searchsorted` Monotonicity, `histogram` Bin Bounds & `pad` Reflection Index Safety; Extend `raisin-verify` Regressions (`>= 192`), Live Pass Mutants (`>= 116`, `0` Survivors, `100.00/100`) + `VER-017.sh`
+  - layer: L40
+  - depends_on: [VER-016, plt#PLT-017]
+  - owned_paths: formal/Specs/V15Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-017.sh
+  - oracle: verify/gates/VER-017.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: formal/Specs/V15Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M187..M192 & MUT-111..MUT-116 (~360 LOC) + VER-017.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

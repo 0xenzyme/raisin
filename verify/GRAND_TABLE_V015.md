@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+# Raisin v0.15 Wave-16 — True N-D NumPy Tensor Engine (`ndarray_nd`, `ndarray_ops`) Grand Table
+
+Certified `b3ehive v3.3` Wave-16 (**Raisin v0.15**, [`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`](../docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md)): delivers Raisin's Ring-0 pure-`.rsn` general N-D NumPy tensor engine (`ndim <= 8`, arbitrary `shape`/`strides`/`offset`, O(1)-alloc right-aligned NumPy broadcasting with virtual stride-0 axes, zero-copy `reshape`/`ravel`/`transpose`/`swapaxes`/`moveaxis`/`squeeze`/`expand_dims`/`slice_axis`, multi-dtype `NdF64`/`NdF32`/`NdI64`/`NdU64`/`NdBool`/`NdC64`, N-D creation `arange`/`linspace`/`logspace`/`geomspace`/`meshgrid`/`diag`/`tril`/`triu`, broadcasted binary ufuncs, `concatenate`/`stack`/`vstack`/`hstack`/`split`/`tile`/`repeat`/`pad`/`roll`/`flip`/`rot90`), plus `stdlib::ndarray_ops` (BLAS-backed batched N-D `matmul`, general `tensordot`, pair `einsum` lowering directly to `transpose` + `blas::dgemm` or exact batched attention contractions, `kron`/`outer`/`inner`/`cross`, axis & `nan*` reductions, `median`/`percentile`/`quantile`, `unique`/`searchsorted`/`isin`/`bincount`/`histogram`/`interp`/`convolve`/`correlate`/`diff`/`gradient`/`trapezoid`).
+
+Mechanized in Lean 4.29 ([`V15Soundness.lean`](../formal/Specs/V15Soundness.lean): `28` new public theorems, **`744`** total public / `877` total Lean theorems, `0 sorry`, `0 warnings`, standard axioms only; **`192/192`** twin regressions, **`97/97`** disk twins, **`116/116`** live pass mutants, `0` survivors, **`308`** total mutation kills, **`100.00/100`** formal score; `0` parity failures vs NumPy 2.0.2 across 1D–5D tensors at `< 1e-11` max error; [`wave16_v015_nd_numpy.json`](waves/wave16_v015_nd_numpy.json)).
+
+| Raisin v0.15 x86-64 Profile (5-Run Medians & Audits) | N-D NumPy Compile (ms ↓) | +DWARF Compile (ms ↓) | `ET_REL` `.o` Compile (ms ↓) | ELF64 Size (KiB ↓) | `ET_REL`+DWARF (KiB ↓) | NumPy 2.0.2 1D–5D Parity Fails (↓) | Lean Public Thms (↑) | Mut Kills (↑) | Formal Score (↑) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raisin v0.15 `--cpu dispatch` (CPUID+XGETBV)** | 🥈 `47.71` | 🥈 `47.37` | `47.83` | `28.0` | `22.8` | 🏅 `0` | 🏅 `744` | 🏅 `308` | 🏅 `100.00` |
+| **Raisin v0.15 `--cpu avx512` (Static AVX-512)** | 🥉 `47.84` | 🥉 `47.50` | 🏅 `47.10` | 🏅 `24.0` | 🥉 `18.9` | 🏅 `0` | 🏅 `744` | 🏅 `308` | 🏅 `100.00` |
+| **Raisin v0.15 `--cpu avx2` (Static AVX2)** | 🏅 `47.44` | 🏅 `46.99` | 🥈 `47.23` | 🏅 `24.0` | 🥈 `17.7` | 🏅 `0` | 🏅 `744` | 🏅 `308` | 🏅 `100.00` |
+| **Raisin v0.15 `--cpu scalar` (Pure x86-64)** | `48.92` | `47.52` | 🥉 `47.50` | 🏅 `24.0` | 🏅 `16.0` | 🏅 `0` | 🏅 `744` | 🏅 `308` | 🏅 `100.00` |

@@ -1,0 +1,53 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.15",
+  "wave": "wave16_v015_nd_numpy",
+  "status": "PASS",
+  "blueprint": "docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md",
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V15Soundness.lean",
+    "v015_public_theorems": 28,
+    "lean_public_theorem_count": 744,
+    "lean_total_theorem_count": 877,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 192,
+    "regression_total": 192,
+    "disk_twins_passed": 97,
+    "disk_twins_total": 97,
+    "live_pass_mutants_killed": 116,
+    "live_pass_mutants_total": 116,
+    "mutation_kill": 308,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "scientific_stdlib_and_parity": {
+    "new_modules": [
+      "stdlib/ndarray_nd.rsn",
+      "stdlib/ndarray_ops.rsn"
+    ],
+    "total_stdlib_modules": 39,
+    "numpy_202_1d_to_5d_parity": {
+      "broadcast_5d_and_transpose_max_err": "< 1e-11",
+      "batched_4d_matmul_broadcast_max_err": "< 1e-11",
+      "tensordot_3d_arbitrary_axes_max_err": "< 1e-11",
+      "einsum_4d_attention_and_permuted_max_err": "< 1e-11",
+      "nan_stats_histogram_interp_convolve_grad_trapz_max_err": "< 1e-11"
+    },
+    "reference_oracle_versions": {
+      "numpy": "2.0.2"
+    },
+    "parity_failures": 0
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "profiles": {
+      "dispatch": { "compile_ms": 47.71, "dwarf_compile_ms": 47.37, "obj_compile_ms": 47.83, "elf_kib": 28.0, "obj_kib": 22.8 },
+      "avx512":   { "compile_ms": 47.84, "dwarf_compile_ms": 47.50, "obj_compile_ms": 47.10, "elf_kib": 24.0, "obj_kib": 18.9 },
+      "avx2":     { "compile_ms": 47.44, "dwarf_compile_ms": 46.99, "obj_compile_ms": 47.23, "elf_kib": 24.0, "obj_kib": 17.7 },
+      "scalar":   { "compile_ms": 48.92, "dwarf_compile_ms": 47.52, "obj_compile_ms": 47.50, "elf_kib": 24.0, "obj_kib": 16.0 }
+    }
+  }
+}

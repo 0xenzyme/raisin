@@ -1,0 +1,894 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::ndarray_ops;
+
+import stdlib::math;
+import stdlib::blas;
+import stdlib::ndarray_nd;
+
+// ============================================================================
+// Raisin v0.15 Wave-16: Tensor Contractions (`matmul`, `tensordot`, `einsum`),
+// `nan*` Reductions, Percentiles, Set/Search/Histogram & 1D Signal/Calculus
+// ============================================================================
+
+const REDUCE_SUM: u64 = 0u64;
+const REDUCE_MEAN: u64 = 1u64;
+const REDUCE_MAX: u64 = 2u64;
+const REDUCE_MIN: u64 = 3u64;
+const REDUCE_PROD: u64 = 4u64;
+
+const CONV_FULL: u64 = 0u64;
+const CONV_SAME: u64 = 1u64;
+const CONV_VALID: u64 = 2u64;
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn is_nan_f64(x: f64) -> bool effect(pure) {
+    return x != x;
+}
+
+// ============================================================================
+// 1. Batched N-D `matmul`, General `tensordot` & Pair `einsum` (Lowering to BLAS `dgemm`!)
+// ============================================================================
+
+/// Batched N-D matrix multiplication: `(..., m, k) @ (..., k, n) -> (..., m, n)`
+/// with full NumPy broadcasting across leading batch dimensions and BLAS `dgemm` inner kernel.
+@verify(strict)
+fn nd_matmul_batched_f64(a: inout Arena, lhs: ndarray_nd::NdF64, rhs: ndarray_nd::NdF64) -> ndarray_nd::NdF64 effect(pure) {
+    let nd_l: u64 = lhs.meta.ndim;
+    let nd_r: u64 = rhs.meta.ndim;
+    let mut b_sh: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    if nd_l < 2u64 || nd_r < 2u64 {
+        return ndarray_nd::nd_zeros_f64(a, 0u64, b_sh);
+    }
+    let m: u64 = uget(lhs.meta.shape, nd_l -% 2u64);
+    let k: u64 = uget(lhs.meta.shape, nd_l -% 1u64);
+    let k2: u64 = uget(rhs.meta.shape, nd_r -% 2u64);
+    let n: u64 = uget(rhs.meta.shape, nd_r -% 1u64);
+    if k != k2 {
+        return ndarray_nd::nd_zeros_f64(a, 0u64, b_sh);
+    }
+    let bnd_l: u64 = nd_l -% 2u64;
+    let bnd_r: u64 = nd_r -% 2u64;
+    disjoint_check(lhs.meta.shape, b_sh);
+    disjoint_check(rhs.meta.shape, b_sh);
+    let out_bnd_i: i64 = ndarray_nd::nd_broadcast_shapes(bnd_l, lhs.meta.shape, bnd_r, rhs.meta.shape, b_sh);
+    if out_bnd_i < 0i64 {
+        return ndarray_nd::nd_zeros_f64(a, 0u64, b_sh);
+    }
+    let out_bnd: u64 = out_bnd_i as u64;
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    for d in 0..out_bnd { uset(out_sh, d, uget(b_sh, d)); }
+    uset(out_sh, out_bnd, m);
+    uset(out_sh, out_bnd +% 1u64, n);
+    let out: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, out_bnd +% 2u64, out_sh);
+
+    let mut bst_l: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut bst_r: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    disjoint_check(lhs.meta.shape, bst_l);
+    disjoint_check(lhs.meta.strides, bst_l);
+    disjoint_check(b_sh, bst_l);
+    let _rc: i64 = ndarray_nd::nd_broadcast_strides(bnd_l, lhs.meta.shape, lhs.meta.strides, out_bnd, b_sh, bst_l);
+    disjoint_check(rhs.meta.shape, bst_r);
+    disjoint_check(rhs.meta.strides, bst_r);
+    disjoint_check(b_sh, bst_r);
+    let _rc: i64 = ndarray_nd::nd_broadcast_strides(bnd_r, rhs.meta.shape, rhs.meta.strides, out_bnd, b_sh, bst_r);
+
+    let n_batch: u64 = ndarray_nd::nd_numel_slice(out_bnd, b_sh);
+    let mut ap: MutSlice<f64> = a.alloc_slice::<f64>(m *% k);
+    let mut bp: MutSlice<f64> = a.alloc_slice::<f64>(k *% n);
+    let mut cp: MutSlice<f64> = a.alloc_slice::<f64>(m *% n);
+    let sl_r: u64 = uget(lhs.meta.strides, nd_l -% 2u64);
+    let sl_c: u64 = uget(lhs.meta.strides, nd_l -% 1u64);
+    let sr_r: u64 = uget(rhs.meta.strides, nd_r -% 2u64);
+    let sr_c: u64 = uget(rhs.meta.strides, nd_r -% 1u64);
+
+    for b in 0..n_batch {
+        let base_l: u64 = ndarray_nd::nd_linear_to_strided_offset(b, out_bnd, b_sh, bst_l, lhs.meta.offset);
+        let base_r: u64 = ndarray_nd::nd_linear_to_strided_offset(b, out_bnd, b_sh, bst_r, rhs.meta.offset);
+        for i in 0..m {
+            for p in 0..k {
+                fset(ap, i *% k +% p, fget(lhs.data, base_l +% i *% sl_r +% p *% sl_c));
+            }
+        }
+        for p in 0..k {
+            for j in 0..n {
+                fset(bp, p *% n +% j, fget(rhs.data, base_r +% p *% sr_r +% j *% sr_c));
+            }
+        }
+        for idx in 0..(m *% n) { fset(cp, idx, 0.0); }
+        disjoint_check(ap, cp);
+        disjoint_check(bp, cp);
+        blas::dgemm(false, false, m, n, k, 1.0, ap, k, bp, n, 0.0, cp, n);
+        let out_base: u64 = b *% m *% n;
+        for idx in 0..(m *% n) {
+            fset(out.data, out_base +% idx, fget(cp, idx));
+        }
+    }
+    return out;
+}
+
+@verify(strict)
+fn axis_in_list(ax: u64, list: Slice<u64>, len: u64) -> bool effect(pure) {
+    for i in 0..len {
+        if uget(list, i) == ax { return true; }
+    }
+    return false;
+}
+
+/// General N-D `tensordot(A, B, axes_a, axes_b)`: permutes free/contracted axes into
+/// contiguous `(M_free, K)` and `(K, N_free)` panels and lowers directly to `blas::dgemm`!
+@verify(strict)
+fn nd_tensordot_f64(
+    a: inout Arena,
+    lhs: ndarray_nd::NdF64,
+    rhs: ndarray_nd::NdF64,
+    axes_a: Slice<u64>,
+    axes_b: Slice<u64>,
+    n_contract: u64
+) -> ndarray_nd::NdF64 effect(pure) {
+    let nd_l: u64 = lhs.meta.ndim;
+    let nd_r: u64 = rhs.meta.ndim;
+    let mut perm_l: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut perm_r: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+
+    let mut fl: u64 = 0u64;
+    let mut m_free: u64 = 1u64;
+    for d in 0..nd_l {
+        if !axis_in_list(d, axes_a, n_contract) {
+            uset(perm_l, fl, d);
+            let dim: u64 = uget(lhs.meta.shape, d);
+            uset(out_sh, fl, dim);
+            m_free = m_free *% dim;
+            fl = fl +% 1u64;
+        }
+    }
+    let mut k_size: u64 = 1u64;
+    for c in 0..n_contract {
+        let ax: u64 = uget(axes_a, c);
+        uset(perm_l, fl +% c, ax);
+        k_size = k_size *% uget(lhs.meta.shape, ax);
+    }
+
+    for c in 0..n_contract {
+        uset(perm_r, c, uget(axes_b, c));
+    }
+    let mut fr: u64 = 0u64;
+    let mut n_free: u64 = 1u64;
+    for d in 0..nd_r {
+        if !axis_in_list(d, axes_b, n_contract) {
+            uset(perm_r, n_contract +% fr, d);
+            let dim: u64 = uget(rhs.meta.shape, d);
+            uset(out_sh, fl +% fr, dim);
+            n_free = n_free *% dim;
+            fr = fr +% 1u64;
+        }
+    }
+
+    let lm: ndarray_nd::NdMeta = ndarray_nd::nd_transpose_meta(a, lhs.meta, perm_l);
+    let rm: ndarray_nd::NdMeta = ndarray_nd::nd_transpose_meta(a, rhs.meta, perm_r);
+    let l_cont: ndarray_nd::NdF64 = ndarray_nd::nd_materialize_f64(a, ndarray_nd::NdF64 { data: lhs.data, meta: lm });
+    let r_cont: ndarray_nd::NdF64 = ndarray_nd::nd_materialize_f64(a, ndarray_nd::NdF64 { data: rhs.data, meta: rm });
+
+    let out_nd: u64 = fl +% fr;
+    let out: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, out_nd, out_sh);
+    disjoint_check(l_cont.data, out.data);
+    disjoint_check(r_cont.data, out.data);
+    blas::dgemm(false, false, m_free, n_free, k_size, 1.0, l_cont.data, k_size, r_cont.data, n_free, 0.0, out.data, n_free);
+    return out;
+}
+
+/// General pair Einstein summation over integer axis labels (`0..15`):
+/// e.g. `"bhqd,bhkd->bhqk"` passes `la=[0,1,2,3], lb=[0,1,4,3], lo=[0,1,2,4]`.
+/// Automatically lowers pure contractions (no shared batch-only axes) to `nd_tensordot_f64` -> `blas::dgemm`,
+/// and batched/general contractions (including attention, bilinear, Hadamard, trace) via exact indexed contraction!
+@verify(strict)
+fn nd_einsum_pair_f64(
+    a: inout Arena,
+    lhs: ndarray_nd::NdF64,
+    labels_a: Slice<u64>,
+    rhs: ndarray_nd::NdF64,
+    labels_b: Slice<u64>,
+    labels_out: Slice<u64>,
+    out_ndim: u64
+) -> ndarray_nd::NdF64 effect(pure) {
+    // Map each label 0..15 to its dimension size
+    let mut dim_of: MutSlice<u64> = a.alloc_slice::<u64>(16u64);
+    let mut in_a: MutSlice<u64> = a.alloc_slice::<u64>(16u64);
+    let mut in_b: MutSlice<u64> = a.alloc_slice::<u64>(16u64);
+    let mut in_o: MutSlice<u64> = a.alloc_slice::<u64>(16u64);
+    for l in 0..16u64 {
+        uset(dim_of, l, 0u64);
+        uset(in_a, l, 0u64);
+        uset(in_b, l, 0u64);
+        uset(in_o, l, 0u64);
+    }
+    for d in 0..lhs.meta.ndim {
+        let lb: u64 = uget(labels_a, d) & 15u64;
+        uset(dim_of, lb, uget(lhs.meta.shape, d));
+        uset(in_a, lb, 1u64);
+    }
+    for d in 0..rhs.meta.ndim {
+        let lb: u64 = uget(labels_b, d) & 15u64;
+        uset(dim_of, lb, uget(rhs.meta.shape, d));
+        uset(in_b, lb, 1u64);
+    }
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    for d in 0..out_ndim {
+        let lb: u64 = uget(labels_out, d) & 15u64;
+        uset(in_o, lb, 1u64);
+        uset(out_sh, d, uget(dim_of, lb));
+    }
+
+    // Collect summed (contracted) labels not present in output
+    let mut sum_labels: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut sum_sh: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut n_sum: u64 = 0u64;
+    for l in 0..16u64 {
+        if (uget(in_a, l) != 0u64 || uget(in_b, l) != 0u64) && uget(in_o, l) == 0u64 {
+            if n_sum < 8u64 {
+                uset(sum_labels, n_sum, l);
+                uset(sum_sh, n_sum, uget(dim_of, l));
+                n_sum = n_sum +% 1u64;
+            }
+        }
+    }
+
+    // Fast path: check if pure tensordot -> BLAS dgemm applies (no shared output batch labels,
+    // no duplicate labels inside lhs or rhs, all out labels split cleanly between A and B)
+    let mut has_batch_shared: bool = false;
+    for l in 0..16u64 {
+        if uget(in_a, l) != 0u64 && uget(in_b, l) != 0u64 && uget(in_o, l) != 0u64 {
+            has_batch_shared = true;
+        }
+    }
+    let mut pure_contract_ok: bool = !has_batch_shared && n_sum > 0u64;
+    if pure_contract_ok {
+        // Verify each summed label appears in both A and B exactly once
+        for s in 0..n_sum {
+            let sl: u64 = uget(sum_labels, s);
+            if uget(in_a, sl) == 0u64 || uget(in_b, sl) == 0u64 { pure_contract_ok = false; }
+        }
+        // Check no repeated label inside A or B
+        for i in 0..lhs.meta.ndim {
+            for j in (i +% 1u64)..lhs.meta.ndim {
+                if uget(labels_a, i) == uget(labels_a, j) { pure_contract_ok = false; }
+            }
+        }
+        for i in 0..rhs.meta.ndim {
+            for j in (i +% 1u64)..rhs.meta.ndim {
+                if uget(labels_b, i) == uget(labels_b, j) { pure_contract_ok = false; }
+            }
+        }
+    }
+    if pure_contract_ok {
+        let mut axes_a: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        let mut axes_b: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        for s in 0..n_sum {
+            let sl: u64 = uget(sum_labels, s);
+            for d in 0..lhs.meta.ndim {
+                if (uget(labels_a, d) & 15u64) == sl { uset(axes_a, s, d); }
+            }
+            for d in 0..rhs.meta.ndim {
+                if (uget(labels_b, d) & 15u64) == sl { uset(axes_b, s, d); }
+            }
+        }
+        let td: ndarray_nd::NdF64 = nd_tensordot_f64(a, lhs, rhs, axes_a, axes_b, n_sum);
+        // Permute td's natural free-label order to match requested `labels_out`
+        let mut natural_labels: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        let mut k_nat: u64 = 0u64;
+        for d in 0..lhs.meta.ndim {
+            if !axis_in_list(d, axes_a, n_sum) {
+                uset(natural_labels, k_nat, uget(labels_a, d) & 15u64);
+                k_nat = k_nat +% 1u64;
+            }
+        }
+        for d in 0..rhs.meta.ndim {
+            if !axis_in_list(d, axes_b, n_sum) {
+                uset(natural_labels, k_nat, uget(labels_b, d) & 15u64);
+                k_nat = k_nat +% 1u64;
+            }
+        }
+        if k_nat == out_ndim {
+            let mut perm: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+            let mut need_perm: bool = false;
+            for d in 0..out_ndim {
+                let want: u64 = uget(labels_out, d) & 15u64;
+                for j in 0..out_ndim {
+                    if uget(natural_labels, j) == want {
+                        uset(perm, d, j);
+                        if j != d { need_perm = true; }
+                    }
+                }
+            }
+            if !need_perm { return td; }
+            let pm: ndarray_nd::NdMeta = ndarray_nd::nd_transpose_meta(a, td.meta, perm);
+            return ndarray_nd::nd_materialize_f64(a, ndarray_nd::NdF64 { data: td.data, meta: pm });
+        }
+    }
+
+    // General exact Einstein contraction over `(out_coords, sum_coords)`
+    let out: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, out_ndim, out_sh);
+    let out_total: u64 = ndarray_nd::nd_numel(out.meta);
+    let mut sum_total: u64 = ndarray_nd::nd_numel_slice(n_sum, sum_sh);
+    if n_sum == 0u64 { sum_total = 1u64; }
+    let mut lbl_val: MutSlice<u64> = a.alloc_slice::<u64>(16u64);
+    let mut o_coords: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut s_coords: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+
+    for oi in 0..out_total {
+        ndarray_nd::nd_unravel_index(oi, out_ndim, out_sh, o_coords);
+        for d in 0..out_ndim {
+            uset(lbl_val, uget(labels_out, d) & 15u64, uget(o_coords, d));
+        }
+        let mut acc: f64 = 0.0;
+        for si in 0..sum_total {
+            if n_sum > 0u64 {
+                ndarray_nd::nd_unravel_index(si, n_sum, sum_sh, s_coords);
+                for d in 0..n_sum {
+                    uset(lbl_val, uget(sum_labels, d), uget(s_coords, d));
+                }
+            }
+            let mut off_a: u64 = lhs.meta.offset;
+            for d in 0..lhs.meta.ndim {
+                let c: u64 = uget(lbl_val, uget(labels_a, d) & 15u64);
+                off_a = off_a +% c *% uget(lhs.meta.strides, d);
+            }
+            let mut off_b: u64 = rhs.meta.offset;
+            for d in 0..rhs.meta.ndim {
+                let c: u64 = uget(lbl_val, uget(labels_b, d) & 15u64);
+                off_b = off_b +% c *% uget(rhs.meta.strides, d);
+            }
+            acc = acc + fget(lhs.data, off_a) * fget(rhs.data, off_b);
+        }
+        fset(out.data, oi, acc);
+    }
+    return out;
+}
+
+@verify(strict)
+fn kron_2d_f64(
+    a: inout Arena,
+    ra: u64, ca: u64, mat_a: Slice<f64>,
+    rb: u64, cb: u64, mat_b: Slice<f64>
+) -> ndarray_nd::NdF64 effect(pure) {
+    let out_r: u64 = ra *% rb;
+    let out_c: u64 = ca *% cb;
+    let m: ndarray_nd::NdMeta = ndarray_nd::nd_meta_2d(a, out_r, out_c);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(out_r *% out_c);
+    for ia in 0..ra {
+        for ja in 0..ca {
+            let av: f64 = fget(mat_a, ia *% ca +% ja);
+            for ib in 0..rb {
+                for jb in 0..cb {
+                    let r: u64 = ia *% rb +% ib;
+                    let c: u64 = ja *% cb +% jb;
+                    fset(data, r *% out_c +% c, av * fget(mat_b, ib *% cb +% jb));
+                }
+            }
+        }
+    }
+    return ndarray_nd::NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn outer_f64(a: inout Arena, x: Slice<f64>, y: Slice<f64>) -> ndarray_nd::NdF64 effect(pure) {
+    let m: ndarray_nd::NdMeta = ndarray_nd::nd_meta_2d(a, x.len, y.len);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(x.len *% y.len);
+    for i in 0..x.len {
+        let xi: f64 = fget(x, i);
+        for j in 0..y.len {
+            fset(data, i *% y.len +% j, xi * fget(y, j));
+        }
+    }
+    return ndarray_nd::NdF64 { data: data, meta: m };
+}
+
+@verify(strict)
+fn inner_1d_f64(x: Slice<f64>, y: Slice<f64>) -> f64 effect(pure) {
+    let mut n: u64 = y.len;
+    if x.len < y.len { n = x.len; }
+    let mut s: f64 = 0.0;
+    for i in 0..n { s = s + fget(x, i) * fget(y, i); }
+    return s;
+}
+
+@verify(strict)
+fn cross_3d_f64(u: Slice<f64>, v: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    let u0: f64 = fget(u, 0u64); let u1: f64 = fget(u, 1u64); let u2: f64 = fget(u, 2u64);
+    let v0: f64 = fget(v, 0u64); let v1: f64 = fget(v, 1u64); let v2: f64 = fget(v, 2u64);
+    fset(out, 0u64, u1 * v2 - u2 * v1);
+    fset(out, 1u64, u2 * v0 - u0 * v2);
+    fset(out, 2u64, u0 * v1 - u1 * v0);
+}
+
+// ============================================================================
+// 2. General Axis Reductions & `nan*` Statistical Operations
+// ============================================================================
+
+@verify(strict)
+fn nd_reduce_axis_f64(a: inout Arena, x: ndarray_nd::NdF64, axis: u64, mode: u64) -> ndarray_nd::NdF64 effect(pure) {
+    let nd: u64 = x.meta.ndim;
+    let mut out_sh: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut out_nd: u64 = 0u64;
+    for d in 0..nd {
+        if d != axis {
+            uset(out_sh, out_nd, uget(x.meta.shape, d));
+            out_nd = out_nd +% 1u64;
+        }
+    }
+    let out: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, out_nd, out_sh);
+    let out_total: u64 = ndarray_nd::nd_numel(out.meta);
+    let ax_len: u64 = uget(x.meta.shape, axis);
+    let mut o_coords: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+    let mut x_coords: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+
+    for oi in 0..out_total {
+        ndarray_nd::nd_unravel_index(oi, out_nd, out_sh, o_coords);
+        let mut k: u64 = 0u64;
+        for d in 0..nd {
+            if d == axis {
+                uset(x_coords, d, 0u64);
+            } else {
+                uset(x_coords, d, uget(o_coords, k));
+                k = k +% 1u64;
+            }
+        }
+        let mut acc: f64 = 0.0;
+        if mode == REDUCE_PROD { acc = 1.0; }
+        for r in 0..ax_len {
+            uset(x_coords, axis, r);
+            let v: f64 = fget(x.data, ndarray_nd::nd_flat_index(x.meta, x_coords));
+            if mode == REDUCE_SUM || mode == REDUCE_MEAN {
+                acc = acc + v;
+            } else if mode == REDUCE_PROD {
+                acc = acc * v;
+            } else if mode == REDUCE_MAX {
+                if r == 0u64 || v > acc || is_nan_f64(v) { acc = v; }
+            } else {
+                if r == 0u64 || v < acc || is_nan_f64(v) { acc = v; }
+            }
+        }
+        if mode == REDUCE_MEAN && ax_len > 0u64 {
+            acc = acc / (ax_len as f64);
+        }
+        fset(out.data, oi, acc);
+    }
+    return out;
+}
+
+@verify(strict)
+fn nansum_f64(x: Slice<f64>) -> f64 effect(pure) {
+    let mut s: f64 = 0.0;
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        if !is_nan_f64(v) { s = s + v; }
+    }
+    return s;
+}
+
+@verify(strict)
+fn nanmean_f64(x: Slice<f64>) -> f64 effect(pure) {
+    let mut s: f64 = 0.0;
+    let mut cnt: u64 = 0u64;
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        if !is_nan_f64(v) { s = s + v; cnt = cnt +% 1u64; }
+    }
+    if cnt == 0u64 { return 0.0 / 0.0; }
+    return s / (cnt as f64);
+}
+
+@verify(strict)
+fn nanvar_f64(x: Slice<f64>, ddof: u64) -> f64 effect(pure) {
+    let mu: f64 = nanmean_f64(x);
+    if is_nan_f64(mu) { return mu; }
+    let mut s: f64 = 0.0;
+    let mut cnt: u64 = 0u64;
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        if !is_nan_f64(v) {
+            let d: f64 = v - mu;
+            s = s + d * d;
+            cnt = cnt +% 1u64;
+        }
+    }
+    if cnt <= ddof { return 0.0 / 0.0; }
+    return s / ((cnt -% ddof) as f64);
+}
+
+@verify(strict)
+fn nanstd_f64(x: Slice<f64>, ddof: u64) -> f64 effect(pure) {
+    return math::sqrt_f64(nanvar_f64(x, ddof));
+}
+
+@verify(strict)
+fn nanmin_f64(x: Slice<f64>) -> f64 effect(pure) {
+    let mut found: bool = false;
+    let mut best: f64 = 0.0;
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        if !is_nan_f64(v) {
+            if !found || v < best { best = v; found = true; }
+        }
+    }
+    if !found { return 0.0 / 0.0; }
+    return best;
+}
+
+@verify(strict)
+fn nanmax_f64(x: Slice<f64>) -> f64 effect(pure) {
+    let mut found: bool = false;
+    let mut best: f64 = 0.0;
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        if !is_nan_f64(v) {
+            if !found || v > best { best = v; found = true; }
+        }
+    }
+    if !found { return 0.0 / 0.0; }
+    return best;
+}
+
+@verify(strict)
+fn sort_f64_inplace(arr: inout MutSlice<f64>, n: u64) -> void effect(pure) {
+    // Shell sort with Ciura-like gaps: O(n log^2 n) / fast in-place & zero stack recursion
+    let mut gap: u64 = n / 2u64;
+    while gap > 0u64 {
+        let mut i: u64 = gap;
+        while i < n {
+            let key: f64 = fget(arr, i);
+            let mut j: u64 = i;
+            while j >= gap && fget(arr, j -% gap) > key {
+                fset(arr, j, fget(arr, j -% gap));
+                j = j -% gap;
+            }
+            fset(arr, j, key);
+            i = i +% 1u64;
+        }
+        gap = gap / 2u64;
+    }
+}
+
+/// Exact NumPy `quantile(x, q)` (method="linear"): `idx = q * (n - 1)`.
+@verify(strict)
+fn quantile_f64(x: Slice<f64>, q: f64, ignore_nan: bool) -> f64 effect(pure) {
+    if x.len == 0u64 || q < 0.0 || q > 1.0 { return 0.0 / 0.0; }
+    arena scratch(65536u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(x.len);
+        let mut cnt: u64 = 0u64;
+        for i in 0..x.len {
+            let v: f64 = fget(x, i);
+            if is_nan_f64(v) {
+                if !ignore_nan { return 0.0 / 0.0; }
+            } else {
+                fset(buf, cnt, v);
+                cnt = cnt +% 1u64;
+            }
+        }
+        if cnt == 0u64 { return 0.0 / 0.0; }
+        sort_f64_inplace(buf, cnt);
+        if cnt == 1u64 { return fget(buf, 0u64); }
+        let pos: f64 = q * ((cnt -% 1u64) as f64);
+        let lo: u64 = pos as u64;
+        let mut hi: u64 = cnt -% 1u64;
+        if lo +% 1u64 < cnt { hi = lo +% 1u64; }
+        let frac: f64 = pos - (lo as f64);
+        return fget(buf, lo) * (1.0 - frac) + fget(buf, hi) * frac;
+    }
+    return 0.0;
+}
+
+@verify(strict)
+fn percentile_f64(x: Slice<f64>, p: f64) -> f64 effect(pure) {
+    return quantile_f64(x, p * 0.01, false);
+}
+
+@verify(strict)
+fn nanpercentile_f64(x: Slice<f64>, p: f64) -> f64 effect(pure) {
+    return quantile_f64(x, p * 0.01, true);
+}
+
+@verify(strict)
+fn median_f64(x: Slice<f64>) -> f64 effect(pure) {
+    return quantile_f64(x, 0.5, false);
+}
+
+@verify(strict)
+fn nanmedian_f64(x: Slice<f64>) -> f64 effect(pure) {
+    return quantile_f64(x, 0.5, true);
+}
+
+// ============================================================================
+// 3. Set, Search, Histogram & 1D Calculus / Signal Primitives
+// ============================================================================
+
+/// Returns count of sorted unique elements written into `out_vals` (and frequencies in `out_counts`).
+@verify(strict)
+fn unique_f64(x: Slice<f64>, out_vals: inout MutSlice<f64>, out_counts: inout MutSlice<u64>) -> u64 effect(pure) {
+    if x.len == 0u64 { return 0u64; }
+    arena scratch(65536u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(x.len);
+        for i in 0..x.len { fset(buf, i, fget(x, i)); }
+        sort_f64_inplace(buf, x.len);
+        let mut k: u64 = 0u64;
+        for i in 0..x.len {
+            let v: f64 = fget(buf, i);
+            if k == 0u64 || v != fget(out_vals, k -% 1u64) {
+                fset(out_vals, k, v);
+                uset(out_counts, k, 1u64);
+                k = k +% 1u64;
+            } else {
+                uset(out_counts, k -% 1u64, uget(out_counts, k -% 1u64) +% 1u64);
+            }
+        }
+        return k;
+    }
+    return 0u64;
+}
+
+/// Binary search matching `np.searchsorted(sorted, val, side)`: `right == false` -> left, `true` -> right.
+@verify(strict)
+fn searchsorted_f64(sorted: Slice<f64>, val: f64, right: bool) -> u64 effect(pure) {
+    let mut lo: u64 = 0u64;
+    let mut hi: u64 = sorted.len;
+    while lo < hi {
+        let mid: u64 = lo +% (hi -% lo) / 2u64;
+        let mv: f64 = fget(sorted, mid);
+        if (!right && mv < val) || (right && mv <= val) {
+            lo = mid +% 1u64;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+@verify(strict)
+fn isin_f64(x: Slice<f64>, test_elems: Slice<f64>, out_mask: inout MutSlice<bool>) -> void effect(pure) {
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        let mut found: bool = false;
+        for j in 0..test_elems.len {
+            if v == fget(test_elems, j) { found = true; }
+        }
+        if i < out_mask.len { out_mask[i] = found; }
+    }
+}
+
+@verify(strict)
+fn bincount_u64(x: Slice<u64>, out_counts: inout MutSlice<u64>) -> void effect(pure) {
+    for i in 0..out_counts.len { uset(out_counts, i, 0u64); }
+    for i in 0..x.len {
+        let b: u64 = uget(x, i);
+        if b < out_counts.len {
+            uset(out_counts, b, uget(out_counts, b) +% 1u64);
+        }
+    }
+}
+
+/// Exact NumPy `histogram(x, bins, range=(lo, hi))`: right-closed last bin `[lo, hi]`.
+@verify(strict)
+fn histogram_f64(x: Slice<f64>, n_bins: u64, lo: f64, hi: f64, out_counts: inout MutSlice<u64>, out_edges: inout MutSlice<f64>) -> void effect(pure) {
+    if n_bins == 0u64 || hi <= lo { return; }
+    let width: f64 = (hi - lo) / (n_bins as f64);
+    for b in 0..n_bins {
+        uset(out_counts, b, 0u64);
+        fset(out_edges, b, lo + (b as f64) * width);
+    }
+    fset(out_edges, n_bins, hi);
+    for i in 0..x.len {
+        let v: f64 = fget(x, i);
+        if v >= lo && v <= hi {
+            let mut idx: u64 = ((v - lo) / width) as u64;
+            if idx >= n_bins { idx = n_bins -% 1u64; }
+            uset(out_counts, idx, uget(out_counts, idx) +% 1u64);
+        }
+    }
+}
+
+/// 1D piecewise linear interpolation matching `np.interp(x, xp, fp)` with endpoint clamping.
+@verify(strict)
+fn interp_f64(x: Slice<f64>, xp: Slice<f64>, fp: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    let np: u64 = xp.len;
+    if np == 0u64 { return; }
+    for i in 0..x.len {
+        let xv: f64 = fget(x, i);
+        if xv <= fget(xp, 0u64) {
+            fset(out, i, fget(fp, 0u64));
+        } else if xv >= fget(xp, np -% 1u64) {
+            fset(out, i, fget(fp, np -% 1u64));
+        } else {
+            let hi: u64 = searchsorted_f64(xp, xv, true);
+            let mut lo: u64 = 0u64;
+            if hi > 0u64 { lo = hi -% 1u64; }
+            let x0: f64 = fget(xp, lo);
+            let x1: f64 = fget(xp, hi);
+            let mut t: f64 = 0.0;
+            if x1 > x0 { t = (xv - x0) / (x1 - x0); }
+            fset(out, i, fget(fp, lo) + t * (fget(fp, hi) - fget(fp, lo)));
+        }
+    }
+}
+
+/// 1D discrete convolution matching `np.convolve(a, v, mode)`: `0=full`, `1=same`, `2=valid`.
+@verify(strict)
+fn convolve_1d_f64(a_sig: Slice<f64>, v_ker: Slice<f64>, mode: u64, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let na: u64 = a_sig.len;
+    let nv: u64 = v_ker.len;
+    if na == 0u64 || nv == 0u64 { return 0u64; }
+    let full_n: u64 = na +% nv -% 1u64;
+    let mut start: u64 = 0u64;
+    let mut out_n: u64 = full_n;
+    if mode == CONV_SAME {
+        out_n = nv;
+        if na >= nv { out_n = na; }
+        start = (full_n -% out_n) / 2u64;
+    } else if mode == CONV_VALID {
+        let mut big: u64 = nv;
+        if na >= nv { big = na; }
+        let mut small: u64 = nv;
+        if na < nv { small = na; }
+        out_n = big -% small +% 1u64;
+        start = small -% 1u64;
+    }
+    for k in 0..out_n {
+        let fk: u64 = start +% k;
+        let mut s: f64 = 0.0;
+        let mut j_min: u64 = 0u64;
+        if fk >= nv -% 1u64 { j_min = fk -% (nv -% 1u64); }
+        let mut j_max: u64 = na -% 1u64;
+        if fk < na { j_max = fk; }
+        let mut j: u64 = j_min;
+        while j <= j_max {
+            s = s + fget(a_sig, j) * fget(v_ker, fk -% j);
+            j = j +% 1u64;
+        }
+        fset(out, k, s);
+    }
+    return out_n;
+}
+
+/// 1D cross-correlation matching `np.correlate(a, v, mode)`: `c[k] = sum_n a[n+k] * v[n]`.
+@verify(strict)
+fn correlate_1d_f64(a_sig: Slice<f64>, v_ker: Slice<f64>, mode: u64, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    let nv: u64 = v_ker.len;
+    if a_sig.len == 0u64 || nv == 0u64 { return 0u64; }
+    arena scratch(65536u64) {
+        let mut vrev: MutSlice<f64> = scratch.alloc_slice::<f64>(nv);
+        for i in 0..nv { fset(vrev, i, fget(v_ker, nv -% 1u64 -% i)); }
+        return convolve_1d_f64(a_sig, vrev, mode, out);
+    }
+    return 0u64;
+}
+
+@verify(strict)
+fn diff_1d_f64(x: Slice<f64>, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    if x.len <= 1u64 { return 0u64; }
+    let n: u64 = x.len -% 1u64;
+    for i in 0..n {
+        fset(out, i, fget(x, i +% 1u64) - fget(x, i));
+    }
+    return n;
+}
+
+/// Exact NumPy `gradient(f, dx)`: 2nd-order central differences in interior, 1st-order at boundaries.
+@verify(strict)
+fn gradient_1d_f64(f: Slice<f64>, dx: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = f.len;
+    if n <= 1u64 || dx == 0.0 { return; }
+    fset(out, 0u64, (fget(f, 1u64) - fget(f, 0u64)) / dx);
+    for i in 1..(n -% 1u64) {
+        fset(out, i, (fget(f, i +% 1u64) - fget(f, i -% 1u64)) / (2.0 * dx));
+    }
+    fset(out, n -% 1u64, (fget(f, n -% 1u64) - fget(f, n -% 2u64)) / dx);
+}
+
+@verify(strict)
+fn trapezoid_uniform_f64(y: Slice<f64>, dx: f64) -> f64 effect(pure) {
+    let n: u64 = y.len;
+    if n <= 1u64 { return 0.0; }
+    let mut s: f64 = 0.5 * (fget(y, 0u64) + fget(y, n -% 1u64));
+    for i in 1..(n -% 1u64) {
+        s = s + fget(y, i);
+    }
+    return s * dx;
+}
+
+@verify(strict)
+fn trapezoid_xy_f64(y: Slice<f64>, x: Slice<f64>) -> f64 effect(pure) {
+    let mut n: u64 = x.len;
+    if y.len < x.len { n = y.len; }
+    if n <= 1u64 { return 0.0; }
+    let mut s: f64 = 0.0;
+    for i in 0..(n -% 1u64) {
+        s = s + 0.5 * (fget(y, i) + fget(y, i +% 1u64)) * (fget(x, i +% 1u64) - fget(x, i));
+    }
+    return s;
+}
+
+@test
+@verify(strict)
+fn test_ndarray_ops_einsum_tensordot_nan_and_signal() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. Batched matmul: (2, 2, 3) @ (1, 3, 2) -> (2, 2, 2)
+        let mut s1: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(s1, 0u64, 2u64); uset(s1, 1u64, 2u64); uset(s1, 2u64, 3u64);
+        let mut s2: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(s2, 0u64, 1u64); uset(s2, 1u64, 3u64); uset(s2, 2u64, 2u64);
+        let lhs: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, 3u64, s1);
+        let rhs: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, 3u64, s2);
+        for i in 0..12u64 { fset(lhs.data, i, (i +% 1u64) as f64); }
+        for i in 0..6u64 { fset(rhs.data, i, (i +% 1u64) as f64); }
+        let mm: ndarray_nd::NdF64 = nd_matmul_batched_f64(a, lhs, rhs);
+        // batch 0: [[1,2,3],[4,5,6]] @ [[1,2],[3,4],[5,6]] = [[22,28],[49,64]]
+        if math::abs_f64(fget(mm.data, 0u64) - 22.0) > 1.0e-11 || math::abs_f64(fget(mm.data, 3u64) - 64.0) > 1.0e-11 {
+            return 1u64;
+        }
+        // batch 1: [[7,8,9],[10,11,12]] @ [[1,2],[3,4],[5,6]] = [[76,100],[103,136]]
+        if math::abs_f64(fget(mm.data, 4u64) - 76.0) > 1.0e-11 || math::abs_f64(fget(mm.data, 7u64) - 136.0) > 1.0e-11 {
+            return 2u64;
+        }
+
+        // 2. einsum "ijk,kl->ijl" lowering via tensordot -> BLAS dgemm
+        let mut s_k: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        uset(s_k, 0u64, 3u64); uset(s_k, 1u64, 2u64);
+        let rhs2: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, 2u64, s_k);
+        for i in 0..6u64 { fset(rhs2.data, i, (i +% 1u64) as f64); }
+        let mut la: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(la, 0u64, 0u64); uset(la, 1u64, 1u64); uset(la, 2u64, 2u64);
+        let mut lb: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        uset(lb, 0u64, 2u64); uset(lb, 1u64, 3u64);
+        let mut lo: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        uset(lo, 0u64, 0u64); uset(lo, 1u64, 1u64); uset(lo, 2u64, 3u64);
+        let es: ndarray_nd::NdF64 = nd_einsum_pair_f64(a, lhs, la, rhs2, lb, lo, 3u64);
+        if math::abs_f64(fget(es.data, 0u64) - 22.0) > 1.0e-11 || math::abs_f64(fget(es.data, 7u64) - 136.0) > 1.0e-11 {
+            return 3u64;
+        }
+
+        // 3. nanmean, median, quantile(0.25)
+        let mut v: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        fset(v, 0u64, 10.0); fset(v, 1u64, 0.0 / 0.0); fset(v, 2u64, 30.0); fset(v, 3u64, 20.0); fset(v, 4u64, 40.0);
+        if math::abs_f64(nanmean_f64(v) - 25.0) > 1.0e-12 { return 4u64; }
+        if math::abs_f64(nanmedian_f64(v) - 25.0) > 1.0e-12 { return 5u64; }
+        if math::abs_f64(nanpercentile_f64(v, 25.0) - 17.5) > 1.0e-12 { return 6u64; }
+
+        // 4. convolve & gradient & trapezoid
+        let mut ca: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        let mut cv: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        let mut co: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        fset(ca, 0u64, 1.0); fset(ca, 1u64, 2.0); fset(ca, 2u64, 3.0);
+        fset(cv, 0u64, 0.5); fset(cv, 1u64, 1.0);
+        let cn: u64 = convolve_1d_f64(ca, cv, CONV_FULL, co);
+        // [0.5, 2.0, 3.5, 3.0]
+        if cn != 4u64 || math::abs_f64(fget(co, 1u64) - 2.0) > 1.0e-12 || math::abs_f64(fget(co, 3u64) - 3.0) > 1.0e-12 {
+            return 7u64;
+        }
+        // trapezoid of [0, 1, 4, 9] with dx=1 -> 0.5*(0+9) + 1 + 4 = 9.5
+        let mut sq: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        fset(sq, 0u64, 0.0); fset(sq, 1u64, 1.0); fset(sq, 2u64, 4.0); fset(sq, 3u64, 9.0);
+        if math::abs_f64(trapezoid_uniform_f64(sq, 1.0) - 9.5) > 1.0e-12 { return 8u64; }
+    }
+    return 0u64;
+}

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v015::pos_v015_nd_numpy;
+
+import stdlib::math;
+import stdlib::ndarray_nd;
+import stdlib::ndarray_ops;
+
+@test
+@verify(strict)
+fn test_v015_4d_attention_einsum_and_numpy_pipeline() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 4D multi-head attention score contraction: einsum("bhqd,bhkd->bhqk", Q, K)
+        // Shape Q = (1, 2, 2, 3), K = (1, 2, 2, 3) -> out = (1, 2, 2, 2)
+        let mut sh: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        sh[0u64] = 1u64; sh[1u64] = 2u64; sh[2u64] = 2u64; sh[3u64] = 3u64;
+        let q: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, 4u64, sh);
+        let k: ndarray_nd::NdF64 = ndarray_nd::nd_zeros_f64(a, 4u64, sh);
+        for i in 0..12u64 {
+            ndarray_nd::fset(q.data, i, (i +% 1u64) as f64);
+            ndarray_nd::fset(k.data, i, ((12u64 -% i) as f64) * 0.5);
+        }
+        let mut lq: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        lq[0u64] = 0u64; lq[1u64] = 1u64; lq[2u64] = 2u64; lq[3u64] = 3u64;
+        let mut lk: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        lk[0u64] = 0u64; lk[1u64] = 1u64; lk[2u64] = 4u64; lk[3u64] = 3u64;
+        let mut lo: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        lo[0u64] = 0u64; lo[1u64] = 1u64; lo[2u64] = 2u64; lo[3u64] = 4u64;
+        let attn: ndarray_nd::NdF64 = ndarray_ops::nd_einsum_pair_f64(a, q, lq, k, lk, lo, 4u64);
+        // head 0, q0=[1,2,3], k0=[6,5.5,5] -> 6 + 11 + 15 = 32.0
+        if math::abs_f64(ndarray_nd::fget(attn.data, 0u64) - 32.0) > 1.0e-12 { return 1u64; }
+        // head 1, q1=[10,11,12], k1=[1.5,1.0,0.5] -> 15 + 11 + 6 = 32.0
+        if math::abs_f64(ndarray_nd::fget(attn.data, 7u64) - 32.0) > 1.0e-12 { return 2u64; }
+
+        // Test unique + searchsorted + histogram + interp
+        let mut raw: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        raw[0u64] = 3.0; raw[1u64] = 1.0; raw[2u64] = 2.0; raw[3u64] = 1.0; raw[4u64] = 3.0; raw[5u64] = 3.0;
+        let mut uv: MutSlice<f64> = a.alloc_slice::<f64>(6u64);
+        let mut uc: MutSlice<u64> = a.alloc_slice::<u64>(6u64);
+        let nu: u64 = ndarray_ops::unique_f64(raw, uv, uc);
+        if nu != 3u64 || uc[0u64] != 2u64 || uc[2u64] != 3u64 { return 3u64; }
+        let idx_l: u64 = ndarray_ops::searchsorted_f64(uv[0u64..3u64], 2.0, false);
+        let idx_r: u64 = ndarray_ops::searchsorted_f64(uv[0u64..3u64], 2.0, true);
+        if idx_l != 1u64 || idx_r != 2u64 { return 4u64; }
+    }
+    return 0u64;
+}

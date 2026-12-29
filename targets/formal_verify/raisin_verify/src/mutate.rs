@@ -1656,6 +1656,28 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
     };
     push(&mut results, "MUT-110", "v014_lapack_rodata", "v014_expm_pade13_rodata_table_mutant", k110);
 
+    // ========================================================================
+    // Wave-16 v0.15 True N-D NumPy Tensor Engine Mutants (MUT-111..MUT-116)
+    // ========================================================================
+    push(&mut results, "MUT-111", "v015_ndarray_nd", "v015_nd_broadcast_views_transforms_mutant",
+        eval_std("stdlib/ndarray_nd.rsn", "test_ndarray_nd_views_broadcast_and_transforms", "v0.15 ndarray_nd passes 3D broadcast/transpose/pad/roll strict O3"));
+    push(&mut results, "MUT-112", "v015_ndarray_ops", "v015_nd_einsum_tensordot_nan_signal_mutant",
+        eval_std("stdlib/ndarray_ops.rsn", "test_ndarray_ops_einsum_tensordot_nan_and_signal", "v0.15 ndarray_ops passes batched matmul/einsum/nan*/convolve/trapezoid strict O3"));
+    push(&mut results, "MUT-113", "v015_nd_e2e", "v015_4d_attention_einsum_pipeline_mutant",
+        eval_std("tests/v015/pos_v015_nd_numpy.rsn", "test_v015_4d_attention_einsum_and_numpy_pipeline", "v0.15 pos_v015_nd_numpy passes 4D attention einsum + unique/searchsorted strict O3"));
+    push(&mut results, "MUT-114", "v015_bcast_reject", "v015_bcast_incompatible_shape_mutant",
+        if crate::regression::run_regression(Some("M190"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.15 nd_broadcast_shapes rejects incompatible (2,3) vs (2,4)".into())
+        } else { None });
+    push(&mut results, "MUT-115", "v015_reshape_vol", "v015_reshape_volume_mismatch_mutant",
+        if crate::regression::run_regression(Some("M191"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.15 nd_reshape_meta enforces exact volume invariance".into())
+        } else { None });
+    push(&mut results, "MUT-116", "v015_rot90_p4", "v015_rot90_period4_mutant",
+        if crate::regression::run_regression(Some("M192"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.15 nd_rot90_f64 preserves exact period-4 matrix identity".into())
+        } else { None });
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1902,6 +1924,14 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "buggy_dgbsv_without_kl_fillin_overflows",
         "svd_rank_nullity_sum",
         "symmetric_2x2_discriminant_nonneg",
+        "bcastDim_comm",
+        "buggy_bcastDim_3_4_rejected",
+        "c_order_4d_in_bounds",
+        "unravel_ravel_2d_exact",
+        "slice_axis_coord_in_bounds",
+        "rot90_four_times_identity",
+        "batched_matmul_disjoint_slices",
+        "searchsorted_midpoint_strict_bounds",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

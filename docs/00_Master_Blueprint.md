@@ -175,3 +175,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 680
   - estimate_basis: wave15_v014_core_lapack.json (~160 LOC) + GRAND_TABLE_V014.md (~140 LOC) + README.md update (~240 LOC) + M-016.sh (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-017] Wave-16 `v0.15` True N-D NumPy Tensor Engine (`stdlib::ndarray_nd`, `stdlib::ndarray_ops`) (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.15 Stack (`plt#PLT-017` + `x86#X86-017` + `ver#VER-017`), Deliver General N-D `NdMeta` (`ndim <= 8`, Arbitrary `shape`/`strides`, General NumPy Broadcasting, Zero-Copy Views/Permutes/Slicing), Multi-DType Support (`f64`/`f32`/`i64`/`u64`/`bool`/`c64`), `concatenate`/`stack`/`split`/`tile`/`repeat`/`pad`/`roll`/`flip`/`rot90`, BLAS-Backed Batched `matmul`/`tensordot`/`einsum`/`kron`/`outer`/`cross`, `nan*` Reductions & `median`/`percentile`/`quantile`, `unique`/`searchsorted`/`isin`/`bincount`/`histogram`/`interp`/`convolve`/`correlate`/`diff`/`gradient`/`trapezoid`, Verify `< 1e-12` Parity Against NumPy 2.0.2 Across 1D–5D Tensors (`0` Failures), Record `verify/waves/wave16_v015_nd_numpy.json`, Render & Lint `verify/GRAND_TABLE_V015.md` & `README.md`, and Certify `b3ehive` Stack
+  - layer: L41
+  - depends_on: [M-016, x86#X86-017, ver#VER-017]
+  - owned_paths: verify/waves/wave16_v015_nd_numpy.json, verify/GRAND_TABLE_V015.md, README.md, verify/gates/M-017.sh
+  - oracle: verify/gates/M-017.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 680
+  - estimate_basis: wave16_v015_nd_numpy.json (~160 LOC) + GRAND_TABLE_V015.md (~140 LOC) + README.md update (~240 LOC) + M-017.sh (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

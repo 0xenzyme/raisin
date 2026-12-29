@@ -180,3 +180,15 @@ budget_enforcement: empirical
   - estimate_basis: stdlib/linalg_factor.rsn (~950 LOC) + stdlib/linalg_svd.rsn (~850 LOC) + stdlib/linalg_eig.rsn (~950 LOC) + stdlib/linalg_high.rsn (~780 LOC) + tests/v014/ & PLT-016.sh (~270 LOC)
   - capability: raisin_v014_complete_core_lapack
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-017] Raisin `v0.15` True N-D NumPy Tensor Engine Pure-`.rsn` Stdlib (`stdlib/ndarray_nd.rsn`, `stdlib/ndarray_ops.rsn`, `tests/v015/`): Execute Wave-16 N-D NumPy Engine per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) `stdlib/ndarray_nd.rsn` (`NdMeta` `ndim<=8` shape/strides/offset, C/F contiguity, general N-D broadcasting stride synthesis, zero-copy `reshape`/`transpose`/`swapaxes`/`moveaxis`/`squeeze`/`expand_dims`/`slice_axis`, multi-dtype `NdF64`/`NdF32`/`NdI64`/`NdU64`/`NdBool`/`NdC64`, N-D creation `arange`/`linspace`/`logspace`/`geomspace`/`meshgrid`/`diag`/`tril`/`triu`, broadcasted binary ufuncs, `concatenate`/`stack`/`vstack`/`hstack`/`split`/`tile`/`repeat`/`pad`/`roll`/`flip`/`rot90`); (2) `stdlib/ndarray_ops.rsn` (BLAS-backed batched N-D `matmul`, `tensordot`, `einsum` pair lowering, `kron`/`outer`/`inner`/`vdot`/`cross`, axis & `nan*` reductions, `median`/`percentile`/`quantile`, `unique`/`searchsorted`/`isin`/`bincount`/`histogram`/`histogram2d`/`interp`/`convolve`/`correlate`/`diff`/`gradient`/`trapezoid`) + `tests/v015/` & `PLT-017.sh`
+  - layer: L39
+  - depends_on: [PLT-016]
+  - owned_paths: stdlib/, tests/v015/, verify/gates/PLT-017.sh
+  - oracle: verify/gates/PLT-017.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 3200
+  - estimate_basis: stdlib/ndarray_nd.rsn (~1,450 LOC) + stdlib/ndarray_ops.rsn (~1,400 LOC) + tests/v015/ & PLT-017.sh (~350 LOC)
+  - capability: raisin_v015_true_nd_numpy_tensor_engine
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
