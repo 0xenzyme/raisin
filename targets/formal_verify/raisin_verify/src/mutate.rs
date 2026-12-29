@@ -1678,6 +1678,26 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
             Some("v0.15 nd_rot90_f64 preserves exact period-4 matrix identity".into())
         } else { None });
 
+    // ========================================================================
+    // Wave-17 v0.16 FFT, Sparse & Random Mutants (MUT-117..MUT-122)
+    // ========================================================================
+    push(&mut results, "MUT-117", "v016_fft", "v016_fft_radix2_bluestein_dct_dst_mutant",
+        eval_std("stdlib/fft.rsn", "test_fft_radix2_bluestein_rfft_2d_and_dct_dst", "v0.16 stdlib::fft passes radix-2/Bluestein/rfft/DCT/DST strict O3"));
+    push(&mut results, "MUT-118", "v016_sparse", "v016_sparse_csr_ilu0_krylov_mutant",
+        eval_std("stdlib/sparse.rsn", "test_sparse_coo_csr_csc_ilu0_and_krylov", "v0.16 stdlib::sparse passes COO/CSR/ILU0/CG/BiCGSTAB/GMRES/MINRES strict O3"));
+    push(&mut results, "MUT-119", "v016_random", "v016_random_pcg64_philox_dists_mutant",
+        eval_std("stdlib/random.rsn", "test_random_bitgenerators_and_distributions", "v0.16 stdlib::random passes PCG64/Xoshiro256++/Philox4x32-10/dists strict O3"));
+    push(&mut results, "MUT-120", "v016_e2e", "v016_fft_sparse_gmres_e2e_mutant",
+        eval_std("tests/v016/pos_v016_fft_sparse_random.rsn", "test_v016_e2e_fft_sparse_gmres_and_random", "v0.16 e2e 2D 4x5 FFT + non-symmetric GMRES passes strict O3"));
+    push(&mut results, "MUT-121", "v016_fftshift", "v016_fftshift_odd_len_mutant",
+        if crate::regression::run_regression(Some("M197"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.16 fftshift/ifftshift roundtrip exact on odd length N=7".into())
+        } else { None });
+    push(&mut results, "MUT-122", "v016_sparse_tr", "v016_sparse_dedup_transpose_mutant",
+        if crate::regression::run_regression(Some("M198"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.16 sparse coo_to_csr duplicate merge & double transpose exact".into())
+        } else { None });
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1932,6 +1952,14 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "rot90_four_times_identity",
         "batched_matmul_disjoint_slices",
         "searchsorted_midpoint_strict_bounds",
+        "bitRev3_involution",
+        "bluestein_pad_separates_lags",
+        "buggy_bluestein_m_eq_n_aliases",
+        "butterfly_complex_parseval",
+        "fftshift_ifftshift_roundtrip",
+        "ilu0_lower_upper_split_bounds",
+        "pcg64_inc_always_odd",
+        "u64_add_carry_iff",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

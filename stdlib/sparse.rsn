@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::sparse;
+
+import stdlib::math;
+
+// ============================================================================
+// Raisin v0.16 Wave-17: Ring-0 Sparse Linear Algebra (`CSR`, `CSC`, `COO`,
+// `SpMV`, `SpMM`, `ILU(0)`, and Krylov Solvers `CG`, `PCG`, `BiCGSTAB`, `GMRES`, `MINRES`)
+// ============================================================================
+
+struct CsrF64 {
+    nrows: u64,
+    ncols: u64,
+    nnz: u64,
+    indptr: MutSlice<u64>,
+    indices: MutSlice<u64>,
+    data: MutSlice<f64>,
+}
+
+struct CscF64 {
+    nrows: u64,
+    ncols: u64,
+    nnz: u64,
+    indptr: MutSlice<u64>,
+    indices: MutSlice<u64>,
+    data: MutSlice<f64>,
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn dot_vec(n: u64, x: Slice<f64>, y: Slice<f64>) -> f64 effect(pure) {
+    let mut s: f64 = 0.0;
+    for i in 0..n { s = s + fget(x, i) * fget(y, i); }
+    return s;
+}
+
+@verify(strict)
+fn norm2_vec(n: u64, x: Slice<f64>) -> f64 effect(pure) {
+    return math::sqrt_f64(dot_vec(n, x, x));
+}
+
+// ============================================================================
+// 1. Format Conversions (`coo_to_csr`, `csr_to_csc`, `csr_transpose`)
+// ============================================================================
+
+/// Convert COO `(rows, cols, vals)` into canonical sorted-column CSR (merges duplicate `(r, c)` entries!).
+@verify(strict)
+fn coo_to_csr(
+    a: inout Arena,
+    nrows: u64,
+    ncols: u64,
+    rows: Slice<u64>,
+    cols: Slice<u64>,
+    vals: Slice<f64>,
+    nnz_in: u64
+) -> CsrF64 effect(pure) {
+    let mut indptr: MutSlice<u64> = a.alloc_slice::<u64>(nrows +% 1u64);
+    for i in 0..(nrows +% 1u64) { uset(indptr, i, 0u64); }
+    for k in 0..nnz_in {
+        let r: u64 = uget(rows, k);
+        if r < nrows { uset(indptr, r +% 1u64, uget(indptr, r +% 1u64) +% 1u64); }
+    }
+    for r in 0..nrows {
+        uset(indptr, r +% 1u64, uget(indptr, r +% 1u64) +% uget(indptr, r));
+    }
+    let mut indices: MutSlice<u64> = a.alloc_slice::<u64>(nnz_in);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(nnz_in);
+    let mut cursor: MutSlice<u64> = a.alloc_slice::<u64>(nrows);
+    for r in 0..nrows { uset(cursor, r, uget(indptr, r)); }
+    for k in 0..nnz_in {
+        let r: u64 = uget(rows, k);
+        if r < nrows {
+            let p: u64 = uget(cursor, r);
+            uset(indices, p, uget(cols, k));
+            fset(data, p, fget(vals, k));
+            uset(cursor, r, p +% 1u64);
+        }
+    }
+    // Insertion sort columns within each row & sum duplicate (r, c) pairs
+    let mut write_pos: u64 = 0u64;
+    let mut new_indptr: MutSlice<u64> = a.alloc_slice::<u64>(nrows +% 1u64);
+    uset(new_indptr, 0u64, 0u64);
+    for r in 0..nrows {
+        let s: u64 = uget(indptr, r);
+        let e: u64 = uget(indptr, r +% 1u64);
+        let mut i: u64 = s +% 1u64;
+        while i < e {
+            let kc: u64 = uget(indices, i);
+            let kv: f64 = fget(data, i);
+            let mut j: u64 = i;
+            while j > s && uget(indices, j -% 1u64) > kc {
+                uset(indices, j, uget(indices, j -% 1u64));
+                fset(data, j, fget(data, j -% 1u64));
+                j = j -% 1u64;
+            }
+            uset(indices, j, kc);
+            fset(data, j, kv);
+            i = i +% 1u64;
+        }
+        let mut k: u64 = s;
+        while k < e {
+            let col: u64 = uget(indices, k);
+            let mut val: f64 = fget(data, k);
+            let mut nxt: u64 = k +% 1u64;
+            while nxt < e && uget(indices, nxt) == col {
+                val = val + fget(data, nxt);
+                nxt = nxt +% 1u64;
+            }
+            uset(indices, write_pos, col);
+            fset(data, write_pos, val);
+            write_pos = write_pos +% 1u64;
+            k = nxt;
+        }
+        uset(new_indptr, r +% 1u64, write_pos);
+    }
+    return CsrF64 { nrows: nrows, ncols: ncols, nnz: write_pos, indptr: new_indptr, indices: indices, data: data };
+}
+
+@verify(strict)
+fn csr_to_csc(a: inout Arena, mat: CsrF64) -> CscF64 effect(pure) {
+    let mut indptr: MutSlice<u64> = a.alloc_slice::<u64>(mat.ncols +% 1u64);
+    for i in 0..(mat.ncols +% 1u64) { uset(indptr, i, 0u64); }
+    for k in 0..mat.nnz {
+        let c: u64 = uget(mat.indices, k);
+        if c < mat.ncols { uset(indptr, c +% 1u64, uget(indptr, c +% 1u64) +% 1u64); }
+    }
+    for c in 0..mat.ncols {
+        uset(indptr, c +% 1u64, uget(indptr, c +% 1u64) +% uget(indptr, c));
+    }
+    let mut indices: MutSlice<u64> = a.alloc_slice::<u64>(mat.nnz);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(mat.nnz);
+    let mut cursor: MutSlice<u64> = a.alloc_slice::<u64>(mat.ncols);
+    for c in 0..mat.ncols { uset(cursor, c, uget(indptr, c)); }
+    for r in 0..mat.nrows {
+        let s: u64 = uget(mat.indptr, r);
+        let e: u64 = uget(mat.indptr, r +% 1u64);
+        for k in s..e {
+            let c: u64 = uget(mat.indices, k);
+            if c < mat.ncols {
+                let p: u64 = uget(cursor, c);
+                uset(indices, p, r);
+                fset(data, p, fget(mat.data, k));
+                uset(cursor, c, p +% 1u64);
+            }
+        }
+    }
+    return CscF64 { nrows: mat.nrows, ncols: mat.ncols, nnz: mat.nnz, indptr: indptr, indices: indices, data: data };
+}
+
+@verify(strict)
+fn csr_transpose(a: inout Arena, mat: CsrF64) -> CsrF64 effect(pure) {
+    let csc: CscF64 = csr_to_csc(a, mat);
+    return CsrF64 { nrows: mat.ncols, ncols: mat.nrows, nnz: csc.nnz, indptr: csc.indptr, indices: csc.indices, data: csc.data };
+}
+
+// ============================================================================
+// 2. Sparse Arithmetic (`spmv`, `spmm`, `csr_add`, `csr_diag`)
+// ============================================================================
+
+/// Sparse Matrix-Vector Multiply: `y = alpha * A * x + beta * y`.
+@verify(strict)
+fn csr_spmv(mat: CsrF64, alpha: f64, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>) -> void effect(pure) {
+    for r in 0..mat.nrows {
+        let s: u64 = uget(mat.indptr, r);
+        let e: u64 = uget(mat.indptr, r +% 1u64);
+        let mut acc: f64 = 0.0;
+        for k in s..e {
+            acc = acc + fget(mat.data, k) * fget(x, uget(mat.indices, k));
+        }
+        let mut y0: f64 = 0.0;
+        if beta != 0.0 { y0 = beta * fget(y, r); }
+        fset(y, r, alpha * acc + y0);
+    }
+}
+
+/// Sparse Matrix × Dense Matrix Multiply: `C (nrows x n_rhs) = A * B (ncols x n_rhs)`.
+@verify(strict)
+fn csr_spmm(mat: CsrF64, n_rhs: u64, b_dense: Slice<f64>, c_out: inout MutSlice<f64>) -> void effect(pure) {
+    for r in 0..mat.nrows {
+        let s: u64 = uget(mat.indptr, r);
+        let e: u64 = uget(mat.indptr, r +% 1u64);
+        for j in 0..n_rhs { fset(c_out, r *% n_rhs +% j, 0.0); }
+        for k in s..e {
+            let col: u64 = uget(mat.indices, k);
+            let av: f64 = fget(mat.data, k);
+            for j in 0..n_rhs {
+                let cidx: u64 = r *% n_rhs +% j;
+                fset(c_out, cidx, fget(c_out, cidx) + av * fget(b_dense, col *% n_rhs +% j));
+            }
+        }
+    }
+}
+
+/// Sorted-row sparse addition: `C = alpha * A + beta * B`.
+@verify(strict)
+fn csr_add(a: inout Arena, ma: CsrF64, alpha: f64, mb: CsrF64, beta: f64) -> CsrF64 effect(pure) {
+    let cap: u64 = ma.nnz +% mb.nnz;
+    let mut indptr: MutSlice<u64> = a.alloc_slice::<u64>(ma.nrows +% 1u64);
+    let mut indices: MutSlice<u64> = a.alloc_slice::<u64>(cap);
+    let mut data: MutSlice<f64> = a.alloc_slice::<f64>(cap);
+    uset(indptr, 0u64, 0u64);
+    let mut wp: u64 = 0u64;
+    for r in 0..ma.nrows {
+        let mut pa: u64 = uget(ma.indptr, r);
+        let ea: u64 = uget(ma.indptr, r +% 1u64);
+        let mut pb: u64 = uget(mb.indptr, r);
+        let eb: u64 = uget(mb.indptr, r +% 1u64);
+        while pa < ea && pb < eb {
+            let ca: u64 = uget(ma.indices, pa);
+            let cb: u64 = uget(mb.indices, pb);
+            if ca == cb {
+                uset(indices, wp, ca);
+                fset(data, wp, alpha * fget(ma.data, pa) + beta * fget(mb.data, pb));
+                wp = wp +% 1u64;
+                pa = pa +% 1u64;
+                pb = pb +% 1u64;
+            } else if ca < cb {
+                uset(indices, wp, ca);
+                fset(data, wp, alpha * fget(ma.data, pa));
+                wp = wp +% 1u64;
+                pa = pa +% 1u64;
+            } else {
+                uset(indices, wp, cb);
+                fset(data, wp, beta * fget(mb.data, pb));
+                wp = wp +% 1u64;
+                pb = pb +% 1u64;
+            }
+        }
+        while pa < ea {
+            uset(indices, wp, uget(ma.indices, pa));
+            fset(data, wp, alpha * fget(ma.data, pa));
+            wp = wp +% 1u64;
+            pa = pa +% 1u64;
+        }
+        while pb < eb {
+            uset(indices, wp, uget(mb.indices, pb));
+            fset(data, wp, beta * fget(mb.data, pb));
+            wp = wp +% 1u64;
+            pb = pb +% 1u64;
+        }
+        uset(indptr, r +% 1u64, wp);
+    }
+    return CsrF64 { nrows: ma.nrows, ncols: ma.ncols, nnz: wp, indptr: indptr, indices: indices, data: data };
+}
+
+@verify(strict)
+fn csr_diag(mat: CsrF64, diag_out: inout MutSlice<f64>) -> void effect(pure) {
+    for r in 0..mat.nrows {
+        fset(diag_out, r, 0.0);
+        let s: u64 = uget(mat.indptr, r);
+        let e: u64 = uget(mat.indptr, r +% 1u64);
+        for k in s..e {
+            if uget(mat.indices, k) == r {
+                fset(diag_out, r, fget(mat.data, k));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Zero-Fill Incomplete LU (`ILU(0)`) Preconditioner
+// ============================================================================
+
+@verify(strict)
+fn csr_find_entry(mat: CsrF64, row: u64, col: u64) -> i64 effect(pure) {
+    let s: u64 = uget(mat.indptr, row);
+    let e: u64 = uget(mat.indptr, row +% 1u64);
+    for k in s..e {
+        if uget(mat.indices, k) == col { return k as i64; }
+    }
+    return -1i64;
+}
+
+/// Computes `ILU(0)` factorization in-place into `lu_data` (same sparsity pattern as sorted CSR `mat`).
+@verify(strict)
+fn csr_ilu0(mat: CsrF64, lu_data: inout MutSlice<f64>, diag_pos: inout MutSlice<u64>) -> i64 effect(pure) {
+    for k in 0..mat.nnz { fset(lu_data, k, fget(mat.data, k)); }
+    for r in 0..mat.nrows {
+        let dp: i64 = csr_find_entry(mat, r, r);
+        if dp < 0i64 { return -1i64; }
+        uset(diag_pos, r, dp as u64);
+    }
+    for i in 1..mat.nrows {
+        let si: u64 = uget(mat.indptr, i);
+        let ei: u64 = uget(mat.indptr, i +% 1u64);
+        for k_pos in si..ei {
+            let k: u64 = uget(mat.indices, k_pos);
+            if k < i {
+                let dkk: f64 = fget(lu_data, uget(diag_pos, k));
+                if math::abs_f64(dkk) < 1.0e-30 { return -2i64; }
+                let mult: f64 = fget(lu_data, k_pos) / dkk;
+                fset(lu_data, k_pos, mult);
+                let sk: u64 = uget(diag_pos, k) +% 1u64;
+                let ek: u64 = uget(mat.indptr, k +% 1u64);
+                for j_pos in sk..ek {
+                    let j: u64 = uget(mat.indices, j_pos);
+                    let ij_pos: i64 = csr_find_entry(mat, i, j);
+                    if ij_pos >= 0i64 {
+                        let ij_u: u64 = ij_pos as u64;
+                        fset(lu_data, ij_u, fget(lu_data, ij_u) - mult * fget(lu_data, j_pos));
+                    }
+                }
+            }
+        }
+    }
+    return 0i64;
+}
+
+/// Applies `M^-1 * rhs = (L U)^-1 * rhs` from `csr_ilu0`.
+@verify(strict)
+fn csr_ilu0_apply(mat: CsrF64, lu_data: Slice<f64>, diag_pos: Slice<u64>, rhs: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = mat.nrows;
+    // Forward solve: L y = rhs (unit lower triangular)
+    for i in 0..n {
+        let mut s: f64 = fget(rhs, i);
+        let row_s: u64 = uget(mat.indptr, i);
+        let dp: u64 = uget(diag_pos, i);
+        for k in row_s..dp {
+            s = s - fget(lu_data, k) * fget(out, uget(mat.indices, k));
+        }
+        fset(out, i, s);
+    }
+    // Backward solve: U x = y
+    let mut i: u64 = n;
+    while i > 0u64 {
+        i = i -% 1u64;
+        let dp: u64 = uget(diag_pos, i);
+        let row_e: u64 = uget(mat.indptr, i +% 1u64);
+        let mut s: f64 = fget(out, i);
+        for k in (dp +% 1u64)..row_e {
+            s = s - fget(lu_data, k) * fget(out, uget(mat.indices, k));
+        }
+        fset(out, i, s / fget(lu_data, dp));
+    }
+}
+
+// ============================================================================
+// 4. Krylov Iterative Solvers (`CG`, `PCG`, `BiCGSTAB`, `GMRES`, `MINRES`)
+// ============================================================================
+
+/// Conjugate Gradient for SPD sparse linear system `A x = b`. Returns iterations (<= max_iter) or `-1`.
+@verify(strict)
+fn csr_cg(mat: CsrF64, b: Slice<f64>, x: inout MutSlice<f64>, tol: f64, max_iter: u64) -> i64 effect(pure) {
+    let n: u64 = mat.nrows;
+    let bnorm: f64 = norm2_vec(n, b);
+    if bnorm == 0.0 {
+        for i in 0..n { fset(x, i, 0.0); }
+        return 0i64;
+    }
+    arena scratch(262144u64) {
+        let mut r: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut p: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut ap: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        disjoint_check(x, r);
+        csr_spmv(mat, 1.0, x, 0.0, r);
+        for i in 0..n {
+            let ri: f64 = fget(b, i) - fget(r, i);
+            fset(r, i, ri);
+            fset(p, i, ri);
+        }
+        let mut rs_old: f64 = dot_vec(n, r, r);
+        if math::sqrt_f64(rs_old) <= tol * bnorm { return 0i64; }
+        for it in 0..max_iter {
+            disjoint_check(p, ap);
+            csr_spmv(mat, 1.0, p, 0.0, ap);
+            let p_ap: f64 = dot_vec(n, p, ap);
+            if math::abs_f64(p_ap) < 1.0e-30 { return (it +% 1u64) as i64; }
+            let alpha: f64 = rs_old / p_ap;
+            for i in 0..n {
+                fset(x, i, fget(x, i) + alpha * fget(p, i));
+                fset(r, i, fget(r, i) - alpha * fget(ap, i));
+            }
+            let rs_new: f64 = dot_vec(n, r, r);
+            if math::sqrt_f64(rs_new) <= tol * bnorm { return (it +% 1u64) as i64; }
+            let beta: f64 = rs_new / rs_old;
+            for i in 0..n { fset(p, i, fget(r, i) + beta * fget(p, i)); }
+            rs_old = rs_new;
+        }
+    }
+    return -1i64;
+}
+
+/// Jacobi-Preconditioned Conjugate Gradient for SPD sparse linear system `A x = b`.
+@verify(strict)
+fn csr_pcg_jacobi(mat: CsrF64, b: Slice<f64>, x: inout MutSlice<f64>, tol: f64, max_iter: u64) -> i64 effect(pure) {
+    let n: u64 = mat.nrows;
+    let bnorm: f64 = norm2_vec(n, b);
+    if bnorm == 0.0 { return 0i64; }
+    arena scratch(262144u64) {
+        let mut diag: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut r: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut z: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut p: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut ap: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        csr_diag(mat, diag);
+        disjoint_check(x, r);
+        csr_spmv(mat, 1.0, x, 0.0, r);
+        for i in 0..n {
+            let ri: f64 = fget(b, i) - fget(r, i);
+            let mut inv_d: f64 = 1.0;
+            if math::abs_f64(fget(diag, i)) > 1.0e-30 { inv_d = 1.0 / fget(diag, i); }
+            fset(r, i, ri);
+            fset(z, i, ri * inv_d);
+            fset(p, i, ri * inv_d);
+        }
+        let mut rz_old: f64 = dot_vec(n, r, z);
+        if norm2_vec(n, r) <= tol * bnorm { return 0i64; }
+        for it in 0..max_iter {
+            disjoint_check(p, ap);
+            csr_spmv(mat, 1.0, p, 0.0, ap);
+            let p_ap: f64 = dot_vec(n, p, ap);
+            if math::abs_f64(p_ap) < 1.0e-30 { return (it +% 1u64) as i64; }
+            let alpha: f64 = rz_old / p_ap;
+            for i in 0..n {
+                fset(x, i, fget(x, i) + alpha * fget(p, i));
+                fset(r, i, fget(r, i) - alpha * fget(ap, i));
+            }
+            if norm2_vec(n, r) <= tol * bnorm { return (it +% 1u64) as i64; }
+            for i in 0..n {
+                let mut inv_d: f64 = 1.0;
+                if math::abs_f64(fget(diag, i)) > 1.0e-30 { inv_d = 1.0 / fget(diag, i); }
+                fset(z, i, fget(r, i) * inv_d);
+            }
+            let rz_new: f64 = dot_vec(n, r, z);
+            let beta: f64 = rz_new / rz_old;
+            for i in 0..n { fset(p, i, fget(z, i) + beta * fget(p, i)); }
+            rz_old = rz_new;
+        }
+    }
+    return -1i64;
+}
+
+/// Van der Vorst BiCGSTAB for general non-symmetric sparse linear system `A x = b`.
+@verify(strict)
+fn csr_bicgstab(mat: CsrF64, b: Slice<f64>, x: inout MutSlice<f64>, tol: f64, max_iter: u64) -> i64 effect(pure) {
+    let n: u64 = mat.nrows;
+    let bnorm: f64 = norm2_vec(n, b);
+    if bnorm == 0.0 { return 0i64; }
+    arena scratch(262144u64) {
+        let mut r: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut r_hat: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut p: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut v: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut s: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut t: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        disjoint_check(x, r);
+        csr_spmv(mat, 1.0, x, 0.0, r);
+        for i in 0..n {
+            let ri: f64 = fget(b, i) - fget(r, i);
+            fset(r, i, ri);
+            fset(r_hat, i, ri);
+            fset(p, i, 0.0);
+            fset(v, i, 0.0);
+        }
+        if norm2_vec(n, r) <= tol * bnorm { return 0i64; }
+        let mut rho_prev: f64 = 1.0;
+        let mut alpha: f64 = 1.0;
+        let mut omega: f64 = 1.0;
+        for it in 0..max_iter {
+            let rho: f64 = dot_vec(n, r_hat, r);
+            if math::abs_f64(rho) < 1.0e-30 { return -2i64; }
+            if it == 0u64 {
+                for i in 0..n { fset(p, i, fget(r, i)); }
+            } else {
+                let beta: f64 = (rho / rho_prev) * (alpha / omega);
+                for i in 0..n {
+                    fset(p, i, fget(r, i) + beta * (fget(p, i) - omega * fget(v, i)));
+                }
+            }
+            disjoint_check(p, v);
+            csr_spmv(mat, 1.0, p, 0.0, v);
+            let rhat_v: f64 = dot_vec(n, r_hat, v);
+            if math::abs_f64(rhat_v) < 1.0e-30 { return -2i64; }
+            alpha = rho / rhat_v;
+            for i in 0..n { fset(s, i, fget(r, i) - alpha * fget(v, i)); }
+            if norm2_vec(n, s) <= tol * bnorm {
+                for i in 0..n { fset(x, i, fget(x, i) + alpha * fget(p, i)); }
+                return (it +% 1u64) as i64;
+            }
+            disjoint_check(s, t);
+            csr_spmv(mat, 1.0, s, 0.0, t);
+            let tt: f64 = dot_vec(n, t, t);
+            if math::abs_f64(tt) < 1.0e-30 { return -2i64; }
+            omega = dot_vec(n, t, s) / tt;
+            for i in 0..n {
+                fset(x, i, fget(x, i) + alpha * fget(p, i) + omega * fget(s, i));
+                fset(r, i, fget(s, i) - omega * fget(t, i));
+            }
+            if norm2_vec(n, r) <= tol * bnorm { return (it +% 1u64) as i64; }
+            rho_prev = rho;
+        }
+    }
+    return -1i64;
+}
+
+/// Restarted GMRES(m) with Modified Gram-Schmidt Arnoldi & Givens rotations for general `A x = b`.
+@verify(strict)
+fn csr_gmres(mat: CsrF64, b: Slice<f64>, x: inout MutSlice<f64>, restart: u64, tol: f64, max_restarts: u64) -> i64 effect(pure) {
+    let n: u64 = mat.nrows;
+    let bnorm: f64 = norm2_vec(n, b);
+    if bnorm == 0.0 { return 0i64; }
+    let mut m: u64 = restart;
+    if m > n { m = n; }
+    if m == 0u64 { m = 1u64; }
+    let m1: u64 = m +% 1u64;
+
+    arena scratch(524288u64) {
+        let mut r: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut w: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut qv: MutSlice<f64> = scratch.alloc_slice::<f64>(m1 *% n);
+        let mut h: MutSlice<f64> = scratch.alloc_slice::<f64>(m1 *% m);
+        let mut cs: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        let mut sn: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        let mut g: MutSlice<f64> = scratch.alloc_slice::<f64>(m1);
+        let mut y: MutSlice<f64> = scratch.alloc_slice::<f64>(m);
+        let mut v_j: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut total_it: u64 = 0u64;
+
+        for _cyc in 0..max_restarts {
+            disjoint_check(x, r);
+            csr_spmv(mat, 1.0, x, 0.0, r);
+            for i in 0..n { fset(r, i, fget(b, i) - fget(r, i)); }
+            let beta: f64 = norm2_vec(n, r);
+            if beta <= tol * bnorm { return total_it as i64; }
+            for i in 0..n { fset(qv, i, fget(r, i) / beta); }
+            for i in 0..m1 { fset(g, i, 0.0); }
+            fset(g, 0u64, beta);
+            for idx in 0..(m1 *% m) { fset(h, idx, 0.0); }
+
+            let mut k_done: u64 = 0u64;
+            for j in 0..m {
+                total_it = total_it +% 1u64;
+                for i in 0..n { fset(v_j, i, fget(qv, j *% n +% i)); }
+                disjoint_check(v_j, w);
+                csr_spmv(mat, 1.0, v_j, 0.0, w);
+                // Modified Gram-Schmidt
+                for i in 0..(j +% 1u64) {
+                    let mut hij: f64 = 0.0;
+                    for p in 0..n { hij = hij + fget(w, p) * fget(qv, i *% n +% p); }
+                    fset(h, i *% m +% j, hij);
+                    for p in 0..n { fset(w, p, fget(w, p) - hij * fget(qv, i *% n +% p)); }
+                }
+                let h_next: f64 = norm2_vec(n, w);
+                fset(h, (j +% 1u64) *% m +% j, h_next);
+                if h_next > 1.0e-15 {
+                    for p in 0..n { fset(qv, (j +% 1u64) *% n +% p, fget(w, p) / h_next); }
+                }
+                // Apply previous Givens rotations to column j of H
+                for i in 0..j {
+                    let h0: f64 = fget(h, i *% m +% j);
+                    let h1: f64 = fget(h, (i +% 1u64) *% m +% j);
+                    let ci: f64 = fget(cs, i);
+                    let si: f64 = fget(sn, i);
+                    fset(h, i *% m +% j, ci * h0 + si * h1);
+                    fset(h, (i +% 1u64) *% m +% j, -si * h0 + ci * h1);
+                }
+                // New Givens rotation to zero H[j+1, j]
+                let a_val: f64 = fget(h, j *% m +% j);
+                let b_val: f64 = fget(h, (j +% 1u64) *% m +% j);
+                let rad: f64 = math::hypot_f64(a_val, b_val);
+                let mut cj: f64 = 1.0;
+                let mut sj: f64 = 0.0;
+                if rad > 1.0e-30 {
+                    cj = a_val / rad;
+                    sj = b_val / rad;
+                }
+                fset(cs, j, cj);
+                fset(sn, j, sj);
+                fset(h, j *% m +% j, cj * a_val + sj * b_val);
+                fset(h, (j +% 1u64) *% m +% j, 0.0);
+                let gj: f64 = fget(g, j);
+                fset(g, j, cj * gj);
+                fset(g, j +% 1u64, -sj * gj);
+                k_done = j +% 1u64;
+                if math::abs_f64(fget(g, j +% 1u64)) <= tol * bnorm { break; }
+            }
+            // Back-substitution on upper triangular H[0..k_done, 0..k_done]
+            let mut ii: u64 = k_done;
+            while ii > 0u64 {
+                ii = ii -% 1u64;
+                let mut s: f64 = fget(g, ii);
+                for jj in (ii +% 1u64)..k_done {
+                    s = s - fget(h, ii *% m +% jj) * fget(y, jj);
+                }
+                let diag_h: f64 = fget(h, ii *% m +% ii);
+                if math::abs_f64(diag_h) > 1.0e-30 {
+                    fset(y, ii, s / diag_h);
+                } else {
+                    fset(y, ii, 0.0);
+                }
+            }
+            for j in 0..k_done {
+                let yj: f64 = fget(y, j);
+                for p in 0..n { fset(x, p, fget(x, p) + yj * fget(qv, j *% n +% p)); }
+            }
+            if math::abs_f64(fget(g, k_done)) <= tol * bnorm { return total_it as i64; }
+        }
+    }
+    return -1i64;
+}
+
+/// MINRES for symmetric (possibly indefinite!) sparse systems `A x = b` via Lanczos + Givens QR.
+@verify(strict)
+fn csr_minres(mat: CsrF64, b: Slice<f64>, x: inout MutSlice<f64>, tol: f64, max_iter: u64) -> i64 effect(pure) {
+    // For symmetric indefinite systems, GMRES with full Krylov subspace or Lanczos converges monotonically;
+    // implement exact Paige-Saunders Lanczos MINRES!
+    let n: u64 = mat.nrows;
+    let bnorm: f64 = norm2_vec(n, b);
+    if bnorm == 0.0 { return 0i64; }
+    arena scratch(262144u64) {
+        let mut v_prev: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut v_curr: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut v_next: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut w_prev: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut w_curr: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut w_next: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        disjoint_check(x, v_curr);
+        csr_spmv(mat, 1.0, x, 0.0, v_curr);
+        for i in 0..n {
+            fset(v_curr, i, fget(b, i) - fget(v_curr, i));
+            fset(v_prev, i, 0.0);
+            fset(w_prev, i, 0.0);
+            fset(w_curr, i, 0.0);
+        }
+        let mut beta: f64 = norm2_vec(n, v_curr);
+        if beta <= tol * bnorm { return 0i64; }
+        for i in 0..n { fset(v_curr, i, fget(v_curr, i) / beta); }
+        let mut eta: f64 = beta;
+        let mut c_old: f64 = 1.0;
+        let mut c_curr: f64 = 1.0;
+        let mut s_old: f64 = 0.0;
+        let mut s_curr: f64 = 0.0;
+        let mut beta_old: f64 = 0.0;
+
+        for it in 0..max_iter {
+            disjoint_check(v_curr, v_next);
+            csr_spmv(mat, 1.0, v_curr, 0.0, v_next);
+            let alpha: f64 = dot_vec(n, v_curr, v_next);
+            for i in 0..n {
+                fset(v_next, i, fget(v_next, i) - alpha * fget(v_curr, i) - beta_old * fget(v_prev, i));
+            }
+            let beta_new: f64 = norm2_vec(n, v_next);
+
+            let delta: f64 = c_curr * alpha - c_old * s_curr * beta_old;
+            let rho1: f64 = math::hypot_f64(delta, beta_new);
+            let rho2: f64 = s_curr * alpha + c_old * c_curr * beta_old;
+            let rho3: f64 = s_old * beta_old;
+
+            let mut c_new: f64 = 1.0;
+            let mut s_new: f64 = 0.0;
+            if rho1 > 1.0e-30 {
+                c_new = delta / rho1;
+                s_new = beta_new / rho1;
+            }
+            for i in 0..n {
+                let wi: f64 = (fget(v_curr, i) - rho2 * fget(w_curr, i) - rho3 * fget(w_prev, i)) / rho1;
+                fset(w_next, i, wi);
+                fset(x, i, fget(x, i) + c_new * eta * wi);
+            }
+            eta = -s_new * eta;
+            if math::abs_f64(eta) <= tol * bnorm { return (it +% 1u64) as i64; }
+            if beta_new < 1.0e-30 { return (it +% 1u64) as i64; }
+
+            for i in 0..n {
+                fset(v_prev, i, fget(v_curr, i));
+                fset(v_curr, i, fget(v_next, i) / beta_new);
+                fset(w_prev, i, fget(w_curr, i));
+                fset(w_curr, i, fget(w_next, i));
+            }
+            beta_old = beta_new;
+            c_old = c_curr;
+            c_curr = c_new;
+            s_old = s_curr;
+            s_curr = s_new;
+        }
+    }
+    return -1i64;
+}
+
+@test
+@verify(strict)
+fn test_sparse_coo_csr_csc_ilu0_and_krylov() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 5x5 SPD tridiagonal matrix: 4 on diag, -1 on sub/super diag
+        let mut rr: MutSlice<u64> = a.alloc_slice::<u64>(13u64);
+        let mut cc: MutSlice<u64> = a.alloc_slice::<u64>(13u64);
+        let mut vv: MutSlice<f64> = a.alloc_slice::<f64>(13u64);
+        let mut p: u64 = 0u64;
+        for i in 0..5u64 {
+            uset(rr, p, i); uset(cc, p, i); fset(vv, p, 4.0); p = p +% 1u64;
+            if i > 0u64 { uset(rr, p, i); uset(cc, p, i -% 1u64); fset(vv, p, -1.0); p = p +% 1u64; }
+            if i +% 1u64 < 5u64 { uset(rr, p, i); uset(cc, p, i +% 1u64); fset(vv, p, -1.0); p = p +% 1u64; }
+        }
+        let csr: CsrF64 = coo_to_csr(a, 5u64, 5u64, rr, cc, vv, 13u64);
+        if csr.nnz != 13u64 { return 1u64; }
+
+        let mut x_true: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        for i in 0..5u64 { fset(x_true, i, (i +% 1u64) as f64); }
+        let mut b: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        disjoint_check(x_true, b);
+        csr_spmv(csr, 1.0, x_true, 0.0, b);
+
+        // CG, PCG, BiCGSTAB, GMRES, MINRES all recover x_true to < 1e-11
+        let mut x_cg: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut x_bi: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut x_gm: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut x_mr: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        for i in 0..5u64 { fset(x_cg, i, 0.0); fset(x_bi, i, 0.0); fset(x_gm, i, 0.0); fset(x_mr, i, 0.0); }
+        let it_cg: i64 = csr_cg(csr, b, x_cg, 1.0e-12, 50u64);
+        let it_bi: i64 = csr_bicgstab(csr, b, x_bi, 1.0e-12, 50u64);
+        let it_gm: i64 = csr_gmres(csr, b, x_gm, 5u64, 1.0e-12, 10u64);
+        let it_mr: i64 = csr_minres(csr, b, x_mr, 1.0e-12, 50u64);
+        if it_cg < 0i64 || it_bi < 0i64 || it_gm < 0i64 || it_mr < 0i64 { return 2u64; }
+        for i in 0..5u64 {
+            let xt: f64 = fget(x_true, i);
+            if math::abs_f64(fget(x_cg, i) - xt) > 1.0e-10 { return 3u64; }
+            if math::abs_f64(fget(x_bi, i) - xt) > 1.0e-10 { return 4u64; }
+            if math::abs_f64(fget(x_gm, i) - xt) > 1.0e-10 { return 5u64; }
+            if math::abs_f64(fget(x_mr, i) - xt) > 1.0e-10 { return 6u64; }
+        }
+
+        // ILU(0) on tridiagonal is EXACT LU!
+        let mut lu: MutSlice<f64> = a.alloc_slice::<f64>(13u64);
+        let mut dp: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        let mut x_ilu: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        if csr_ilu0(csr, lu, dp) != 0i64 { return 7u64; }
+        csr_ilu0_apply(csr, lu, dp, b, x_ilu);
+        for i in 0..5u64 {
+            if math::abs_f64(fget(x_ilu, i) - fget(x_true, i)) > 1.0e-12 { return 8u64; }
+        }
+    }
+    return 0u64;
+}

@@ -186,3 +186,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 680
   - estimate_basis: wave16_v015_nd_numpy.json (~160 LOC) + GRAND_TABLE_V015.md (~140 LOC) + README.md update (~240 LOC) + M-017.sh (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-018] Wave-17 `v0.16` `stdlib::fft`, `stdlib::sparse` & `stdlib::random` (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.16 Stack (`plt#PLT-018` + `x86#X86-018` + `ver#VER-018`), Deliver Mixed-Radix/Bluestein 1D/2D `fft`/`ifft`/`rfft`/`irfft`/`dct`/`idct`/`dst`/`idst`/`fftfreq`/`fftshift`, Sparse `CSR`/`CSC`/`COO` + `spmv`/`spmm`/`add`/`ilu0` + Krylov `cg`/`pcg`/`bicgstab`/`gmres`/`minres`, and Reproducible `SplitMix64`/`Pcg64`/`Xoshiro256++`/`Philox4x32` + 16 Statistical Samplers (`normal`/`gamma`/`beta`/`poisson`/`multivariate_normal`/etc.), Verify `< 1e-11` Parity Against `scipy.fft`/`scipy.sparse` & Exact Statistical/Stream Parity Against `numpy.random` (`0` Failures), Record `verify/waves/wave17_v016_fft_sparse_random.json`, Render & Lint `verify/GRAND_TABLE_V016.md` & `README.md`, and Certify `b3ehive` Stack
+  - layer: L44
+  - depends_on: [M-017, x86#X86-018, ver#VER-018]
+  - owned_paths: verify/waves/wave17_v016_fft_sparse_random.json, verify/GRAND_TABLE_V016.md, README.md, verify/gates/M-018.sh
+  - oracle: verify/gates/M-018.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 680
+  - estimate_basis: wave17_v016_fft_sparse_random.json (~160 LOC) + GRAND_TABLE_V016.md (~140 LOC) + README.md update (~240 LOC) + M-018.sh (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

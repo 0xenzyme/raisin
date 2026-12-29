@@ -47,7 +47,10 @@
     "L38",
     "L39",
     "L40",
-    "L41"
+    "L41",
+    "L42",
+    "L43",
+    "L44"
   ],
   "blueprints": [
     {
@@ -102,7 +105,8 @@
     "raisin_v012_complete_4prefix_blas_libm_rodata_slices",
     "raisin_v013_threads_atomics_parallel_blas_ai_gemm",
     "raisin_v014_complete_core_lapack",
-    "raisin_v015_true_nd_numpy_tensor_engine"
+    "raisin_v015_true_nd_numpy_tensor_engine",
+    "raisin_v016_fft_sparse_random_engine"
   ],
   "boundaries": {
     "platform_root": "platform",

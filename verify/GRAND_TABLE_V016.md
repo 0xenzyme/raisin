@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+# Raisin v0.16 Wave-17 — `stdlib::fft`, `stdlib::sparse` & `stdlib::random` Grand Table
+
+Certified `b3ehive v3.3` Wave-17 (**Raisin v0.16**, [`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`](../docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md)): delivers Ring-0 pure-`.rsn` `stdlib::fft` (Radix-2 Cooley-Tukey + O(N log N) Bluestein Chirp-Z for arbitrary/prime `N`, 1D & 2D `fft`/`ifft`/`rfft`/`irfft`, O(N log N) Makhoul `dct_ii`/`idct_ii`/`dct_iii`/`dst_ii`/`idst_ii`, `fftfreq`/`rfftfreq`/`fftshift`/`ifftshift`), `stdlib::sparse` (`CsrF64`/`CscF64` with duplicate-merging `coo_to_csr`, `csr_to_csc`, `csr_transpose`, `csr_spmv`, `csr_spmm`, `csr_add`, `csr_ilu0`/`csr_ilu0_apply`, Krylov `csr_cg`/`csr_pcg_jacobi`/`csr_bicgstab`/`csr_gmres`/`csr_minres`), and `stdlib::random` (`SplitMix64`, exact 128-bit `Pcg64`, `Xoshiro256PP`, official Random123-exact `Philox4x32-10`, plus 16 continuous & discrete samplers including Marsaglia-Tsang `gamma`, `beta`, `student_t`, `f_dist`, `poisson`, `binomial`, Cholesky `multivariate_normal`, and unbiased Fisher-Yates `shuffle_u64`).
+
+Mechanized in Lean 4.29 ([`V16Soundness.lean`](../formal/Specs/V16Soundness.lean): `28` new public theorems, **`772`** total public / `905` total Lean theorems, `0 sorry`, `0 warnings`, standard axioms only; **`198/198`** twin regressions, **`97/97`** disk twins, **`122/122`** live pass mutants, `0` survivors, **`320`** total mutation kills, **`100.00/100`** formal score; `0` parity failures vs `scipy.fft`/`scipy.sparse`/Random123; [`wave17_v016_fft_sparse_random.json`](waves/wave17_v016_fft_sparse_random.json)).
+
+| Raisin v0.16 x86-64 Profile (5-Run Medians & Audits) | FFT+Sparse+RNG Compile (ms ↓) | +DWARF Compile (ms ↓) | `ET_REL` `.o` Compile (ms ↓) | ELF64 Size (KiB ↓) | `ET_REL`+DWARF (KiB ↓) | SciPy/Random123 Parity Fails (↓) | Lean Public Thms (↑) | Mut Kills (↑) | Formal Score (↑) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raisin v0.16 `--cpu dispatch` (CPUID+XGETBV)** | 🥈 `391.81` | 🏅 `317.13` | 🏅 `249.02` | 🏅 `36.0` | 🏅 `31.8` | 🏅 `0` | 🏅 `772` | 🏅 `320` | 🏅 `100.00` |
+| **Raisin v0.16 `--cpu avx512` (Static AVX-512)** | 🏅 `322.24` | 🥉 `378.76` | 🥈 `379.61` | 🏅 `36.0` | 🏅 `31.8` | 🏅 `0` | 🏅 `772` | 🏅 `320` | 🏅 `100.00` |
+| **Raisin v0.16 `--cpu avx2` (Static AVX2)** | `524.41` | `465.44` | `490.43` | 🏅 `36.0` | 🏅 `31.8` | 🏅 `0` | 🏅 `772` | 🏅 `320` | 🏅 `100.00` |
+| **Raisin v0.16 `--cpu scalar` (Pure x86-64)** | 🥉 `439.01` | 🥈 `366.98` | 🥉 `408.49` | 🏅 `36.0` | 🏅 `31.8` | 🏅 `0` | 🏅 `772` | 🏅 `320` | 🏅 `100.00` |

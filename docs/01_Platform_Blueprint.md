@@ -192,3 +192,15 @@ budget_enforcement: empirical
   - estimate_basis: stdlib/ndarray_nd.rsn (~1,450 LOC) + stdlib/ndarray_ops.rsn (~1,400 LOC) + tests/v015/ & PLT-017.sh (~350 LOC)
   - capability: raisin_v015_true_nd_numpy_tensor_engine
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-018] Raisin `v0.16` `stdlib::fft`, `stdlib::sparse` & `stdlib::random` Pure-`.rsn` Stdlib (`stdlib/fft.rsn`, `stdlib/sparse.rsn`, `stdlib/random.rsn`, `tests/v016/`): Execute Wave-17 per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) `stdlib/fft.rsn` (Radix-2 Cooley-Tukey + Bluestein Chirp-Z arbitrary/prime-`N` O(N log N) `fft_1d`/`ifft_1d`/`rfft_1d`/`irfft_1d`/`fft_2d`/`ifft_2d`, Makhoul O(N log N) `dct_ii`/`idct_ii`/`dst_ii`/`idst_ii`, `fftfreq`/`rfftfreq`/`fftshift`/`ifftshift`); (2) `stdlib/sparse.rsn` (`CsrF64`/`CscF64`/`CooF64`, `coo_to_csr`/`csr_to_csc`/`csr_transpose`, `csr_spmv`/`csr_spmm`/`csr_add`/`csr_ilu0`/`csr_ilu0_apply`, Krylov `csr_cg`/`csr_pcg`/`csr_bicgstab`/`csr_gmres`/`csr_minres`); (3) `stdlib/random.rsn` (`SplitMix64`, `Pcg64`, `Xoshiro256PP`, `Philox4x32`, `uniform`/`integers`/`normal`/`exponential`/`gamma`/`beta`/`chisquare`/`student_t`/`f_dist`/`lognormal`/`weibull`/`cauchy`/`laplace`/`binomial`/`poisson`/`geometric`/`multivariate_normal`/`shuffle`/`choice`) + `tests/v016/` & `PLT-018.sh`
+  - layer: L42
+  - depends_on: [PLT-017]
+  - owned_paths: stdlib/, tests/v016/, verify/gates/PLT-018.sh
+  - oracle: verify/gates/PLT-018.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 3400
+  - estimate_basis: stdlib/fft.rsn (~950 LOC) + stdlib/sparse.rsn (~1,200 LOC) + stdlib/random.rsn (~950 LOC) + tests/v016/ & PLT-018.sh (~300 LOC)
+  - capability: raisin_v016_fft_sparse_random_engine
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

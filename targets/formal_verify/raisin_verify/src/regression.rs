@@ -3236,6 +3236,82 @@ fn run() -> u64 effect(pure) {
     MutationResult { id: 192, name: "v015_nd_rot90_period4_identity_strict", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
 }
 
+fn m193() -> MutationResult { eval_stdlib_strict_o0_o3(193, "v016_stdlib_fft_radix2_bluestein_dct_dst_o0_o3", "../../../stdlib/fft.rsn", "test_fft_radix2_bluestein_rfft_2d_and_dct_dst") }
+fn m194() -> MutationResult { eval_stdlib_strict_o0_o3(194, "v016_stdlib_sparse_csr_ilu0_krylov_o0_o3", "../../../stdlib/sparse.rsn", "test_sparse_coo_csr_csc_ilu0_and_krylov") }
+fn m195() -> MutationResult { eval_stdlib_strict_o0_o3(195, "v016_stdlib_random_bitgens_and_dists_o0_o3", "../../../stdlib/random.rsn", "test_random_bitgenerators_and_distributions") }
+fn m196() -> MutationResult { eval_stdlib_strict_o0_o3(196, "v016_pos_fft_sparse_gmres_random_e2e_o0_o3", "../../../tests/v016/pos_v016_fft_sparse_random.rsn", "test_v016_e2e_fft_sparse_gmres_and_random") }
+fn m197() -> MutationResult {
+    // Verify fftshift/ifftshift roundtrip on odd length N=7
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m197_fftshift;
+import stdlib::fft;
+import stdlib::math;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let mut x: MutSlice<f64> = a.alloc_slice::<f64>(7u64);
+        let mut s: MutSlice<f64> = a.alloc_slice::<f64>(7u64);
+        let mut b: MutSlice<f64> = a.alloc_slice::<f64>(7u64);
+        for i in 0..7u64 { x[i] = (i +% 1u64) as f64; }
+        fft::fftshift_1d(7u64, x, s);
+        fft::ifftshift_1d(7u64, s, b);
+        for i in 0..7u64 {
+            if math::abs_f64(b[i] - x[i]) > 1.0e-12 { return 1u64; }
+        }
+        return 0u64;
+    }
+    return 2u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m197", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    let killed = ps.unproven_ops == 0 && r == Ok(Val::Int(0));
+    MutationResult { id: 197, name: "v016_fftshift_odd_len_roundtrip_strict", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m198() -> MutationResult {
+    // Verify sparse csr_transpose(csr_transpose(A)) preserves nnz and entries
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m198_sparse_tr;
+import stdlib::sparse;
+import stdlib::math;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(16384u64) {
+        let mut r: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        let mut c: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        let mut v: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        r[0u64]=0u64; c[0u64]=1u64; v[0u64]=2.5;
+        r[1u64]=1u64; c[1u64]=2u64; v[1u64]=-3.0;
+        r[2u64]=2u64; c[2u64]=0u64; v[2u64]=4.0;
+        r[3u64]=0u64; c[3u64]=1u64; v[3u64]=1.5; // duplicate -> 4.0
+        let m1: sparse::CsrF64 = sparse::coo_to_csr(a, 3u64, 3u64, r, c, v, 4u64);
+        let mt: sparse::CsrF64 = sparse::csr_transpose(a, m1);
+        let mtt: sparse::CsrF64 = sparse::csr_transpose(a, mt);
+        if m1.nnz == 3u64 && mtt.nnz == 3u64 && math::abs_f64(sparse::fget(mtt.data, 0u64) - 4.0) < 1.0e-12 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m198", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    let killed = ps.unproven_ops == 0 && r == Ok(Val::Int(0));
+    MutationResult { id: 198, name: "v016_sparse_coo_dedup_and_double_transpose_strict", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3429,6 +3505,12 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 190, name: "v015_nd_broadcast_incompatible_rejected", run: m190 },
     RegressionCase { id: 191, name: "v015_nd_reshape_volume_guard_strict", run: m191 },
     RegressionCase { id: 192, name: "v015_nd_rot90_period4_identity_strict", run: m192 },
+    RegressionCase { id: 193, name: "v016_stdlib_fft_radix2_bluestein_dct_dst_o0_o3", run: m193 },
+    RegressionCase { id: 194, name: "v016_stdlib_sparse_csr_ilu0_krylov_o0_o3", run: m194 },
+    RegressionCase { id: 195, name: "v016_stdlib_random_bitgens_and_dists_o0_o3", run: m195 },
+    RegressionCase { id: 196, name: "v016_pos_fft_sparse_gmres_random_e2e_o0_o3", run: m196 },
+    RegressionCase { id: 197, name: "v016_fftshift_odd_len_roundtrip_strict", run: m197 },
+    RegressionCase { id: 198, name: "v016_sparse_coo_dedup_and_double_transpose_strict", run: m198 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

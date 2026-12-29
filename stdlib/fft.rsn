@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::fft;
+
+import stdlib::math;
+
+// ============================================================================
+// Raisin v0.16 Wave-17: Ring-0 Pure-`.rsn` FFT, RFFT, DCT & DST Engine
+//
+// Interleaved complex128 layout `[re0, im0, re1, im1, ...]` (`len >= 2 * N`):
+//   - Radix-2 iterative Cooley-Tukey (exact bit-reversal + butterflies)
+//   - Bluestein Chirp-Z Transform (`O(N log N)` for ANY prime or arbitrary `N`!)
+//   - 1D & 2D `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft`
+//   - `dct_ii`, `idct_ii`, `dct_iii`, `dst_ii`, `idst_ii` matching `scipy.fft`
+//   - `fftfreq`, `rfftfreq`, `fftshift`, `ifftshift`
+// ============================================================================
+
+const FFT_PI: f64 = 3.14159265358979323846;
+const FFT_TAU: f64 = 6.28318530717958647692;
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn is_pow2(n: u64) -> bool effect(pure) {
+    return n > 0u64 && (n & (n -% 1u64)) == 0u64;
+}
+
+@verify(strict)
+fn next_pow2(n: u64) -> u64 effect(pure) {
+    let mut p: u64 = 1u64;
+    while p < n { p = p << 1u64; }
+    return p;
+}
+
+/// In-place Radix-2 Cooley-Tukey FFT on interleaved complex slice `buf` (`n` power of 2).
+/// `inverse == false` computes `sum x[k] exp(-2pi i k m / n)`.
+/// `inverse == true` computes `(1/n) sum X[k] exp(+2pi i k m / n)`.
+@verify(strict)
+fn fft_radix2_inplace(n: u64, buf: inout MutSlice<f64>, inverse: bool) -> void effect(pure) {
+    if n <= 1u64 { return; }
+    // Bit-reversal permutation
+    let mut j: u64 = 0u64;
+    for i in 1..n {
+        let mut bit: u64 = n >> 1u64;
+        while (j & bit) != 0u64 {
+            j = j ^ bit;
+            bit = bit >> 1u64;
+        }
+        j = j ^ bit;
+        if i < j {
+            let i2: u64 = i *% 2u64;
+            let j2: u64 = j *% 2u64;
+            let tr: f64 = fget(buf, i2);
+            let ti: f64 = fget(buf, i2 +% 1u64);
+            fset(buf, i2, fget(buf, j2));
+            fset(buf, i2 +% 1u64, fget(buf, j2 +% 1u64));
+            fset(buf, j2, tr);
+            fset(buf, j2 +% 1u64, ti);
+        }
+    }
+
+    let mut sign: f64 = -1.0;
+    if inverse { sign = 1.0; }
+
+    let mut len: u64 = 2u64;
+    while len <= n {
+        let half: u64 = len >> 1u64;
+        let ang: f64 = sign * FFT_TAU / (len as f64);
+        let wlen_r: f64 = math::cos_f64(ang);
+        let wlen_i: f64 = math::sin_f64(ang);
+        let mut i: u64 = 0u64;
+        while i < n {
+            let mut wr: f64 = 1.0;
+            let mut wi: f64 = 0.0;
+            for k in 0..half {
+                let u_idx: u64 = (i +% k) *% 2u64;
+                let v_idx: u64 = (i +% k +% half) *% 2u64;
+                let ur: f64 = fget(buf, u_idx);
+                let ui: f64 = fget(buf, u_idx +% 1u64);
+                let vr0: f64 = fget(buf, v_idx);
+                let vi0: f64 = fget(buf, v_idx +% 1u64);
+                let vr: f64 = vr0 * wr - vi0 * wi;
+                let vi: f64 = vr0 * wi + vi0 * wr;
+                fset(buf, u_idx, ur + vr);
+                fset(buf, u_idx +% 1u64, ui + vi);
+                fset(buf, v_idx, ur - vr);
+                fset(buf, v_idx +% 1u64, ui - vi);
+                let nwr: f64 = wr * wlen_r - wi * wlen_i;
+                let nwi: f64 = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+                wi = nwi;
+            }
+            i = i +% len;
+        }
+        len = len << 1u64;
+    }
+
+    if inverse {
+        let inv_n: f64 = 1.0 / (n as f64);
+        for k in 0..(n *% 2u64) {
+            fset(buf, k, fget(buf, k) * inv_n);
+        }
+    }
+}
+
+/// Bluestein Chirp-Z Transform (`O(N log N)`) for ANY arbitrary or prime `n >= 1`!
+@verify(strict)
+fn fft_bluestein_inplace(n: u64, buf: inout MutSlice<f64>, inverse: bool) -> void effect(pure) {
+    if n <= 1u64 { return; }
+    let m: u64 = next_pow2(2u64 *% n -% 1u64);
+    let mut sign: f64 = -1.0;
+    if inverse { sign = 1.0; }
+
+    arena scratch(524288u64) {
+        let mut chirp_r: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut chirp_i: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut a_buf: MutSlice<f64> = scratch.alloc_slice::<f64>(m *% 2u64);
+        let mut b_buf: MutSlice<f64> = scratch.alloc_slice::<f64>(m *% 2u64);
+        for k in 0..(m *% 2u64) {
+            fset(a_buf, k, 0.0);
+            fset(b_buf, k, 0.0);
+        }
+        let n2: u64 = 2u64 *% n;
+        if n2 == 0u64 { return; }
+        for k in 0..n {
+            // Exact angle mod 2*n to prevent k^2 floating-point phase loss
+            let k2_mod: u64 = (k *% k) % n2;
+            let ang: f64 = sign * FFT_PI * (k2_mod as f64) / (n as f64);
+            let cr: f64 = math::cos_f64(ang);
+            let ci: f64 = math::sin_f64(ang);
+            fset(chirp_r, k, cr);
+            fset(chirp_i, k, ci);
+            let xr: f64 = fget(buf, k *% 2u64);
+            let xi: f64 = fget(buf, k *% 2u64 +% 1u64);
+            fset(a_buf, k *% 2u64, xr * cr - xi * ci);
+            fset(a_buf, k *% 2u64 +% 1u64, xr * ci + xi * cr);
+        }
+        fset(b_buf, 0u64, 1.0);
+        fset(b_buf, 1u64, 0.0);
+        for k in 1..n {
+            let br: f64 = fget(chirp_r, k);
+            let bi: f64 = -fget(chirp_i, k);
+            fset(b_buf, k *% 2u64, br);
+            fset(b_buf, k *% 2u64 +% 1u64, bi);
+            let mk: u64 = m -% k;
+            fset(b_buf, mk *% 2u64, br);
+            fset(b_buf, mk *% 2u64 +% 1u64, bi);
+        }
+        fft_radix2_inplace(m, a_buf, false);
+        fft_radix2_inplace(m, b_buf, false);
+        for k in 0..m {
+            let idx: u64 = k *% 2u64;
+            let ar: f64 = fget(a_buf, idx);
+            let ai: f64 = fget(a_buf, idx +% 1u64);
+            let br: f64 = fget(b_buf, idx);
+            let bi: f64 = fget(b_buf, idx +% 1u64);
+            fset(a_buf, idx, ar * br - ai * bi);
+            fset(a_buf, idx +% 1u64, ar * bi + ai * br);
+        }
+        fft_radix2_inplace(m, a_buf, true);
+        let mut scale: f64 = 1.0;
+        if inverse { scale = 1.0 / (n as f64); }
+        for k in 0..n {
+            let idx: u64 = k *% 2u64;
+            let yr: f64 = fget(a_buf, idx);
+            let yi: f64 = fget(a_buf, idx +% 1u64);
+            let cr: f64 = fget(chirp_r, k);
+            let ci: f64 = fget(chirp_i, k);
+            fset(buf, idx, (yr * cr - yi * ci) * scale);
+            fset(buf, idx +% 1u64, (yr * ci + yi * cr) * scale);
+        }
+    }
+}
+
+/// General 1D complex FFT for ANY `n >= 1` (dispatches power-of-2 to Radix-2, arbitrary/prime to Bluestein).
+@verify(strict)
+fn fft_1d(n: u64, x_in: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    for k in 0..(n *% 2u64) { fset(out, k, fget(x_in, k)); }
+    if is_pow2(n) {
+        fft_radix2_inplace(n, out, false);
+    } else {
+        fft_bluestein_inplace(n, out, false);
+    }
+}
+
+@verify(strict)
+fn ifft_1d(n: u64, x_in: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    for k in 0..(n *% 2u64) { fset(out, k, fget(x_in, k)); }
+    if is_pow2(n) {
+        fft_radix2_inplace(n, out, true);
+    } else {
+        fft_bluestein_inplace(n, out, true);
+    }
+}
+
+/// Real-to-complex 1D FFT (`rfft`): writes `n/2 + 1` complex pairs (`(n/2 + 1) * 2` f64s) into `out`.
+@verify(strict)
+fn rfft_1d(n: u64, x_real: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% 2u64);
+        for k in 0..n {
+            fset(buf, k *% 2u64, fget(x_real, k));
+            fset(buf, k *% 2u64 +% 1u64, 0.0);
+        }
+        if is_pow2(n) {
+            fft_radix2_inplace(n, buf, false);
+        } else {
+            fft_bluestein_inplace(n, buf, false);
+        }
+        let half: u64 = (n >> 1u64) +% 1u64;
+        for k in 0..(half *% 2u64) {
+            fset(out, k, fget(buf, k));
+        }
+    }
+}
+
+/// Complex-to-real 1D inverse FFT (`irfft`): takes `n/2 + 1` Hermitian bins and writes `n` real samples.
+@verify(strict)
+fn irfft_1d(n: u64, x_half: Slice<f64>, out_real: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let half: u64 = (n >> 1u64) +% 1u64;
+    arena scratch(524288u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% 2u64);
+        for k in 0..half {
+            fset(buf, k *% 2u64, fget(x_half, k *% 2u64));
+            fset(buf, k *% 2u64 +% 1u64, fget(x_half, k *% 2u64 +% 1u64));
+        }
+        for k in half..n {
+            let mir: u64 = n -% k;
+            fset(buf, k *% 2u64, fget(x_half, mir *% 2u64));
+            fset(buf, k *% 2u64 +% 1u64, -fget(x_half, mir *% 2u64 +% 1u64));
+        }
+        if is_pow2(n) {
+            fft_radix2_inplace(n, buf, true);
+        } else {
+            fft_bluestein_inplace(n, buf, true);
+        }
+        for k in 0..n {
+            fset(out_real, k, fget(buf, k *% 2u64));
+        }
+    }
+}
+
+/// 2D complex FFT (`rows x cols` interleaved complex128 row-major).
+@verify(strict)
+fn fft_2d(rows: u64, cols: u64, x_in: Slice<f64>, out: inout MutSlice<f64>, inverse: bool) -> void effect(pure) {
+    let total2: u64 = rows *% cols *% 2u64;
+    for i in 0..total2 { fset(out, i, fget(x_in, i)); }
+    if rows == 0u64 || cols == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut max_dim: u64 = cols;
+        if rows > cols { max_dim = rows; }
+        let mut line: MutSlice<f64> = scratch.alloc_slice::<f64>(max_dim *% 2u64);
+        // Transform every row
+        for r in 0..rows {
+            let base: u64 = r *% cols *% 2u64;
+            for c in 0..(cols *% 2u64) { fset(line, c, fget(out, base +% c)); }
+            if is_pow2(cols) { fft_radix2_inplace(cols, line, inverse); } else { fft_bluestein_inplace(cols, line, inverse); }
+            for c in 0..(cols *% 2u64) { fset(out, base +% c, fget(line, c)); }
+        }
+        // Transform every column
+        for c in 0..cols {
+            for r in 0..rows {
+                let idx: u64 = (r *% cols +% c) *% 2u64;
+                fset(line, r *% 2u64, fget(out, idx));
+                fset(line, r *% 2u64 +% 1u64, fget(out, idx +% 1u64));
+            }
+            if is_pow2(rows) { fft_radix2_inplace(rows, line, inverse); } else { fft_bluestein_inplace(rows, line, inverse); }
+            for r in 0..rows {
+                let idx: u64 = (r *% cols +% c) *% 2u64;
+                fset(out, idx, fget(line, r *% 2u64));
+                fset(out, idx +% 1u64, fget(line, r *% 2u64 +% 1u64));
+            }
+        }
+    }
+}
+
+/// Exact `scipy.fft.dct(x, type=2)` (unnormalized): `Y[k] = 2 * sum x[n] cos(pi * k * (2n+1) / (2N))` in O(N log N)!
+@verify(strict)
+fn dct_ii(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% 2u64);
+        // Makhoul permutation: even indices ascending, odd indices descending
+        let mut pos: u64 = 0u64;
+        let mut i: u64 = 0u64;
+        while i < n {
+            fset(buf, pos *% 2u64, fget(x, i));
+            fset(buf, pos *% 2u64 +% 1u64, 0.0);
+            pos = pos +% 1u64;
+            i = i +% 2u64;
+        }
+        let mut j: u64 = n;
+        while j > 0u64 {
+            j = j -% 1u64;
+            if (j & 1u64) == 1u64 {
+                fset(buf, pos *% 2u64, fget(x, j));
+                fset(buf, pos *% 2u64 +% 1u64, 0.0);
+                pos = pos +% 1u64;
+            }
+        }
+        if is_pow2(n) { fft_radix2_inplace(n, buf, false); } else { fft_bluestein_inplace(n, buf, false); }
+        let denom: f64 = 2.0 * (n as f64);
+        for k in 0..n {
+            let ang: f64 = -FFT_PI * (k as f64) / denom;
+            let yr: f64 = fget(buf, k *% 2u64);
+            let yi: f64 = fget(buf, k *% 2u64 +% 1u64);
+            fset(out, k, 2.0 * (yr * math::cos_f64(ang) - yi * math::sin_f64(ang)));
+        }
+    }
+}
+
+/// Exact `scipy.fft.dct(x, type=3)` (unnormalized): `Y[k] = x[0] + 2 * sum_{n=1}^{N-1} x[n] cos(pi * n * (2k+1) / (2N))`.
+@verify(strict)
+fn dct_iii(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut buf: MutSlice<f64> = scratch.alloc_slice::<f64>(n *% 2u64);
+        let denom: f64 = 2.0 * (n as f64);
+        fset(buf, 0u64, fget(x, 0u64));
+        fset(buf, 1u64, 0.0);
+        for k in 1..n {
+            let ang: f64 = FFT_PI * (k as f64) / denom;
+            let xk: f64 = fget(x, k);
+            // Conjugate-symmetric construction for Makhoul inverse
+            let x_mir: f64 = fget(x, n -% k);
+            let vr: f64 = xk * math::cos_f64(ang) + x_mir * math::sin_f64(ang);
+            let vi: f64 = xk * math::sin_f64(ang) - x_mir * math::cos_f64(ang);
+            fset(buf, k *% 2u64, vr);
+            fset(buf, k *% 2u64 +% 1u64, vi);
+        }
+        if is_pow2(n) { fft_radix2_inplace(n, buf, true); } else { fft_bluestein_inplace(n, buf, true); }
+        let scale: f64 = n as f64;
+        let mut pos: u64 = 0u64;
+        let mut i: u64 = 0u64;
+        while i < n {
+            fset(out, i, fget(buf, pos *% 2u64) * scale);
+            pos = pos +% 1u64;
+            i = i +% 2u64;
+        }
+        let mut j: u64 = n;
+        while j > 0u64 {
+            j = j -% 1u64;
+            if (j & 1u64) == 1u64 {
+                fset(out, j, fget(buf, pos *% 2u64) * scale);
+                pos = pos +% 1u64;
+            }
+        }
+    }
+}
+
+/// Exact `scipy.fft.idct(X, type=2)` = `dct_iii(X) / (2 * N)`.
+@verify(strict)
+fn idct_ii(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    dct_iii(n, x, out);
+    let inv2n: f64 = 0.5 / (n as f64);
+    for i in 0..n { fset(out, i, fget(out, i) * inv2n); }
+}
+
+/// Exact `scipy.fft.dst(x, type=2)` (unnormalized): `Y[k] = 2 * sum x[n] sin(pi * (k+1) * (2n+1) / (2N))`.
+@verify(strict)
+fn dst_ii(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut alt: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut tmp: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        for i in 0..n {
+            let mut s: f64 = 1.0;
+            if (i & 1u64) == 1u64 { s = -1.0; }
+            fset(alt, i, s * fget(x, i));
+        }
+        dct_ii(n, alt, tmp);
+        for k in 0..n {
+            fset(out, k, fget(tmp, n -% 1u64 -% k));
+        }
+    }
+}
+
+@verify(strict)
+fn idst_ii(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    arena scratch(524288u64) {
+        let mut rev: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut tmp: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        for k in 0..n { fset(rev, k, fget(x, n -% 1u64 -% k)); }
+        idct_ii(n, rev, tmp);
+        for i in 0..n {
+            let mut s: f64 = 1.0;
+            if (i & 1u64) == 1u64 { s = -1.0; }
+            fset(out, i, s * fget(tmp, i));
+        }
+    }
+}
+
+@verify(strict)
+fn fftfreq(n: u64, d: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 || d == 0.0 { return; }
+    let scale: f64 = 1.0 / ((n as f64) * d);
+    let pos_end: u64 = (n +% 1u64) >> 1u64;
+    for k in 0..pos_end {
+        fset(out, k, (k as f64) * scale);
+    }
+    for k in pos_end..n {
+        fset(out, k, -((n -% k) as f64) * scale);
+    }
+}
+
+@verify(strict)
+fn rfftfreq(n: u64, d: f64, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 || d == 0.0 { return; }
+    let scale: f64 = 1.0 / ((n as f64) * d);
+    let half: u64 = (n >> 1u64) +% 1u64;
+    for k in 0..half {
+        fset(out, k, (k as f64) * scale);
+    }
+}
+
+@verify(strict)
+fn fftshift_1d(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let shift: u64 = n >> 1u64;
+    for i in 0..n {
+        fset(out, (i +% shift) % n, fget(x, i));
+    }
+}
+
+@verify(strict)
+fn ifftshift_1d(n: u64, x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    if n == 0u64 { return; }
+    let shift: u64 = (n +% 1u64) >> 1u64;
+    for i in 0..n {
+        fset(out, (i +% shift) % n, fget(x, i));
+    }
+}
+
+@test
+@verify(strict)
+fn test_fft_radix2_bluestein_rfft_2d_and_dct_dst() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. Radix-2 N=8 roundtrip & Parseval energy conservation
+        let mut x8: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut y8: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut z8: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut e_time: f64 = 0.0;
+        for k in 0..8u64 {
+            let re: f64 = (k +% 1u64) as f64;
+            let im: f64 = -0.5 * (k as f64);
+            fset(x8, k *% 2u64, re);
+            fset(x8, k *% 2u64 +% 1u64, im);
+            e_time = e_time + re * re + im * im;
+        }
+        fft_1d(8u64, x8, y8);
+        let mut e_freq: f64 = 0.0;
+        for k in 0..8u64 {
+            let re: f64 = fget(y8, k *% 2u64);
+            let im: f64 = fget(y8, k *% 2u64 +% 1u64);
+            e_freq = e_freq + re * re + im * im;
+        }
+        if math::abs_f64(e_freq - 8.0 * e_time) > 1.0e-10 { return 1u64; }
+        ifft_1d(8u64, y8, z8);
+        for k in 0..16u64 {
+            if math::abs_f64(fget(z8, k) - fget(x8, k)) > 1.0e-12 { return 2u64; }
+        }
+
+        // 2. Prime-length N=13 Bluestein roundtrip + rfft/irfft
+        let mut r13: MutSlice<f64> = a.alloc_slice::<f64>(13u64);
+        for k in 0..13u64 { fset(r13, k, ((k *% 3u64 +% 1u64) as f64) * 0.25); }
+        let mut h13: MutSlice<f64> = a.alloc_slice::<f64>(14u64);
+        let mut rec13: MutSlice<f64> = a.alloc_slice::<f64>(13u64);
+        rfft_1d(13u64, r13, h13);
+        irfft_1d(13u64, h13, rec13);
+        for k in 0..13u64 {
+            if math::abs_f64(fget(rec13, k) - fget(r13, k)) > 1.0e-11 { return 3u64; }
+        }
+
+        // 3. DCT-II / IDCT-II & DST-II / IDST-II roundtrip on N=7 (prime!)
+        let mut d7: MutSlice<f64> = a.alloc_slice::<f64>(7u64);
+        let mut c7: MutSlice<f64> = a.alloc_slice::<f64>(7u64);
+        let mut back7: MutSlice<f64> = a.alloc_slice::<f64>(7u64);
+        for k in 0..7u64 { fset(d7, k, (k +% 2u64) as f64); }
+        dct_ii(7u64, d7, c7);
+        idct_ii(7u64, c7, back7);
+        for k in 0..7u64 {
+            if math::abs_f64(fget(back7, k) - fget(d7, k)) > 1.0e-11 { return 4u64; }
+        }
+        dst_ii(7u64, d7, c7);
+        idst_ii(7u64, c7, back7);
+        for k in 0..7u64 {
+            if math::abs_f64(fget(back7, k) - fget(d7, k)) > 1.0e-11 { return 5u64; }
+        }
+    }
+    return 0u64;
+}

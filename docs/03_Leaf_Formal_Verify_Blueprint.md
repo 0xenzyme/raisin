@@ -177,3 +177,14 @@ budget_enforcement: empirical
   - est_loc: 880
   - estimate_basis: formal/Specs/V15Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M187..M192 & MUT-111..MUT-116 (~360 LOC) + VER-017.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-018] Lean 4.29 `v0.16` FFT, Sparse & Random Soundness Proofs — Bit-Reversal Involution, Bluestein Chirp Padding, Parseval Algebraic Identity, CSR `indptr` Monotonicity & PRNG Determinism (`formal/Specs/V16Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V16Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) Radix-2 Bit-Reversal Involution & Butterfly Pair Disjointness (`j < j + half < n`); (2) Bluestein Convolution Length `M >= 2*N - 1` Avoiding Circular Wraparound vs `M = N` Aliasing Counterexample; (3) Exact 2-Point & 4-Point DFT Parseval Energy Identity (`|X0|^2 + |X1|^2 = 2(|x0|^2 + |x1|^2)`); (4) CSR `indptr` Monotonicity, Row-Slice Bounds & `coo_to_csr` Total NNZ Conservation; (5) PCG64 128-bit LCG Determinism, `u64_mul_128` Exact Carry Composition & `Xoshiro256PP` Bit-Width Soundness; Extend `raisin-verify` Regressions (`>= 198`), Live Pass Mutants (`>= 122`, `0` Survivors, `100.00/100`) + `VER-018.sh`
+  - layer: L43
+  - depends_on: [VER-017, plt#PLT-018]
+  - owned_paths: formal/Specs/V16Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-018.sh
+  - oracle: verify/gates/VER-018.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: formal/Specs/V16Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M193..M198 & MUT-117..MUT-122 (~360 LOC) + VER-018.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

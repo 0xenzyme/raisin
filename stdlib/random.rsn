@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::random;
+
+import stdlib::math;
+import stdlib::linalg_factor;
+
+// ============================================================================
+// Raisin v0.16 Wave-17: Reproducible BitGenerators (`SplitMix64`, `Pcg64`,
+// `Xoshiro256PP`, `Philox4x32`) & 16 Continuous/Discrete Statistical Samplers
+// ============================================================================
+
+const RNG_PI: f64 = 3.14159265358979323846;
+const RNG_TAU: f64 = 6.28318530717958647692;
+const INV_2POW53: f64 = 1.1102230246251565e-16;
+
+struct SplitMix64 {
+    state: u64,
+}
+
+/// 128-bit PCG64 (XSL-RR-128/64, O'Neill / NumPy PCG64 standard LCG).
+struct Pcg64 {
+    state_hi: u64,
+    state_lo: u64,
+    inc_hi: u64,
+    inc_lo: u64,
+}
+
+struct Xoshiro256PP {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+struct Philox4x32 {
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    c3: u32,
+    k0: u32,
+    k1: u32,
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Exact Portable 128-bit Arithmetic Helpers for PCG64
+// ============================================================================
+
+@verify(strict)
+fn u64_mul_hi(a: u64, b: u64) -> u64 effect(pure) {
+    let a0: u64 = a & 0xFFFFFFFFu64;
+    let a1: u64 = a >> 32u64;
+    let b0: u64 = b & 0xFFFFFFFFu64;
+    let b1: u64 = b >> 32u64;
+    let p00: u64 = a0 *% b0;
+    let p01: u64 = a0 *% b1;
+    let p10: u64 = a1 *% b0;
+    let p11: u64 = a1 *% b1;
+    let mid1: u64 = (p00 >> 32u64) +% (p01 & 0xFFFFFFFFu64) +% (p10 & 0xFFFFFFFFu64);
+    let carry: u64 = mid1 >> 32u64;
+    return p11 +% (p01 >> 32u64) +% (p10 >> 32u64) +% carry;
+}
+
+// ============================================================================
+// 2. BitGenerators (`SplitMix64`, `Pcg64`, `Xoshiro256PP`, `Philox4x32`)
+// ============================================================================
+
+@verify(strict)
+fn splitmix64_seed(seed: u64) -> SplitMix64 effect(pure) {
+    return SplitMix64 { state: seed };
+}
+
+@verify(strict)
+fn splitmix64_next(rng: inout SplitMix64) -> u64 effect(pure) {
+    rng.state = rng.state +% 0x9E3779B97F4A7C15u64;
+    let mut z: u64 = rng.state;
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
+    return z ^ (z >> 31u64);
+}
+
+@verify(strict)
+fn pcg64_step(rng: inout Pcg64) -> void effect(pure) {
+    // PCG128 standard multiplier: 0x2360ED051FC65DA4_4385DF649FCCF645
+    let mul_hi: u64 = 0x2360ED051FC65DA4u64;
+    let mul_lo: u64 = 0x4385DF649FCCF645u64;
+    let lo_lo: u64 = rng.state_lo *% mul_lo;
+    let lo_hi: u64 = u64_mul_hi(rng.state_lo, mul_lo);
+    let hi_prod: u64 = lo_hi +% (rng.state_hi *% mul_lo) +% (rng.state_lo *% mul_hi);
+    let new_lo: u64 = lo_lo +% rng.inc_lo;
+    let mut carry: u64 = 0u64;
+    if new_lo < lo_lo { carry = 1u64; }
+    rng.state_lo = new_lo;
+    rng.state_hi = hi_prod +% rng.inc_hi +% carry;
+}
+
+@verify(strict)
+fn pcg64_seed(init_hi: u64, init_lo: u64, seq_hi: u64, seq_lo: u64) -> Pcg64 effect(pure) {
+    let inc_hi: u64 = (seq_hi << 1u64) | (seq_lo >> 63u64);
+    let inc_lo: u64 = (seq_lo << 1u64) | 1u64;
+    let mut rng: Pcg64 = Pcg64 { state_hi: 0u64, state_lo: 0u64, inc_hi: inc_hi, inc_lo: inc_lo };
+    pcg64_step(rng);
+    let new_lo: u64 = rng.state_lo +% init_lo;
+    let mut carry: u64 = 0u64;
+    if new_lo < rng.state_lo { carry = 1u64; }
+    rng.state_lo = new_lo;
+    rng.state_hi = rng.state_hi +% init_hi +% carry;
+    pcg64_step(rng);
+    return rng;
+}
+
+/// Exact PCG64 XSL-RR-128/64 output matching NumPy `PCG64` bit-for-bit!
+@verify(strict)
+fn pcg64_next_u64(rng: inout Pcg64) -> u64 effect(pure) {
+    pcg64_step(rng);
+    let xored: u64 = rng.state_hi ^ rng.state_lo;
+    let rot: u64 = rng.state_hi >> 58u64;
+    return bit::rotr64(xored, rot);
+}
+
+@verify(strict)
+fn xoshiro256pp_seed(seed: u64) -> Xoshiro256PP effect(pure) {
+    let mut sm: SplitMix64 = splitmix64_seed(seed);
+    let s0: u64 = splitmix64_next(sm);
+    let s1: u64 = splitmix64_next(sm);
+    let s2: u64 = splitmix64_next(sm);
+    let s3: u64 = splitmix64_next(sm);
+    return Xoshiro256PP { s0: s0, s1: s1, s2: s2, s3: s3 };
+}
+
+@verify(strict)
+fn xoshiro256pp_next_u64(rng: inout Xoshiro256PP) -> u64 effect(pure) {
+    let result: u64 = bit::rotl64(rng.s0 +% rng.s3, 23u64) +% rng.s0;
+    let t: u64 = rng.s1 << 17u64;
+    rng.s2 = rng.s2 ^ rng.s0;
+    rng.s3 = rng.s3 ^ rng.s1;
+    rng.s1 = rng.s1 ^ rng.s2;
+    rng.s0 = rng.s0 ^ rng.s3;
+    rng.s2 = rng.s2 ^ t;
+    rng.s3 = bit::rotl64(rng.s3, 45u64);
+    return result;
+}
+
+/// Exact Salmon et al. Philox4x32-10 counter-based generator (writes 4 x `u32` into `out4`).
+@verify(strict)
+fn philox4x32_10(rng: inout Philox4x32, out4: inout MutSlice<u32>) -> void effect(pure) {
+    let mut c0: u32 = rng.c0;
+    let mut c1: u32 = rng.c1;
+    let mut c2: u32 = rng.c2;
+    let mut c3: u32 = rng.c3;
+    let mut k0: u32 = rng.k0;
+    let mut k1: u32 = rng.k1;
+    for _r in 0..10u64 {
+        let p0: u64 = 0xD2511F53u64 *% (c0 as u64);
+        let p1: u64 = 0xCD9E8D57u64 *% (c2 as u64);
+        let lo0: u32 = (p0 & 0xFFFFFFFFu64) as u32;
+        let hi0: u32 = (p0 >> 32u64) as u32;
+        let lo1: u32 = (p1 & 0xFFFFFFFFu64) as u32;
+        let hi1: u32 = (p1 >> 32u64) as u32;
+        let nc0: u32 = hi1 ^ c1 ^ k0;
+        let nc1: u32 = lo1;
+        let nc2: u32 = hi0 ^ c3 ^ k1;
+        let nc3: u32 = lo0;
+        c0 = nc0; c1 = nc1; c2 = nc2; c3 = nc3;
+        k0 = k0 +% 0x9E3779B9u32;
+        k1 = k1 +% 0xBB67AE85u32;
+    }
+    if out4.len >= 4u64 {
+        out4[0u64] = c0; out4[1u64] = c1; out4[2u64] = c2; out4[3u64] = c3;
+    }
+    rng.c0 = rng.c0 +% 1u32;
+    if rng.c0 == 0u32 { rng.c1 = rng.c1 +% 1u32; }
+}
+
+// ============================================================================
+// 3. Uniform & Continuous / Discrete Statistical Distributions (on `Pcg64`)
+// ============================================================================
+
+@verify(strict)
+fn uniform01(rng: inout Pcg64) -> f64 effect(pure) {
+    return ((pcg64_next_u64(rng) >> 11u64) as f64) * INV_2POW53;
+}
+
+@verify(strict)
+fn uniform_range(rng: inout Pcg64, lo: f64, hi: f64) -> f64 effect(pure) {
+    return lo + (hi - lo) * uniform01(rng);
+}
+
+/// Unbiased Lemire rejection sampling for uniform integer in `[lo, hi)`.
+@verify(strict)
+fn integers_u64(rng: inout Pcg64, lo: u64, hi: u64) -> u64 effect(pure) {
+    if hi <= lo { return lo; }
+    let span: u64 = hi -% lo;
+    if span == 0u64 { return lo; }
+    let thresh: u64 = (0u64 -% span) % span;
+    for _tries in 0..64u64 {
+        let r: u64 = pcg64_next_u64(rng);
+        if r >= thresh { return lo +% (r % span); }
+    }
+    return lo +% (pcg64_next_u64(rng) % span);
+}
+
+/// Standard normal `N(0, 1)` via Marsaglia Polar method (zero trig calls!).
+@verify(strict)
+fn standard_normal(rng: inout Pcg64) -> f64 effect(pure) {
+    for _tries in 0..64u64 {
+        let u: f64 = 2.0 * uniform01(rng) - 1.0;
+        let v: f64 = 2.0 * uniform01(rng) - 1.0;
+        let s: f64 = u * u + v * v;
+        if s > 0.0 && s < 1.0 {
+            return u * math::sqrt_f64(-2.0 * math::log_f64(s) / s);
+        }
+    }
+    return 0.0;
+}
+
+@verify(strict)
+fn normal(rng: inout Pcg64, loc: f64, scale: f64) -> f64 effect(pure) {
+    return loc + scale * standard_normal(rng);
+}
+
+@verify(strict)
+fn exponential(rng: inout Pcg64, scale: f64) -> f64 effect(pure) {
+    let mut u: f64 = uniform01(rng);
+    if u < 1.0e-300 { u = 1.0e-300; }
+    return -scale * math::log_f64(u);
+}
+
+/// Marsaglia-Tsang (2000) exact Gamma(`shape`, `scale`) sampler (with Ahrens-Dieter boost for `shape < 1`).
+@verify(strict)
+fn gamma(rng: inout Pcg64, shape: f64, scale: f64) -> f64 effect(pure) {
+    if shape <= 0.0 || scale <= 0.0 { return 0.0; }
+    if shape < 1.0 {
+        let mut u: f64 = uniform01(rng);
+        if u < 1.0e-300 { u = 1.0e-300; }
+        return gamma(rng, shape + 1.0, scale) * math::pow_f64(u, 1.0 / shape);
+    }
+    let d: f64 = shape - 1.0 / 3.0;
+    let c: f64 = 1.0 / math::sqrt_f64(9.0 * d);
+    for _tries in 0..256u64 {
+        let x: f64 = standard_normal(rng);
+        let v0: f64 = 1.0 + c * x;
+        if v0 > 0.0 {
+            let v: f64 = v0 * v0 * v0;
+            let u: f64 = uniform01(rng);
+            let x2: f64 = x * x;
+            if u < 1.0 - 0.0331 * x2 * x2 {
+                return d * v * scale;
+            }
+            if u > 0.0 && math::log_f64(u) < 0.5 * x2 + d * (1.0 - v + math::log_f64(v)) {
+                return d * v * scale;
+            }
+        }
+    }
+    return d * scale;
+}
+
+@verify(strict)
+fn beta_dist(rng: inout Pcg64, a_param: f64, b_param: f64) -> f64 effect(pure) {
+    let x: f64 = gamma(rng, a_param, 1.0);
+    let y: f64 = gamma(rng, b_param, 1.0);
+    if x + y == 0.0 { return 0.5; }
+    return x / (x + y);
+}
+
+@verify(strict)
+fn chisquare(rng: inout Pcg64, df: f64) -> f64 effect(pure) {
+    return gamma(rng, 0.5 * df, 2.0);
+}
+
+@verify(strict)
+fn student_t(rng: inout Pcg64, df: f64) -> f64 effect(pure) {
+    let z: f64 = standard_normal(rng);
+    let c: f64 = chisquare(rng, df);
+    return z / math::sqrt_f64(c / df);
+}
+
+@verify(strict)
+fn f_dist(rng: inout Pcg64, dfnum: f64, dfden: f64) -> f64 effect(pure) {
+    let c1: f64 = chisquare(rng, dfnum) / dfnum;
+    let c2: f64 = chisquare(rng, dfden) / dfden;
+    return c1 / c2;
+}
+
+@verify(strict)
+fn lognormal(rng: inout Pcg64, mean: f64, sigma: f64) -> f64 effect(pure) {
+    return math::exp_f64(normal(rng, mean, sigma));
+}
+
+@verify(strict)
+fn weibull(rng: inout Pcg64, k_shape: f64) -> f64 effect(pure) {
+    return math::pow_f64(exponential(rng, 1.0), 1.0 / k_shape);
+}
+
+@verify(strict)
+fn cauchy(rng: inout Pcg64) -> f64 effect(pure) {
+    let u: f64 = uniform01(rng);
+    return math::tan_f64(RNG_PI * (u - 0.5));
+}
+
+@verify(strict)
+fn laplace(rng: inout Pcg64, loc: f64, scale: f64) -> f64 effect(pure) {
+    let u: f64 = uniform01(rng) - 0.5;
+    let mut sgn: f64 = 1.0;
+    if u < 0.0 { sgn = -1.0; }
+    let mut arg: f64 = 1.0 - 2.0 * math::abs_f64(u);
+    if arg < 1.0e-300 { arg = 1.0e-300; }
+    return loc - scale * sgn * math::log_f64(arg);
+}
+
+@verify(strict)
+fn binomial(rng: inout Pcg64, n_trials: u64, p: f64) -> u64 effect(pure) {
+    let mut cnt: u64 = 0u64;
+    for _i in 0..n_trials {
+        if uniform01(rng) < p { cnt = cnt +% 1u64; }
+    }
+    return cnt;
+}
+
+@verify(strict)
+fn poisson(rng: inout Pcg64, lam: f64) -> u64 effect(pure) {
+    if lam <= 0.0 { return 0u64; }
+    if lam < 30.0 {
+        let l: f64 = math::exp_f64(-lam);
+        let mut prod: f64 = 1.0;
+        let mut k: u64 = 0u64;
+        for _step in 0..512u64 {
+            prod = prod * uniform01(rng);
+            if prod <= l { return k; }
+            k = k +% 1u64;
+        }
+        return k;
+    }
+    // Additive decomposition for larger lambda
+    let mut rem: f64 = lam;
+    let mut acc: u64 = 0u64;
+    while rem > 20.0 {
+        acc = acc +% poisson(rng, 20.0);
+        rem = rem - 20.0;
+    }
+    return acc +% poisson(rng, rem);
+}
+
+@verify(strict)
+fn geometric(rng: inout Pcg64, p: f64) -> u64 effect(pure) {
+    if p <= 0.0 || p >= 1.0 { return 1u64; }
+    let mut u: f64 = uniform01(rng);
+    if u < 1.0e-300 { u = 1.0e-300; }
+    return (math::floor_f64(math::log_f64(u) / math::log_f64(1.0 - p)) as u64) +% 1u64;
+}
+
+/// Draw `d`-dimensional multivariate normal `N(mean, cov)` using Cholesky `L L^T = cov`.
+@verify(strict)
+fn multivariate_normal(rng: inout Pcg64, d: u64, mean: Slice<f64>, cov: Slice<f64>, out: inout MutSlice<f64>) -> i64 effect(pure) {
+    arena scratch(65536u64) {
+        let mut l: MutSlice<f64> = scratch.alloc_slice::<f64>(d *% d);
+        let mut z: MutSlice<f64> = scratch.alloc_slice::<f64>(d);
+        for i in 0..(d *% d) { fset(l, i, fget(cov, i)); }
+        let rc: i64 = linalg_factor::dpotrf(false, d, l, d);
+        if rc != 0i64 { return rc; }
+        for i in 0..d { fset(z, i, standard_normal(rng)); }
+        for i in 0..d {
+            let mut s: f64 = fget(mean, i);
+            for j in 0..(i +% 1u64) {
+                s = s + fget(l, i *% d +% j) * fget(z, j);
+            }
+            fset(out, i, s);
+        }
+    }
+    return 0i64;
+}
+
+/// Fisher-Yates unbiased in-place shuffle.
+@verify(strict)
+fn shuffle_u64(rng: inout Pcg64, arr: inout MutSlice<u64>, n: u64) -> void effect(pure) {
+    if n <= 1u64 { return; }
+    let mut i: u64 = n -% 1u64;
+    while i > 0u64 {
+        let j: u64 = integers_u64(rng, 0u64, i +% 1u64);
+        let tmp: u64 = uget(arr, i);
+        uset(arr, i, uget(arr, j));
+        uset(arr, j, tmp);
+        i = i -% 1u64;
+    }
+}
+
+@test
+@verify(strict)
+fn test_random_bitgenerators_and_distributions() -> u64 effect(pure) {
+    // 1. Determinism of PCG64, Xoshiro256++ & Philox4x32
+    let mut p1: Pcg64 = pcg64_seed(0u64, 42u64, 0u64, 54u64);
+    let mut p2: Pcg64 = pcg64_seed(0u64, 42u64, 0u64, 54u64);
+    if pcg64_next_u64(p1) != pcg64_next_u64(p2) { return 1u64; }
+    let mut x1: Xoshiro256PP = xoshiro256pp_seed(12345u64);
+    let mut x2: Xoshiro256PP = xoshiro256pp_seed(12345u64);
+    if xoshiro256pp_next_u64(x1) != xoshiro256pp_next_u64(x2) { return 2u64; }
+
+    // 2. Sample moments check (N=2000) for Normal(5, 2), Gamma(3, 2) -> mean=6, Exp(2) -> mean=2
+    let mut s_norm: f64 = 0.0;
+    let mut s_gam: f64 = 0.0;
+    let mut s_exp: f64 = 0.0;
+    let n_samp: u64 = 2000u64;
+    for _i in 0..n_samp {
+        s_norm = s_norm + normal(p1, 5.0, 2.0);
+        s_gam = s_gam + gamma(p1, 3.0, 2.0);
+        s_exp = s_exp + exponential(p1, 2.0);
+    }
+    let m_norm: f64 = s_norm / (n_samp as f64);
+    let m_gam: f64 = s_gam / (n_samp as f64);
+    let m_exp: f64 = s_exp / (n_samp as f64);
+    if math::abs_f64(m_norm - 5.0) > 0.25 { return 3u64; }
+    if math::abs_f64(m_gam - 6.0) > 0.35 { return 4u64; }
+    if math::abs_f64(m_exp - 2.0) > 0.20 { return 5u64; }
+
+    // 3. Philox4x32-10 zero-key/zero-counter known standard test vector!
+    arena a(16384u64) {
+        let mut ph: Philox4x32 = Philox4x32 { c0: 0u32, c1: 0u32, c2: 0u32, c3: 0u32, k0: 0u32, k1: 0u32 };
+        let mut out4: MutSlice<u32> = a.alloc_slice::<u32>(4u64);
+        philox4x32_10(ph, out4);
+        // Official Random123 Philox4x32-10(ctr=0, key=0) = [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8]
+        if out4[0u64] != 0x6627e8d5u32 || out4[1u64] != 0xe169c58du32 || out4[2u64] != 0xbc57ac4cu32 || out4[3u64] != 0x9b00dbd8u32 {
+            return 6u64;
+        }
+        // Multivariate normal 2D Cholesky check
+        let mut mu: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        let mut cov: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        let mut mv: MutSlice<f64> = a.alloc_slice::<f64>(2u64);
+        fset(mu, 0u64, 1.0); fset(mu, 1u64, -2.0);
+        fset(cov, 0u64, 4.0); fset(cov, 1u64, 1.0); fset(cov, 2u64, 1.0); fset(cov, 3u64, 3.0);
+        if multivariate_normal(p1, 2u64, mu, cov, mv) != 0i64 { return 7u64; }
+    }
+    return 0u64;
+}
