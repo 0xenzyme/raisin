@@ -2989,6 +2989,114 @@ fn m172() -> MutationResult {
     MutationResult { id: 172, name: "v012_stdlib_blas_complex_3m_gemm_ztrsm_zherk_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
 }
 
+fn m173() -> MutationResult {
+    // #8: Mutating atomic op on immutable Slice rejected with E_IMMUT_SLICE
+    check_twin_rejects(
+        173, "v013_issue8_atomic_immut_slice_rejected",
+        "module m173_ok; fn ok(s: inout MutSlice<u64>) -> u64 effect(pure) requires(s.len >= 1) { return atomic::fetch_add_u64(s, 0u64, 1u64); }",
+        "module m173; fn bad(s: Slice<u64>) -> u64 effect(pure) requires(s.len >= 1) { return atomic::fetch_add_u64(s, 0u64, 1u64); }",
+        "E_IMMUT_SLICE",
+    )
+}
+
+fn m174() -> MutationResult {
+    // #8: Atomic OOB access rejected in @verify(strict) with E_BOUNDS_UNPROVEN
+    check_twin_rejects(
+        174, "v013_issue8_atomic_oob_strict_rejected",
+        "module m174_ok; @verify(strict) fn ok(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) { return atomic::load_u32(s, 3u64); }",
+        "module m174; @verify(strict) fn bad(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) { return atomic::load_u32(s, 4u64); }",
+        "E_BOUNDS_UNPROVEN",
+    )
+}
+
+fn m175() -> MutationResult {
+    // #8: Atomic use-after-arena-reset rejected with E_ARENA_USE_AFTER_RESET
+    check_twin_rejects(
+        175, "v013_issue8_atomic_uaf_after_reset_rejected",
+        "module m175_ok; fn ok(a: inout Arena) -> u64 effect(pure) { let mut s: MutSlice<u64> = a.alloc_slice::<u64>(2u64); let v: u64 = atomic::fetch_add_u64(s, 0u64, 1u64); a.reset(); return v; }",
+        "module m175; fn bad(a: inout Arena) -> u64 effect(pure) { let mut s: MutSlice<u64> = a.alloc_slice::<u64>(2u64); a.reset(); return atomic::fetch_add_u64(s, 0u64, 1u64); }",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+
+fn m176() -> MutationResult {
+    // #8: os::futex_wait / os::thread_spawn_raw require effect(io)
+    check_twin_rejects(
+        176, "v013_issue8_futex_requires_effect_io",
+        "module m176_ok; fn ok(s: Slice<u32>) -> i64 effect(io) requires(s.len >= 1) { return os::futex_wait(s, 0u64, 0u32, 1u64); }",
+        "module m176; fn bad(s: Slice<u32>) -> i64 effect(pure) requires(s.len >= 1) { return os::futex_wait(s, 0u64, 0u32, 1u64); }",
+        "E_EFFECT_VIOLATION",
+    )
+}
+
+fn m177() -> MutationResult {
+    // stdlib/sync.rsn SpinLock/FutexMutex/Barrier/Latch/SPSC O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/sync.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_sync_atomics_spinlock_barrier_latch_and_spsc", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_sync_atomics_spinlock_barrier_latch_and_spsc", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 177, name: "v013_stdlib_sync_spinlock_barrier_latch_spsc_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m178() -> MutationResult {
+    // stdlib/parallel.rsn disjoint BLIS tiling & 4-worker dgemm_mt O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/parallel.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_parallel_disjoint_tiling_and_mt_gemm", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_parallel_disjoint_tiling_and_mt_gemm", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 178, name: "v013_stdlib_parallel_disjoint_tiling_dgemm_mt_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m179() -> MutationResult {
+    // stdlib/blas_ai.rsn f16/bf16/i8/batched GEMM O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/blas_ai.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_blas_ai_f16_bf16_i8_and_batched_gemm", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_blas_ai_f16_bf16_i8_and_batched_gemm", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 179, name: "v013_stdlib_blas_ai_f16_bf16_i8_batched_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
+fn m180() -> MutationResult {
+    // End-to-end tests/v013/pos_v013_parallel_atomics_ai_gemm.rsn O0==O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/v013/pos_v013_parallel_atomics_ai_gemm.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m0, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "test_v013_end_to_end_atomics_parallel_and_ai_gemm", &[], &mut h0);
+    let r3 = eval_fn(&m3, "test_v013_end_to_end_atomics_parallel_and_ai_gemm", &[], &mut h3);
+    let killed = ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+    MutationResult { id: 180, name: "v013_pos_parallel_atomics_ai_gemm_e2e_o0_o3", killed, detail: format!("unp={} O0={:?} O3={:?}", ps.unproven_ops, r0, r3) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3162,6 +3270,14 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 170, name: "v012_stdlib_complex_smith_div_transcendentals_o0_o3", run: m170 },
     RegressionCase { id: 171, name: "v012_stdlib_blas_ext_strided_banded_packed_l3_o0_o3", run: m171 },
     RegressionCase { id: 172, name: "v012_stdlib_blas_complex_3m_gemm_ztrsm_zherk_o0_o3", run: m172 },
+    RegressionCase { id: 173, name: "v013_issue8_atomic_immut_slice_rejected", run: m173 },
+    RegressionCase { id: 174, name: "v013_issue8_atomic_oob_strict_rejected", run: m174 },
+    RegressionCase { id: 175, name: "v013_issue8_atomic_uaf_after_reset_rejected", run: m175 },
+    RegressionCase { id: 176, name: "v013_issue8_futex_requires_effect_io", run: m176 },
+    RegressionCase { id: 177, name: "v013_stdlib_sync_spinlock_barrier_latch_spsc_o0_o3", run: m177 },
+    RegressionCase { id: 178, name: "v013_stdlib_parallel_disjoint_tiling_dgemm_mt_o0_o3", run: m178 },
+    RegressionCase { id: 179, name: "v013_stdlib_blas_ai_f16_bf16_i8_batched_o0_o3", run: m179 },
+    RegressionCase { id: 180, name: "v013_pos_parallel_atomics_ai_gemm_e2e_o0_o3", run: m180 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

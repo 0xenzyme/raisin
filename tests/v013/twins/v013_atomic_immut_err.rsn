@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_IMMUT_SLICE")
+module tests::v013::twins::v013_atomic_immut_err;
+fn bad(s: Slice<u64>) -> u64 effect(pure) requires(s.len >= 1) {
+    return atomic::fetch_add_u64(s, 0u64, 1u64);
+}

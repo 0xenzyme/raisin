@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v013::twins::v013_atomic_oob_ok;
+@verify(strict)
+fn ok(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) {
+    return atomic::load_u32(s, 3u64);
+}

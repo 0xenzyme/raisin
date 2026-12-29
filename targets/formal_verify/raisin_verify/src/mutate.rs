@@ -1523,6 +1523,103 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
     };
     push(&mut results, "MUT-98", "v012_blas_complex", "v012_stdlib_blas_complex_3m_gemm_mutant", k98);
 
+    // ========================================================================
+    // Wave-14 v0.13 #8 Atomics, Threads/Futex, Parallel BLIS & AI-GEMM Mutants (MUT-99..MUT-104)
+    // ========================================================================
+
+    // MUT-99 (#8): Mutant dropping side-effect root protection on MirInst::Atomic (DCE deleting store/fence!)
+    let k99 = {
+        let src = "module mut99; fn f(s: inout MutSlice<u64>) -> void effect(pure) requires(s.len >= 1) { atomic::store_u64(s, 0u64, 77u64); atomic::fence(); }";
+        let mut m = compile_to_mir(src).unwrap();
+        prove_module(&mut m).unwrap();
+        optimize_module(&mut m, OptLevel::O3);
+        let cnt = m.funcs[0].blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::Atomic { .. })).count();
+        if cnt == 2 { Some("v0.13 #8 opt.rs preserves atomic::store_u64 + atomic::fence against DCE at O3".into()) } else { None }
+    };
+    push(&mut results, "MUT-99", "v013_atomic_opt", "v013_issue8_dce_deletes_atomic_store_fence_mutant", k99);
+
+    // MUT-100 (#8): Mutant skipping prover bounds/immut/UAF check on MirInst::Atomic
+    let k100 = {
+        let bad_oob = "module mut100a; @verify(strict) fn f(s: MutSlice<u64>) -> u64 effect(pure) requires(s.len >= 2) { return atomic::load_u64(s, 2u64); }";
+        let bad_immut = "module mut100b; fn f(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 1) { return atomic::cas_u32(s, 0u64, 0u32, 1u32); }";
+        let e1 = compile_to_mir(bad_oob).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        let e2 = compile_to_mir(bad_immut).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if matches!(e1, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"))
+            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_IMMUT_SLICE"))
+        {
+            Some("v0.13 #8 prover rejects atomic OOB and atomic CAS on immutable Slice".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-100", "v013_atomic_prover", "v013_issue8_atomic_bounds_and_immut_mutant", k100);
+
+    // MUT-101 (#8): Mutant allowing os::futex_wait or os::thread_spawn_raw inside effect(pure)
+    let k101 = {
+        let bad_fw = "module mut101a; fn f(s: Slice<u32>) -> i64 effect(pure) requires(s.len >= 1) { return os::futex_wait(s, 0u64, 0u32, 1u64); }";
+        let bad_tc = "module mut101b; fn f(st: MutSlice<u8>, tid: MutSlice<u32>) -> i64 effect(pure) { return os::thread_spawn_raw(st, tid); }";
+        let e1 = compile_to_mir(bad_fw).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        let e2 = compile_to_mir(bad_tc).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if matches!(e1, Err(ref es) if es.iter().any(|d| d.code == "E_EFFECT_VIOLATION"))
+            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_EFFECT_VIOLATION"))
+        {
+            Some("v0.13 #8 prover enforces effect(io) on os::futex_wait and os::thread_spawn_raw".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-101", "v013_thread_effect", "v013_issue8_futex_clone_pure_effect_mutant", k101);
+
+    // MUT-102 (sync): Mutant regressing stdlib/sync.rsn SpinLock/Barrier/Latch/SPSC
+    let k102 = {
+        let p = repo_root.join("stdlib/sync.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                let ok = prove_module(&mut m).map(|s| s.unproven_ops == 0).unwrap_or(false);
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if ok && eval_fn(&m, "test_sync_atomics_spinlock_barrier_latch_and_spsc", &[], &mut h) == Ok(Val::Int(0)) {
+                    Some("v0.13 stdlib::sync proves 0 unproven ops & passes full sync/SPSC suite".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-102", "v013_sync", "v013_stdlib_sync_regression_mutant", k102);
+
+    // MUT-103 (parallel): Mutant breaking disjoint BLIS tiling parity in stdlib/parallel.rsn
+    let k103 = {
+        let p = repo_root.join("stdlib/parallel.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                let ok = prove_module(&mut m).map(|s| s.unproven_ops == 0).unwrap_or(false);
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if ok && eval_fn(&m, "test_parallel_disjoint_tiling_and_mt_gemm", &[], &mut h) == Ok(Val::Int(0)) {
+                    Some("v0.13 stdlib::parallel proves 0 unproven ops & passes disjoint BLIS dgemm_mt parity".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-103", "v013_parallel", "v013_stdlib_parallel_dgemm_mt_mutant", k103);
+
+    // MUT-104 (blas_ai): Mutant breaking f16/bf16/i8/batched GEMM in stdlib/blas_ai.rsn
+    let k104 = {
+        let p = repo_root.join("stdlib/blas_ai.rsn");
+        let sd = repo_root.join("stdlib");
+        match raisin_core::compile_file_to_mir_with_stdlib(&p, Some(&sd)) {
+            Ok((mut m, _)) => {
+                let ok = prove_module(&mut m).map(|s| s.unproven_ops == 0).unwrap_or(false);
+                optimize_module(&mut m, OptLevel::O3);
+                let mut h = EvalHeap::default();
+                if ok && eval_fn(&m, "test_blas_ai_f16_bf16_i8_and_batched_gemm", &[], &mut h) == Ok(Val::Int(0)) {
+                    Some("v0.13 stdlib::blas_ai proves 0 unproven ops & passes f16/bf16/i8/batched GEMM suite".into())
+                } else { None }
+            }
+            Err(_) => None,
+        }
+    };
+    push(&mut results, "MUT-104", "v013_blas_ai", "v013_stdlib_blas_ai_f16_bf16_i8_mutant", k104);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1750,6 +1847,17 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "hermitian_self_product_imag_zero",
         "quake3_magic_f32_one_in_normal_range",
         "blocked_trsm_panel_progress",
+        "parallel_tile_full_coverage",
+        "parallel_tile_disjoint_workers",
+        "parallel_blis_c_tile_data_race_free",
+        "barrier_advances_only_on_last_arrival",
+        "bf16_widen_roundtrip_bits",
+        "f16_normal_exponent_rebias_valid",
+        "i8_mul_product_bound",
+        "i8_i32_gemm_accum_no_overflow",
+        "buggy_i8_i32_gemm_k131072_overflows_i32_max",
+        "batched_gemm_strided_disjoint",
+        "thread_stack_top_align16",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

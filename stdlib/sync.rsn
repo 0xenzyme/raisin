@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::sync;
+
+// ============================================================================
+// Raisin v0.13 (#8) — Zero-Alloc Freestanding Concurrency Primitives (`stdlib::sync`)
+// Built directly on x86-64 TSO hardware atomics (`atomic::*`) & Linux `SYS_futex`:
+//   - SpinLock (`spin_init`, `spin_try_lock`, `spin_lock`, `spin_unlock`)
+//   - 3-State Futex Mutex (`mutex_init`, `mutex_lock`, `mutex_unlock`)
+//   - Generation Barrier (`barrier_init`, `barrier_arrive_and_wait`)
+//   - Count-Down Latch (`latch_init`, `latch_count_down`, `latch_wait`)
+//   - Lock-Free Power-of-2 SPSC Ring Buffer (`spsc_init`, `spsc_push`, `spsc_pop`, `spsc_len`)
+// ============================================================================
+
+@verify(strict)
+fn spin_init(state: inout MutSlice<u32>, slot: u64) -> void effect(pure)
+    requires(slot < state.len)
+{
+    atomic::store_u32(state, slot, 0u32);
+}
+
+@verify(strict)
+fn spin_try_lock(state: inout MutSlice<u32>, slot: u64) -> bool effect(pure)
+    requires(slot < state.len)
+{
+    return atomic::cas_u32(state, slot, 0u32, 1u32) == 0u32;
+}
+
+@verify(strict)
+fn spin_lock(state: inout MutSlice<u32>, slot: u64) -> void effect(pure)
+    requires(slot < state.len)
+{
+    while atomic::cas_u32(state, slot, 0u32, 1u32) != 0u32 {
+        while atomic::load_u32(state, slot) != 0u32 {
+            atomic::fence();
+        }
+    }
+}
+
+@verify(strict)
+fn spin_unlock(state: inout MutSlice<u32>, slot: u64) -> void effect(pure)
+    requires(slot < state.len)
+{
+    atomic::store_u32(state, slot, 0u32);
+}
+
+// 3-State Drepper Futex Mutex: 0 = unlocked, 1 = locked uncontended, 2 = locked contended
+@verify(strict)
+fn mutex_init(state: inout MutSlice<u32>, slot: u64) -> void effect(pure)
+    requires(slot < state.len)
+{
+    atomic::store_u32(state, slot, 0u32);
+}
+
+@verify(strict)
+fn mutex_lock(state: inout MutSlice<u32>, slot: u64) -> void effect(io)
+    requires(slot < state.len)
+{
+    let prev: u32 = atomic::cas_u32(state, slot, 0u32, 1u32);
+    if prev == 0u32 { return; }
+    let mut c: u32 = prev;
+    while c != 0u32 {
+        if c == 2u32 || atomic::cas_u32(state, slot, 1u32, 2u32) != 0u32 {
+            let _w: i64 = os::futex_wait(state, slot, 2u32, 0u64);
+        }
+        c = atomic::cas_u32(state, slot, 0u32, 2u32);
+    }
+}
+
+@verify(strict)
+fn mutex_unlock(state: inout MutSlice<u32>, slot: u64) -> void effect(io)
+    requires(slot < state.len)
+{
+    let prev: u32 = atomic::cas_u32(state, slot, 1u32, 0u32);
+    if prev != 1u32 {
+        atomic::store_u32(state, slot, 0u32);
+        let _w: i64 = os::futex_wake(state, slot, 1u32);
+    }
+}
+
+// Sense-free Generation Barrier stored in 3 consecutive `u32` slots:
+//   [base + 0] = total_parties, [base + 1] = arrived_count, [base + 2] = generation
+@verify(strict)
+fn barrier_init(slots: inout MutSlice<u32>, base: u64, parties: u32) -> void effect(pure)
+    requires(base < slots.len)
+{
+    let b1: u64 = base +% 1u64;
+    let b2: u64 = base +% 2u64;
+    if b1 < slots.len && b2 < slots.len {
+        atomic::store_u32(slots, base, parties);
+        atomic::store_u32(slots, b1, 0u32);
+        atomic::store_u32(slots, b2, 0u32);
+    }
+}
+
+@verify(strict)
+fn barrier_arrive_and_wait(slots: inout MutSlice<u32>, base: u64) -> u32 effect(io)
+    requires(base < slots.len)
+{
+    let b1: u64 = base +% 1u64;
+    let b2: u64 = base +% 2u64;
+    if b1 >= slots.len || b2 >= slots.len { return 0u32; }
+    let parties: u32 = atomic::load_u32(slots, base);
+    if parties <= 1u32 {
+        return atomic::fetch_add_u32(slots, b2, 1u32) +% 1u32;
+    }
+    let gen: u32 = atomic::load_u32(slots, b2);
+    let arrived: u32 = atomic::fetch_add_u32(slots, b1, 1u32) +% 1u32;
+    if arrived == parties {
+        atomic::store_u32(slots, b1, 0u32);
+        let next_gen: u32 = gen +% 1u32;
+        atomic::store_u32(slots, b2, next_gen);
+        let _w: i64 = os::futex_wake(slots, b2, parties);
+        return next_gen;
+    }
+    while atomic::load_u32(slots, b2) == gen {
+        let _w: i64 = os::futex_wait(slots, b2, gen, 10u64);
+    }
+    return atomic::load_u32(slots, b2);
+}
+
+// Count-Down Latch stored in 1 `u32` slot
+@verify(strict)
+fn latch_init(slot_buf: inout MutSlice<u32>, slot: u64, count: u32) -> void effect(pure)
+    requires(slot < slot_buf.len)
+{
+    atomic::store_u32(slot_buf, slot, count);
+}
+
+@verify(strict)
+fn latch_count_down(slot_buf: inout MutSlice<u32>, slot: u64) -> u32 effect(io)
+    requires(slot < slot_buf.len)
+{
+    let prev: u32 = atomic::fetch_add_u32(slot_buf, slot, 0xFFFFFFFFu32);
+    if prev == 1u32 {
+        let _w: i64 = os::futex_wake(slot_buf, slot, 0x7FFFFFFFu32);
+    }
+    if prev > 0u32 { return prev -% 1u32; }
+    return 0u32;
+}
+
+@verify(strict)
+fn latch_wait(slot_buf: Slice<u32>, slot: u64) -> void effect(io)
+    requires(slot < slot_buf.len)
+{
+    let mut cur: u32 = atomic::load_u32(slot_buf, slot);
+    while cur != 0u32 {
+        let _w: i64 = os::futex_wait(slot_buf, slot, cur, 10u64);
+        cur = atomic::load_u32(slot_buf, slot);
+    }
+}
+
+// Lock-Free Power-of-2 SPSC Ring Buffer:
+//   meta[0] = head (consumer index), meta[1] = tail (producer index), cap = power of 2
+@verify(strict)
+fn spsc_init(meta: inout MutSlice<u64>) -> void effect(pure)
+    requires(meta.len >= 2u64)
+{
+    atomic::store_u64(meta, 0u64, 0u64);
+    atomic::store_u64(meta, 1u64, 0u64);
+}
+
+@verify(strict)
+fn spsc_len(meta: Slice<u64>) -> u64 effect(pure)
+    requires(meta.len >= 2u64)
+{
+    let head: u64 = atomic::load_u64(meta, 0u64);
+    let tail: u64 = atomic::load_u64(meta, 1u64);
+    return tail -% head;
+}
+
+@verify(strict)
+fn spsc_push(meta: inout MutSlice<u64>, ring: inout MutSlice<u64>, mask: u64, val: u64) -> bool effect(pure)
+    requires(meta.len >= 2u64 && mask < ring.len)
+{
+    let cap: u64 = mask +% 1u64;
+    let tail: u64 = atomic::load_u64(meta, 1u64);
+    let head: u64 = atomic::load_u64(meta, 0u64);
+    if (tail -% head) >= cap { return false; }
+    let idx: u64 = tail & mask;
+    if idx < ring.len {
+        ring[idx] = val;
+        atomic::store_u64(meta, 1u64, tail +% 1u64);
+        return true;
+    }
+    return false;
+}
+
+@verify(strict)
+fn spsc_pop(meta: inout MutSlice<u64>, ring: Slice<u64>, mask: u64, out_val: inout u64) -> bool effect(pure)
+    requires(meta.len >= 2u64 && mask < ring.len)
+{
+    let head: u64 = atomic::load_u64(meta, 0u64);
+    let tail: u64 = atomic::load_u64(meta, 1u64);
+    if head == tail { return false; }
+    let idx: u64 = head & mask;
+    if idx < ring.len {
+        out_val = ring[idx];
+        atomic::store_u64(meta, 0u64, head +% 1u64);
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_sync_atomics_spinlock_barrier_latch_and_spsc() -> u64 effect(io) {
+    arena a(8192u64) {
+        let mut st: MutSlice<u32> = a.alloc_slice::<u32>(8u64);
+        spin_init(st, 0u64);
+        if !spin_try_lock(st, 0u64) { return 1u64; }
+        if spin_try_lock(st, 0u64) { return 2u64; }
+        spin_unlock(st, 0u64);
+        spin_lock(st, 0u64);
+        spin_unlock(st, 0u64);
+
+        mutex_init(st, 1u64);
+        mutex_lock(st, 1u64);
+        mutex_unlock(st, 1u64);
+
+        barrier_init(st, 2u64, 1u32);
+        let g1: u32 = barrier_arrive_and_wait(st, 2u64);
+        let g2: u32 = barrier_arrive_and_wait(st, 2u64);
+        if g1 != 1u32 || g2 != 2u32 { return 3u64; }
+
+        latch_init(st, 6u64, 2u32);
+        let rem1: u32 = latch_count_down(st, 6u64);
+        let rem2: u32 = latch_count_down(st, 6u64);
+        if rem1 != 1u32 || rem2 != 0u32 { return 4u64; }
+        latch_wait(st, 6u64);
+
+        let mut meta: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut ring: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        spsc_init(meta);
+        for k in 0..8u64 {
+            if !spsc_push(meta, ring, 7u64, (k +% 1u64) *% 10u64) { return 5u64; }
+        }
+        // Full ring rejects 9th push cleanly
+        if spsc_push(meta, ring, 7u64, 999u64) { return 6u64; }
+        if spsc_len(meta) != 8u64 { return 7u64; }
+        let mut sum: u64 = 0u64;
+        for _ in 0..8u64 {
+            let mut v: u64 = 0u64;
+            if !spsc_pop(meta, ring, 7u64, v) { return 8u64; }
+            sum = sum +% v;
+        }
+        if sum != 360u64 || spsc_len(meta) != 0u64 { return 9u64; }
+    }
+    return 0u64;
+}

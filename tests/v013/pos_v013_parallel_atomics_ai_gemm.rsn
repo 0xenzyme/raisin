@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v013::pos_v013_parallel_atomics_ai_gemm;
+
+import stdlib::math;
+import stdlib::sync;
+import stdlib::parallel;
+import stdlib::blas_ai;
+
+@test
+fn test_v013_end_to_end_atomics_parallel_and_ai_gemm() -> u64 effect(io) {
+    arena ar(131072u64) {
+        // 1. #8 Native atomics
+        let mut c64: MutSlice<u64> = ar.alloc_slice::<u64>(2u64);
+        atomic::store_u64(c64, 0u64, 100u64);
+        let o1: u64 = atomic::fetch_add_u64(c64, 0u64, 25u64);
+        let o2: u64 = atomic::cas_u64(c64, 0u64, 125u64, 200u64);
+        atomic::fence();
+        if o1 != 100u64 || o2 != 125u64 || atomic::load_u64(c64, 0u64) != 200u64 { return 1u64; }
+
+        // 2. #8 Futex & thread_spawn_raw validation
+        let mut tid: MutSlice<u32> = ar.alloc_slice::<u32>(2u64);
+        let mut stack: MutSlice<u8> = ar.alloc_slice::<u8>(8192u64);
+        atomic::store_u32(tid, 0u64, 7u32);
+        let fw: i64 = os::futex_wait(tid, 0u64, 99u32, 1u64); // value mismatch => EAGAIN (-11)
+        if fw != -11i64 { return 2u64; }
+        let fk: i64 = os::futex_wake(tid, 0u64, 1u32);
+        if fk < 0i64 { return 3u64; }
+        let spawned: i64 = os::thread_spawn_raw(stack, tid);
+        if spawned < 0i64 { return 4u64; }
+
+        // 3. Parallel BLIS sgemm_mt
+        let mut a: MutSlice<f32> = ar.alloc_slice::<f32>(256u64);
+        let mut b: MutSlice<f32> = ar.alloc_slice::<f32>(256u64);
+        let mut c: MutSlice<f32> = ar.alloc_slice::<f32>(256u64);
+        for i in 0..256u64 { a[i] = 1.0f32; b[i] = 2.0f32; c[i] = 0.0f32; }
+        parallel::sgemm_mt(false, false, 16u64, 16u64, 16u64, 1.0f32, a, 16u64, b, 16u64, 0.0f32, c, 16u64, 4u64);
+        if math::abs_f32(c[0u64] - 32.0f32) > 1.0e-4f32 || math::abs_f32(c[255u64] - 32.0f32) > 1.0e-4f32 { return 5u64; }
+
+        // 4. Low-precision f16/bf16/i8 smoke
+        let f16_bits: u32 = blas_ai::f32_to_f16(3.25f32);
+        if math::abs_f32(blas_ai::f16_to_f32(f16_bits) - 3.25f32) > 1.0e-4f32 { return 6u64; }
+    }
+    return 0u64;
+}

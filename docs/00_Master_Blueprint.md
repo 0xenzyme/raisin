@@ -153,3 +153,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 880
   - estimate_basis: wave13_v012_blas_complete.json receipt (~220 LOC) + verified unified GRAND_TABLE_V012.md (~160 LOC) + README.md & docs/GUIDE.md v0.12 updates (~360 LOC) + M-014.sh chaining PLT-014/X86-014/VER-014/M-013 (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-015] Wave-14 `v0.13` Multi-Core Parallel BLAS (`#8` Native Atomics + Freestanding Linux `SYS_clone`/`SYS_futex` Threads + `stdlib::sync`/`stdlib::parallel`) & Low-Precision AI-GEMM (`f16`/`bf16`/`i8` + `gemm_batched`) (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.13 Stack (`plt#PLT-015` + `x86#X86-015` + `ver#VER-015`), Deliver `#8` Atomics (`lock xadd`/`lock cmpxchg`/`mfence`) & Freestanding Linux Threads (`SYS_clone`/`SYS_futex`/`SYS_exit`), Arena-Isolated `stdlib::sync`/`stdlib::parallel` + Multi-Core Parallel BLIS Tiling + Low-Precision `stdlib::blas_ai` (`f16`/`bf16`/`i8` GEMM + `gemm_batched`/`gemm_ex`), Run Out-of-Tree NumPy `f16`/`bf16`/`i8`/Batched Parity (`0` Failures), Record `verify/waves/wave14_v013_parallel_ai_gemm.json`, Render & Lint Unified Per-Column Medal `verify/GRAND_TABLE_V013.md` & `README.md`, and Certify Full `b3ehive` Stack
+  - layer: L35
+  - depends_on: [M-014, x86#X86-015, ver#VER-015]
+  - owned_paths: verify/waves/wave14_v013_parallel_ai_gemm.json, verify/GRAND_TABLE_V013.md, README.md, verify/gates/M-015.sh
+  - oracle: verify/gates/M-015.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 720
+  - estimate_basis: wave14_v013_parallel_ai_gemm.json (~180 LOC) + GRAND_TABLE_V013.md (~140 LOC) + README.md update (~260 LOC) + M-015.sh (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

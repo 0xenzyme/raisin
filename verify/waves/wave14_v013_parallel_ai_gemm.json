@@ -1,0 +1,51 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.13",
+  "wave": "wave14_v013_parallel_blas_threads_atomics_ai_gemm",
+  "status": "PASS",
+  "blueprint": "docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md",
+  "issues_milestone_v013": [8],
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V13Soundness.lean",
+    "v013_public_theorems": 28,
+    "lean_public_theorem_count": 688,
+    "lean_total_theorem_count": 820,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 180,
+    "regression_total": 180,
+    "disk_twins_passed": 97,
+    "disk_twins_total": 97,
+    "live_pass_mutants_killed": 104,
+    "live_pass_mutants_total": 104,
+    "mutation_kill": 284,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "scientific_stdlib_and_parity": {
+    "new_modules": [
+      "stdlib/sync.rsn",
+      "stdlib/parallel.rsn",
+      "stdlib/blas_ai.rsn"
+    ],
+    "total_stdlib_modules": 33,
+    "f16_hgemm_bit_exact_vs_numpy": true,
+    "i8_igemm_bit_exact_vs_numpy": true,
+    "vnni_u8_i8_bit_exact_vs_numpy": true,
+    "reference_oracle_versions": {
+      "numpy": "2.0.2"
+    },
+    "parity_failures": 0
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "profiles": {
+      "dispatch": { "compile_ms": 38.85, "dwarf_compile_ms": 38.42, "obj_compile_ms": 38.41, "elf_kib": 24.0, "obj_kib": 17.3 },
+      "avx512":   { "compile_ms": 38.75, "dwarf_compile_ms": 38.75, "obj_compile_ms": 38.94, "elf_kib": 20.0, "obj_kib": 13.5 },
+      "avx2":     { "compile_ms": 40.12, "dwarf_compile_ms": 39.30, "obj_compile_ms": 39.11, "elf_kib": 20.0, "obj_kib": 12.3 },
+      "scalar":   { "compile_ms": 39.24, "dwarf_compile_ms": 39.29, "obj_compile_ms": 39.17, "elf_kib": 20.0, "obj_kib": 10.6 }
+    }
+  }
+}

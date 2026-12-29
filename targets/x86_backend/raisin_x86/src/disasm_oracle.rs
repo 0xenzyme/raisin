@@ -1586,4 +1586,73 @@ fn main() -> i32 effect(pure) {
         let dis = disassemble_and_check_clean(&obj, "v012_rodata").join("\n");
         assert!(dis.contains("vmovaps") || dis.contains("vmovups"), "#39 AVX-512 load from .rodata missing:\n{}", dis);
     }
+
+    #[test]
+    fn oracle_verifies_v013_atomics_threads_f16c_vnni_bf16() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        // 1. Decode new Wave-14 v0.13 atomics + F16C + AVX512_VNNI + AVX512_BF16 encoders
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+        a.mfence(); expected.push(("mfence", ""));
+        a.pause(); expected.push(("pause", ""));
+        a.lock_xadd_m32(Reg::R8, 0, Reg::Rax); expected.push(("lock xadd", "eax"));
+        a.lock_xadd_m64(Reg::R8, 8, Reg::Rax); expected.push(("lock xadd", "rax"));
+        a.lock_cmpxchg_m32(Reg::R8, 0, Reg::Rcx); expected.push(("lock cmpxchg", "ecx"));
+        a.lock_cmpxchg_m64(Reg::R8, 16, Reg::Rcx); expected.push(("lock cmpxchg", "rcx"));
+        a.vcvtph2ps_ymm_xmm(4, 5); expected.push(("vcvtph2ps", "ymm4"));
+        a.vcvtps2ph_xmm_ymm(6, 7, 0); expected.push(("vcvtps2ph", "ymm7"));
+        a.vpdpbusd_zmm(16, 17, 18); expected.push(("vpdpbusd", "zmm18"));
+        a.vdpbf16ps_zmm(20, 21, 22); expected.push(("vdpbf16ps", "zmm22"));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+        a.finalize().unwrap();
+        let obj_ops = wrap_asm_as_obj(a, "oracle_v013_ops");
+        let insns = disassemble_and_check_clean(&obj_ops, "v013_ops");
+        let joined_ops = insns.join("\n");
+        for tok in ["mfence", "pause", "lock", "xadd", "cmpxchg", "vcvtph2ps", "vcvtps2ph", "vpdpbusd", "vdpbf16ps", "vzeroupper", "ret"] {
+            assert!(joined_ops.contains(tok), "v0.13 disasm missing `{}`:\n{}", tok, joined_ops);
+        }
+        let lock_cnt = insns.iter().filter(|l| l.contains("lock")).count();
+        assert_eq!(lock_cnt, 4, "expected 4 lock prefixes (2 xadd + 2 cmpxchg), got {}:\n{}", lock_cnt, joined_ops);
+
+        // 2. Full module lowering of atomic::* + os::futex_* + os::thread_spawn_raw/exit + extended CPUID
+        let src = r#"
+module m_v013_sync;
+fn main() -> i32 effect(io) {
+    let caps: u64 = cpu::runtime_caps();
+    arena ws(16384u64) {
+        let mut st: MutSlice<u8> = ws.alloc_slice::<u8>(8192u64);
+        let mut tid: MutSlice<u32> = ws.alloc_slice::<u32>(4u64);
+        let mut ctr: MutSlice<u64> = ws.alloc_slice::<u64>(4u64);
+        atomic::store_u64(ctr, 0u64, 10u64);
+        let old: u64 = atomic::fetch_add_u64(ctr, 0u64, 5u64);
+        let prev: u64 = atomic::cas_u64(ctr, 0u64, 15u64, 42u64);
+        let v: u64 = atomic::load_u64(ctr, 0u64);
+        atomic::fence();
+        let _fw: i64 = os::futex_wait(tid, 0u64, 1u32, 10u64);
+        let _fk: i64 = os::futex_wake(tid, 0u64, 1u32);
+        let t: i64 = os::thread_spawn_raw(st, tid);
+        if t == 0i64 { os::thread_exit(0i32); }
+        if old == 10u64 && prev == 15u64 && v == 42u64 && (caps & 1u64) <= 1u64 { return 0i32; }
+    }
+    return 1i32;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        let ps = prove_module(&mut mir).unwrap();
+        assert_eq!(ps.unproven_ops, 0, "#8 atomic+thread module must prove 0 unproven ops");
+        optimize_module(&mut mir, OptLevel::O3);
+        let cm = compile_module_x86_with_features(&mir, CpuFeatures::dispatch(), OptLevel::O3).unwrap();
+        let exec = emit_elf64_exec(&cm).unwrap();
+        assert_eq!(&exec[0..4], b"\x7fELF");
+        let obj = emit_elf64_obj(&cm);
+        let dis = disassemble_and_check_clean(&obj, "v013_sync").join("\n");
+        assert!(dis.contains("lock") && dis.contains("xadd"), "missing lock xadd:\n{}", dis);
+        assert!(dis.contains("cmpxchg"), "missing lock cmpxchg:\n{}", dis);
+        assert!(dis.contains("mfence"), "missing mfence:\n{}", dis);
+        assert!(dis.contains("syscall"), "missing SYS_clone/SYS_futex/SYS_exit:\n{}", dis);
+        assert!(dis.contains("cpuid"), "missing extended CPUID:\n{}", dis);
+    }
 }

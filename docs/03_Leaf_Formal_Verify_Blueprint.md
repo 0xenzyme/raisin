@@ -144,3 +144,14 @@ budget_enforcement: empirical
   - est_loc: 960
   - estimate_basis: formal/Specs/V12Soundness.lean & lakefile.toml (~420 LOC) + raisin_verify v0.12 regression twins (>=172) & live pass mutants (>=98) (~400 LOC) + VER-014.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-015] Lean 4.29 `v0.13` Parallel BLIS Tile Disjointness, Atomic Barrier Phase Separation, `f16`/`bf16` Conversion & INT8×INT8 Accumulator Overflow-Freedom Proofs (`formal/Specs/V13Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V13Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) Disjoint Worker Tile Ownership `C[ic..ic+mc, jc..jc+nc]` Proving Data-Race Freedom Across `P` Threads; (2) `packB` Read-Only Barrier Phase Separation & Futex Counter Monotonicity; (3) IEEE-754 `bf16` Truncation/Rounding & `f16` Exponent Bias Conversion Bounds; (4) `i8 * i8 -> i32` Accumulator Overflow-Freedom for `K <= 131072` vs `K = 131073` Counterexample; (5) Batched GEMM Offset Disjointness & SPSC Ring-Buffer Wraparound Safety; Extend `raisin-verify` Regressions (`>= 180`), Disk Twins (`>= 97`), Live Pass Mutants (`>= 104`, `0` Survivors, `100.00/100`) + `VER-015.sh`
+  - layer: L34
+  - depends_on: [VER-014, plt#PLT-015]
+  - owned_paths: formal/Specs/V13Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-015.sh
+  - oracle: verify/gates/VER-015.sh
+  - tier: T3
+  - budget: loc<2000
+  - est_loc: 920
+  - estimate_basis: formal/Specs/V13Soundness.lean & lakefile.toml (~400 LOC) + raisin_verify M173..M180 & MUT-99..MUT-104 (~380 LOC) + VER-015.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

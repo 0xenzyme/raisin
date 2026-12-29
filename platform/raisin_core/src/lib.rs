@@ -18,7 +18,7 @@ pub use ast::{
 pub use diag::{default_fix_hint, render_diagnostics, Diagnostic, SourceFile, SourceMap, Span};
 pub use lexer::{decode_byte_char, decode_str_bytes, lex, lex_with_file, Token, TokenKind};
 pub use mir::{
-    is_value_inout_ty, lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr,
+    is_value_inout_ty, lower_module, AlignProof, AliasClass, AtomicOp, BlockId, BoundsProof, ContractExpr,
     MirBlock, MirBvExpr, MirEnumLayout, MirFn, MirInst, MirModule, MirParam, MirStructLayout,
     MirTerm, MirTheorem, MirTheoremKind, MirType, MirVariantLayout, OsOp, PrimType, Provenance,
     RegionId, SimdOp, SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,

@@ -1320,6 +1320,9 @@ impl X86Asm {
         let lbl_no_avx2 = self.new_label();
         let lbl_no_avx512 = self.new_label();
         let lbl_no_vpclmul = self.new_label();
+        let lbl_no_f16c = self.new_label();
+        let lbl_no_vnni = self.new_label();
+        let lbl_no_bf16 = self.new_label();
 
         self.push(Reg::Rbx);
         self.push(Reg::R8);
@@ -1348,6 +1351,12 @@ impl X86Asm {
         self.jcc(Cond::E, lbl_no_crc);
         self.alu_ri_w(1, Reg::R8, 32, true);       // or r8, 32
         self.bind_label(lbl_no_crc);
+        // ECX[29]: F16C (hardware f16<->f32 conversions, bit 6 = 64)
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 29, false);
+        self.jcc(Cond::E, lbl_no_f16c);
+        self.alu_ri_w(1, Reg::R8, 64, true);       // or r8, 64 (F16C)
+        self.bind_label(lbl_no_f16c);
         // Check OSXSAVE (27) + AVX (28) + FMA (12) = 0x1800_1000 before executing XGETBV!
         self.mov_rr32(Reg::Rdx, Reg::Rcx);
         self.alu_ri_w(4, Reg::Rdx, 0x1800_1000u32 as i32, false);
@@ -1406,6 +1415,25 @@ impl X86Asm {
         self.jcc(Cond::E, lbl_no_vpclmul);
         self.alu_ri_w(1, Reg::R8, 16, true);       // or r8, 16 (VPCLMUL)
         self.bind_label(lbl_no_vpclmul);
+        // AVX512_VNNI: Leaf 7 subleaf 0 ECX[11] (bit 7 = 128)
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 11, false);
+        self.jcc(Cond::E, lbl_no_vnni);
+        self.alu_ri_w(1, Reg::R8, 128, true);      // or r8, 128 (AVX512_VNNI)
+        self.bind_label(lbl_no_vnni);
+        // AVX512_BF16: Leaf 7 subleaf 1 EAX[5] (bit 8 = 256, only if EAX(subleaf 0) >= 1)
+        self.mov_ri64(Reg::Rax, 7);
+        self.xor_rr32(Reg::Rcx, Reg::Rcx);
+        self.cpuid();
+        self.cmp_ri32_w(Reg::Rax, 1, false);
+        self.jcc(Cond::B, lbl_no_bf16);
+        self.mov_ri64(Reg::Rax, 7);
+        self.mov_ri64(Reg::Rcx, 1);
+        self.cpuid();
+        self.alu_ri_w(4, Reg::Rax, 1 << 5, false);
+        self.jcc(Cond::E, lbl_no_bf16);
+        self.alu_ri_w(1, Reg::R8, 256, true);      // or r8, 256 (AVX512_BF16)
+        self.bind_label(lbl_no_bf16);
         self.bind_label(lbl_no_avx512);
 
         self.bind_label(lbl_done);
@@ -2645,5 +2673,72 @@ impl X86Asm {
         self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
         self.vunpckhpd_xmm(tmp_xmm, dst_xmm, dst_xmm);
         self.vmaxpd_xmm(dst_xmm, dst_xmm, tmp_xmm);
+    }
+
+    // =========================================================================
+    // Wave-14 (v0.13 #8): Hardware Atomics (`mfence`, `pause`, `lock xadd`, `lock cmpxchg`)
+    // & Low-Precision AI-GEMM (`F16C`, `AVX512_VNNI`, `AVX512_BF16`) Encoders
+    // =========================================================================
+
+    /// Full memory barrier `mfence` (`0F AE F0`)
+    pub fn mfence(&mut self) {
+        self.emit(0x0F); self.emit(0xAE); self.emit(0xF0);
+    }
+    /// Spin-wait hint `pause` (`F3 90`)
+    pub fn pause(&mut self) {
+        self.emit(0xF3); self.emit(0x90);
+    }
+    /// Atomic fetch-add `lock xadd dword ptr [base + disp], reg32` (`F0 [REX] 0F C1 /r`)
+    pub fn lock_xadd_m32(&mut self, base: Reg, disp: i32, reg: Reg) {
+        self.emit(0xF0);
+        self.rex(false, reg.hi(), 0, base.hi());
+        self.emit(0x0F); self.emit(0xC1);
+        self.emit_mem_disp(reg.lo(), base, disp);
+    }
+    /// Atomic fetch-add `lock xadd qword ptr [base + disp], reg64` (`F0 REX.W 0F C1 /r`)
+    pub fn lock_xadd_m64(&mut self, base: Reg, disp: i32, reg: Reg) {
+        self.emit(0xF0);
+        self.rex(true, reg.hi(), 0, base.hi());
+        self.emit(0x0F); self.emit(0xC1);
+        self.emit_mem_disp(reg.lo(), base, disp);
+    }
+    /// Atomic CAS `lock cmpxchg dword ptr [base + disp], desired32` (expected in EAX, old returned in EAX)
+    pub fn lock_cmpxchg_m32(&mut self, base: Reg, disp: i32, desired: Reg) {
+        self.emit(0xF0);
+        self.rex(false, desired.hi(), 0, base.hi());
+        self.emit(0x0F); self.emit(0xB1);
+        self.emit_mem_disp(desired.lo(), base, disp);
+    }
+    /// Atomic CAS `lock cmpxchg qword ptr [base + disp], desired64` (expected in RAX, old returned in RAX)
+    pub fn lock_cmpxchg_m64(&mut self, base: Reg, disp: i32, desired: Reg) {
+        self.emit(0xF0);
+        self.rex(true, desired.hi(), 0, base.hi());
+        self.emit(0x0F); self.emit(0xB1);
+        self.emit_mem_disp(desired.lo(), base, disp);
+    }
+    /// F16C: `vcvtph2ps ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 13 /r`) — 8×f16 -> 8×f32
+    pub fn vcvtph2ps_ymm_xmm(&mut self, dst_ymm: u8, src_xmm: u8) {
+        self.vex3(2, 1, true, false, dst_ymm, 0, 0, src_xmm);
+        self.emit(0x13);
+        self.emit(0xC0 | ((dst_ymm & 7) << 3) | (src_xmm & 7));
+    }
+    /// F16C: `vcvtps2ph xmm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 1D /r ib`) — 8×f32 -> 8×f16
+    pub fn vcvtps2ph_xmm_ymm(&mut self, dst_xmm: u8, src_ymm: u8, imm8: u8) {
+        self.vex3(3, 1, true, false, src_ymm, 0, 0, dst_xmm);
+        self.emit(0x1D);
+        self.emit(0xC0 | ((src_ymm & 7) << 3) | (dst_xmm & 7));
+        self.emit(imm8);
+    }
+    /// AVX512_VNNI: `vpdpbusd zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F38.W0 50 /r`) — 16×(4×u8·i8 + i32)
+    pub fn vpdpbusd_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(2, 1, 2, false, dst, src1, src2, 0, false);
+        self.emit(0x50);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX512_BF16: `vdpbf16ps zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.F3.0F38.W0 52 /r`) — 16×(2×bf16·bf16 + f32)
+    pub fn vdpbf16ps_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(2, 2, 2, false, dst, src1, src2, 0, false);
+        self.emit(0x52);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
 }

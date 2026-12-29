@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v013::twins::v013_futex_pure_effect_ok;
+fn ok(s: Slice<u32>) -> i64 effect(io) requires(s.len >= 1) {
+    return os::futex_wait(s, 0u64, 0u32, 1u64);
+}

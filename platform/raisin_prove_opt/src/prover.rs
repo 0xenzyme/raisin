@@ -2005,7 +2005,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
                     MirInst::RodataSlice { dst, len_dst, .. } | MirInst::SubSlice { dst, len_dst, .. } => {
                         mark_def(*dst); mark_def(*len_dst);
                     }
-                    MirInst::Call { dst: Some(d), .. } | MirInst::OsCall { dst: Some(d), .. } => mark_def(*d),
+                    MirInst::Call { dst: Some(d), .. } | MirInst::OsCall { dst: Some(d), .. } | MirInst::Atomic { dst: Some(d), .. } => mark_def(*d),
                     _ => {}
                 }
             }
@@ -2187,7 +2187,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             | MirInst::Call { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaAllocSlice { .. }
             | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::ArenaDestroy { .. } | MirInst::LeaseEnter { .. }
             | MirInst::LeaseExit { .. } | MirInst::SliceLen { .. } | MirInst::DisjointCheck { .. }
-            | MirInst::RodataSlice { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. }
+            | MirInst::RodataSlice { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. } | MirInst::Atomic { .. }
             | MirInst::AggregateMake { .. } | MirInst::AggregateGet { .. } | MirInst::InoutWriteBack { .. }
             | MirInst::Binary { op: BinOp::Div | BinOp::Rem | BinOp::Add | BinOp::Sub | BinOp::Mul, .. }
         )));
@@ -3716,6 +3716,45 @@ fn prove_fn(
                         }
                     }
                 }
+                MirInst::Atomic { dst, op, buf, idx, bounds, span, .. } => {
+                    if let (Some(b), Some(i)) = (*buf, *idx) {
+                        if let Some(rn) = env.is_handle_reset(b, &regions) {
+                            errs.push(Diagnostic::err(
+                                "E_ARENA_USE_AFTER_RESET",
+                                format!("stale @{} handle passed to atomic op after arena.reset()", rn),
+                                *span,
+                            ));
+                        }
+                        if matches!(op, raisin_core::AtomicOp::StoreU32 | raisin_core::AtomicOp::StoreU64 | raisin_core::AtomicOp::FetchAddU32 | raisin_core::AtomicOp::FetchAddU64 | raisin_core::AtomicOp::CasU32 | raisin_core::AtomicOp::CasU64) {
+                            if matches!(f.vreg_types.get(b as usize), Some(MirType::Slice { .. })) {
+                                errs.push(Diagnostic::err("E_IMMUT_SLICE", "mutating atomic operation on immutable Slice", *span));
+                            }
+                        }
+                        let proven = env.proves_in_bounds_mode(i, b, 1, legacy_prover);
+                        if proven {
+                            *bounds = BoundsProof::StaticProven;
+                            summary.static_proven_ops += 1;
+                        } else if f.verify_mode == VerifyMode::Strict {
+                            summary.unproven_ops += 1;
+                            errs.push(Diagnostic::err(
+                                "E_BOUNDS_UNPROVEN",
+                                "atomic memory access index not statically proven in bounds [0, len) in @verify(strict)",
+                                *span,
+                            ));
+                        } else {
+                            *bounds = BoundsProof::RuntimeChecked;
+                            summary.runtime_checked_ops += 1;
+                        }
+                    }
+                    if let Some(d) = dst {
+                        env.kill_vreg_mode(*d, legacy_prover);
+                        if let Some(MirType::Prim(pt)) = f.vreg_types.get(*d as usize) {
+                            if let Some((lo, hi)) = prim_bounds(*pt) {
+                                env.insert_interval(*d, Interval { lo, hi });
+                            }
+                        }
+                    }
+                }
                 MirInst::AggregateMake { dst, fields, .. } => {
                     let mut merged_origins = RegionSet::default();
                     let field_list: Vec<VReg> = fields.clone();
@@ -4405,7 +4444,7 @@ fn transfer_block_readonly(
             MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {
                 apply_subslice_transfer(env, *dst, *len_dst, *base, *lo, *hi, *elem, legacy_prover);
             }
-            MirInst::OsCall { dst, .. } => {
+            MirInst::OsCall { dst, .. } | MirInst::Atomic { dst, .. } => {
                 if let Some(d) = dst {
                     env.kill_vreg_mode(*d, legacy_prover);
                     if let Some(MirType::Prim(pt)) = vreg_types.get(*d as usize) {

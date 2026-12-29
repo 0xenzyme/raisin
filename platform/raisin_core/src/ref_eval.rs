@@ -386,6 +386,69 @@ pub fn eval_fn_with_config(
                 MirInst::CpuCaps { dst } => {
                     regs[*dst as usize] = Val::Int(heap.os.cpu_caps);
                 }
+                MirInst::Atomic { dst, op, buf, idx, val, desired, .. } => {
+                    match op {
+                        AtomicOp::Fence => {}
+                        AtomicOp::LoadU32 | AtomicOp::LoadU64 => {
+                            let is_u64 = matches!(op, AtomicOp::LoadU64);
+                            let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                            let b = buf.ok_or("Atomic Load missing buf")?;
+                            let i = as_u64(&regs[idx.ok_or("Atomic Load missing idx")? as usize]) as usize;
+                            let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic Load on non-buf".into()); };
+                            heap.check_buf_live(id)?;
+                            if (i as u64) >= len { return Err(format!("OOB Atomic Load idx={} len={}", i, len)); }
+                            let bytes = heap.buf_col_slice(id, 0)?;
+                            let v = read_prim(bytes, i, pt)?;
+                            if let Some(d) = dst { regs[*d as usize] = v; }
+                        }
+                        AtomicOp::StoreU32 | AtomicOp::StoreU64 => {
+                            let is_u64 = matches!(op, AtomicOp::StoreU64);
+                            let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                            let b = buf.ok_or("Atomic Store missing buf")?;
+                            let i = as_u64(&regs[idx.ok_or("Atomic Store missing idx")? as usize]) as usize;
+                            let v = regs[val.ok_or("Atomic Store missing val")? as usize].clone();
+                            let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic Store on non-buf".into()); };
+                            heap.check_buf_live(id)?;
+                            if (i as u64) >= len { return Err(format!("OOB Atomic Store idx={} len={}", i, len)); }
+                            let bytes = heap.buf_col_slice_mut(id, 0)?;
+                            write_prim(bytes, i, pt, &v)?;
+                        }
+                        AtomicOp::FetchAddU32 | AtomicOp::FetchAddU64 => {
+                            let is_u64 = matches!(op, AtomicOp::FetchAddU64);
+                            let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                            let b = buf.ok_or("Atomic FetchAdd missing buf")?;
+                            let i = as_u64(&regs[idx.ok_or("Atomic FetchAdd missing idx")? as usize]) as usize;
+                            let delta = as_u64(&regs[val.ok_or("Atomic FetchAdd missing val")? as usize]);
+                            let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic FetchAdd on non-buf".into()); };
+                            heap.check_buf_live(id)?;
+                            if (i as u64) >= len { return Err(format!("OOB Atomic FetchAdd idx={} len={}", i, len)); }
+                            let bytes = heap.buf_col_slice_mut(id, 0)?;
+                            let old = as_u64(&read_prim(bytes, i, pt)?);
+                            let next = if is_u64 { old.wrapping_add(delta) } else { (old as u32).wrapping_add(delta as u32) as u64 };
+                            write_prim(bytes, i, pt, &Val::Int(next))?;
+                            if let Some(d) = dst { regs[*d as usize] = Val::Int(old); }
+                        }
+                        AtomicOp::CasU32 | AtomicOp::CasU64 => {
+                            let is_u64 = matches!(op, AtomicOp::CasU64);
+                            let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                            let b = buf.ok_or("Atomic Cas missing buf")?;
+                            let i = as_u64(&regs[idx.ok_or("Atomic Cas missing idx")? as usize]) as usize;
+                            let exp = as_u64(&regs[val.ok_or("Atomic Cas missing expected")? as usize]);
+                            let des = as_u64(&regs[desired.ok_or("Atomic Cas missing desired")? as usize]);
+                            let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic Cas on non-buf".into()); };
+                            heap.check_buf_live(id)?;
+                            if (i as u64) >= len { return Err(format!("OOB Atomic Cas idx={} len={}", i, len)); }
+                            let bytes = heap.buf_col_slice_mut(id, 0)?;
+                            let cur = as_u64(&read_prim(bytes, i, pt)?);
+                            let eq = if is_u64 { cur == exp } else { (cur as u32) == (exp as u32) };
+                            if eq {
+                                let nv = if is_u64 { des } else { (des as u32) as u64 };
+                                write_prim(bytes, i, pt, &Val::Int(nv))?;
+                            }
+                            if let Some(d) = dst { regs[*d as usize] = Val::Int(cur); }
+                        }
+                    }
+                }
                 MirInst::SliceLen { dst, slice } => {
                     if let Val::Buf { id, len, .. } = regs[*slice as usize] {
                         heap.check_buf_live(id)?;
@@ -2598,6 +2661,45 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
             } else {
                 Ok(Val::Int(0))
             }
+        }
+        OsOp::FutexWait => {
+            const EAGAIN: i64 = -11;
+            const EINVAL: i64 = -22;
+            let Val::Buf { id, len, .. } = regs[oargs[0] as usize] else { return Ok(Val::Int(EINVAL as u64)); };
+            heap.check_buf_live(id)?;
+            let idx = as_u64(&regs[oargs[1] as usize]);
+            if idx >= len { return Ok(Val::Int(EINVAL as u64)); }
+            let expected = as_u64(&regs[oargs[2] as usize]) as u32;
+            let bytes = heap.buf_col_slice(id, 0)?;
+            let cur = as_u64(&read_prim(bytes, idx as usize, PrimType::U32)?) as u32;
+            if cur != expected {
+                Ok(Val::Int(EAGAIN as u64))
+            } else {
+                Ok(Val::Int(0))
+            }
+        }
+        OsOp::FutexWake => {
+            const EINVAL: i64 = -22;
+            let Val::Buf { id, len, .. } = regs[oargs[0] as usize] else { return Ok(Val::Int(EINVAL as u64)); };
+            heap.check_buf_live(id)?;
+            let idx = as_u64(&regs[oargs[1] as usize]);
+            if idx >= len { return Ok(Val::Int(EINVAL as u64)); }
+            Ok(Val::Int(0))
+        }
+        OsOp::ThreadClone => {
+            const EINVAL: i64 = -22;
+            let Val::Buf { id: sid, len: slen, .. } = regs[oargs[0] as usize] else { return Ok(Val::Int(EINVAL as u64)); };
+            let Val::Buf { id: tid_id, len: tlen, .. } = regs[oargs[1] as usize] else { return Ok(Val::Int(EINVAL as u64)); };
+            heap.check_buf_live(sid)?;
+            heap.check_buf_live(tid_id)?;
+            if slen < 4096 || tlen < 1 { return Ok(Val::Int(EINVAL as u64)); }
+            // Deterministic virtual parent TID (child branch not forked in single-threaded RefEval)
+            let tid: i64 = 1000 + (heap.os.child_pids.len() as i64);
+            heap.os.child_pids.insert(tid, 0);
+            Ok(Val::Int(tid as u64))
+        }
+        OsOp::ThreadExit => {
+            Ok(Val::Int(0))
         }
     }
 }

@@ -157,7 +157,7 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::Poly1305Blocks { dst, .. }
         | MirInst::Crc32Slice { dst, .. }
         | MirInst::AeadChaCha20Poly1305 { dst, .. } => Some(*dst),
-        MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } => *dst,
+        MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } | MirInst::Atomic { dst, .. } => *dst,
         MirInst::Store { .. }
         | MirInst::SimdStore { .. }
         | MirInst::ByteStoreLe { .. }
@@ -310,6 +310,12 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             for &a in args {
                 f(a);
             }
+        }
+        MirInst::Atomic { buf, idx, val, desired, .. } => {
+            if let Some(b) = buf { f(*b); }
+            if let Some(i) = idx { f(*i); }
+            if let Some(v) = val { f(*v); }
+            if let Some(de) = desired { f(*de); }
         }
         MirInst::AggregateMake { fields, .. } => {
             for &fld in fields {
@@ -647,6 +653,7 @@ pub fn allocate_registers(
                     });
                 }
                 MirInst::OsCall { .. }
+                | MirInst::Atomic { .. }
                 | MirInst::ArenaInit { .. }
                 | MirInst::ArenaDestroy { .. }
                 | MirInst::Sha256Compress { .. }

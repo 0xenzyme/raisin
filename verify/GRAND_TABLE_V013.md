@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+# Raisin v0.13 Wave-14 — `#8` Native Atomics, Freestanding Linux Threads/Futex, Multi-Core BLIS Parallel Tiling & Low-Precision AI-GEMM (`f16`/`bf16`/`i8`/Batched) Grand Table
+
+Certified `b3ehive v3.3` Wave-14 (**Raisin v0.13**, [`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`](../docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md)): delivers `#8` hardware atomics (`atomic::load/store/fetch_add/cas` on `u32`/`u64` + `atomic::fence` lowering to x86-64 `lock xadd`/`lock cmpxchg`/`mfence` with static bounds, mutability, and arena UAF proofs), freestanding Linux threads & futex (`os::thread_spawn_raw`/`thread_exit`/`futex_wait`/`futex_wake`), `stdlib::sync` (SpinLock, 3-state FutexMutex, Generation Barrier, CountDown Latch, lock-free SPSC Ring), `stdlib::parallel` (disjoint worker BLIS row-tile partitioning + NUMA first-touch + `dgemm_mt`/`sgemm_mt`), `stdlib::blas_ai` (bit-exact IEEE-754 `f16` & `bf16` round-to-nearest-even, `hgemm`, `shgemm`, `sbgemm`, `igemm_i8_i32`, VNNI `igemm_u8_i8_i32`, `sgemm_batched`/`dgemm_batched`), plus `F16C`/`AVX512_VNNI`/`AVX512_BF16` encoders & extended 9-bit `CPUID` runtime dispatch.
+
+Mechanized in Lean 4.29 ([`V13Soundness.lean`](../formal/Specs/V13Soundness.lean): `28` new public theorems, **`688`** total public / `820` total Lean theorems, `0 sorry`, `0 warnings`, standard axioms only; **`180/180`** twin regressions, **`97/97`** disk twins, **`104/104`** live pass mutants, `0` survivors, **`284`** total mutation kills, **`100.00/100`** formal score; `0` bit-exact parity failures vs NumPy 2.0.2; [`wave14_v013_parallel_ai_gemm.json`](waves/wave14_v013_parallel_ai_gemm.json)).
+
+| Raisin v0.13 x86-64 Profile (5-Run Medians & Audits) | Parallel+AI-GEMM Compile (ms ↓) | +DWARF Compile (ms ↓) | `ET_REL` `.o` Compile (ms ↓) | ELF64 Size (KiB ↓) | `ET_REL`+DWARF (KiB ↓) | CPUID Cap Bits (↑) | NumPy `f16`/`i8`/VNNI Parity Fails (↓) | Lean Public Thms (↑) | Mut Kills (↑) | Formal Score (↑) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raisin v0.13 `--cpu dispatch` (CPUID+XGETBV)** | 🥈 `38.85` | 🏅 `38.42` | 🏅 `38.41` | `24.0` | `17.3` | 🏅 `9` | 🏅 `0` | 🏅 `688` | 🏅 `284` | 🏅 `100.00` |
+| **Raisin v0.13 `--cpu avx512` (Static AVX-512)** | 🏅 `38.75` | 🥈 `38.75` | 🥈 `38.94` | 🏅 `20.0` | 🥉 `13.5` | 🥈 `6` | 🏅 `0` | 🏅 `688` | 🏅 `284` | 🏅 `100.00` |
+| **Raisin v0.13 `--cpu avx2` (Static AVX2)** | `40.12` | `39.30` | 🥉 `39.11` | 🏅 `20.0` | 🥈 `12.3` | 🥉 `3` | 🏅 `0` | 🏅 `688` | 🏅 `284` | 🏅 `100.00` |
+| **Raisin v0.13 `--cpu scalar` (Pure x86-64)** | 🥉 `39.24` | 🥉 `39.29` | `39.17` | 🏅 `20.0` | 🏅 `10.6` | `0` | 🏅 `0` | 🏅 `688` | 🏅 `284` | 🏅 `100.00` |

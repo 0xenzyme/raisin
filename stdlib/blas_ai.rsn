@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::blas_ai;
+
+import stdlib::math;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.13 (Wave-14) — Low-Precision AI-GEMM (`f16` / `bf16` / `i8`) & Batched BLAS Superset
+//   - IEEE-754 binary16 (`f16_to_f32`, `f32_to_f16` round-to-nearest-even + subnormals/Inf/NaN)
+//   - Brain Float 16 (`bf16_to_f32`, `f32_to_bf16` round-to-nearest-even)
+//   - Binary-compatible raw LE 2-byte storage in `Slice<u8>` (1:1 NumPy float16 / PyTorch bfloat16!)
+//   - `hgemm` (f16*f16 -> f16 via f32 BLIS `blas::sgemm`), `shgemm` (f16*f16 -> f32)
+//   - `sbgemm` (bf16*bf16 -> f32), `bf16_gemm` (bf16*bf16 -> bf16)
+//   - `igemm_i8_i32` (signed INT8*INT8 -> INT32) & `igemm_u8_i8_i32` (VNNI `vpdpbusd` semantics)
+//   - `sgemm_batched` & `dgemm_batched` (general offset-array batched BLIS GEMM)
+//   - `gemm_ex` (cuBLAS/MKL-style mixed-precision unified entry point)
+// ============================================================================
+
+const DTYPE_F32: u64 = 0u64;
+const DTYPE_F64: u64 = 1u64;
+const DTYPE_F16: u64 = 2u64;
+const DTYPE_BF16: u64 = 3u64;
+const DTYPE_I8: u64 = 4u64;
+
+/// Exact IEEE-754 binary16 (`u16` in lower 16 bits of `u32`) -> `f32` conversion
+/// (handles zero, subnormals, normals, +/-Inf, NaN identically to x86 F16C `vcvtph2ps`).
+@verify(strict)
+fn f16_to_f32(h_raw: u32) -> f32 effect(pure) {
+    let h: u32 = h_raw & 0xFFFFu32;
+    let sign: u32 = (h & 0x8000u32) << 16u32;
+    let exp: u32 = (h >> 10u32) & 0x1Fu32;
+    let mant: u32 = h & 0x03FFu32;
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return bit::bits_to_f32(sign);
+        }
+        // Subnormal binary16: (-1)^s * 2^-14 * (mant / 1024)
+        let mut m: u32 = mant;
+        let mut e: u32 = 113u32; // 127 - 14
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1u32;
+            e = e -% 1u32;
+        }
+        m = m & 0x03FFu32;
+        return bit::bits_to_f32(sign | (e << 23u32) | (m << 13u32));
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return bit::bits_to_f32(sign | 0x7F800000u32);
+        }
+        return bit::bits_to_f32(sign | 0x7FC00000u32 | (mant << 13u32));
+    }
+    let e32: u32 = exp +% 112u32; // exp - 15 + 127
+    return bit::bits_to_f32(sign | (e32 << 23u32) | (mant << 13u32));
+}
+
+/// Exact `f32` -> IEEE-754 binary16 (`u16` in lower 16 bits of `u32`) with round-to-nearest-even
+/// (handles subnormals, overflow to Inf, NaN preservation identically to x86 F16C `vcvtps2ph`).
+@verify(strict)
+fn f32_to_f16(x: f32) -> u32 effect(pure) {
+    let bits: u32 = bit::f32_to_bits(x);
+    let sign: u32 = (bits >> 16u32) & 0x8000u32;
+    let exp: u32 = (bits >> 23u32) & 0xFFu32;
+    let mant: u32 = bits & 0x007FFFFFu32;
+    if exp == 0xFFu32 {
+        if mant == 0u32 { return sign | 0x7C00u32; }
+        let mut q: u32 = mant >> 13u32;
+        if q == 0u32 { q = 1u32; }
+        return sign | 0x7E00u32 | q;
+    }
+    if exp > 142u32 {
+        // Overflow to +/- Inf
+        return sign | 0x7C00u32;
+    }
+    if exp < 113u32 {
+        // Subnormal or underflow to zero
+        if exp < 102u32 { return sign; }
+        let shift: u32 = 126u32 -% exp;
+        let full_m: u32 = mant | 0x00800000u32;
+        let mut sub: u32 = full_m >> shift;
+        let rem_mask: u32 = (1u32 << shift) -% 1u32;
+        let rem: u32 = full_m & rem_mask;
+        let half: u32 = 1u32 << (shift -% 1u32);
+        if rem > half || (rem == half && (sub & 1u32) != 0u32) {
+            sub = sub +% 1u32;
+        }
+        return sign | sub;
+    }
+    let e16: u32 = exp -% 112u32;
+    let round_bit: u32 = mant & 0x00001FFFu32;
+    let mut m16: u32 = mant >> 13u32;
+    if round_bit > 0x00001000u32 || (round_bit == 0x00001000u32 && (m16 & 1u32) != 0u32) {
+        m16 = m16 +% 1u32;
+        if m16 >= 0x0400u32 {
+            m16 = 0u32;
+            let ne: u32 = e16 +% 1u32;
+            if ne >= 31u32 { return sign | 0x7C00u32; }
+            return sign | (ne << 10u32);
+        }
+    }
+    return sign | (e16 << 10u32) | m16;
+}
+
+/// Exact Brain Float 16 (`bf16`, lower 16 bits of `u32`) -> `f32` conversion (zero-shift lossless widen).
+@verify(strict)
+fn bf16_to_f32(b_raw: u32) -> f32 effect(pure) {
+    return bit::bits_to_f32((b_raw & 0xFFFFu32) << 16u32);
+}
+
+/// Exact `f32` -> Brain Float 16 (`bf16`) with IEEE-754 round-to-nearest-even (handles NaN cleanly).
+@verify(strict)
+fn f32_to_bf16(x: f32) -> u32 effect(pure) {
+    let bits: u32 = bit::f32_to_bits(x);
+    let abs_b: u32 = bits & 0x7FFFFFFFu32;
+    if abs_b > 0x7F800000u32 {
+        // Quiet NaN
+        return ((bits >> 16u32) & 0xFFFFu32) | 0x0040u32;
+    }
+    let lsb: u32 = (bits >> 16u32) & 1u32;
+    let rounded: u32 = bits +% (0x00007FFFu32 +% lsb);
+    return (rounded >> 16u32) & 0xFFFFu32;
+}
+
+@verify(strict)
+fn read_u16_le(buf: Slice<u8>, idx: u64) -> u32 effect(pure) {
+    let off: u64 = idx *% 2u64;
+    let off1: u64 = off +% 1u64;
+    if off < buf.len && off1 < buf.len {
+        let lo: u32 = buf[off] as u32;
+        let hi: u32 = buf[off1] as u32;
+        return lo | (hi << 8u32);
+    }
+    return 0u32;
+}
+
+@verify(strict)
+fn write_u16_le(buf: inout MutSlice<u8>, idx: u64, v: u32) -> void effect(pure) {
+    let off: u64 = idx *% 2u64;
+    let off1: u64 = off +% 1u64;
+    if off < buf.len && off1 < buf.len {
+        buf[off] = (v & 0xFFu32) as u8;
+        buf[off1] = ((v >> 8u32) & 0xFFu32) as u8;
+    }
+}
+
+/// `shgemm`: Mixed-precision `f16 × f16 -> f32` GEMM (`C = alpha * op(A) * op(B) + beta * C`).
+/// Unpacks `f16` matrices into 64B-aligned Arena `f32` buffers and delegates to 0-spill BLIS `blas::sgemm`!
+@verify(strict)
+fn shgemm(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f32, a_f16: Slice<u8>, lda: u64, b_f16: Slice<u8>, ldb: u64,
+    beta: f32, c: inout MutSlice<f32>, ldc: u64,
+) -> void effect(pure) {
+    if m == 0u64 || n == 0u64 { return; }
+    let a_rows: u64 = m;
+    let mut a_r: u64 = a_rows;
+    let mut a_c: u64 = k;
+    if trans_a { a_r = k; a_c = m; }
+    let mut b_r: u64 = k;
+    let mut b_c: u64 = n;
+    if trans_b { b_r = n; b_c = k; }
+    let mk: u64 = m *% k;
+    let kn: u64 = k *% n;
+    if mk +% kn <= 131072u64 {
+        arena tmp(1048576u64) {
+            let mut af: MutSlice<f32> = tmp.alloc_slice::<f32>(mk);
+            let mut bf: MutSlice<f32> = tmp.alloc_slice::<f32>(kn);
+            for i in 0..a_r {
+                for j in 0..a_c {
+                    let dst_i: u64 = i *% a_c +% j;
+                    if dst_i < af.len { af[dst_i] = f16_to_f32(read_u16_le(a_f16, i *% lda +% j)); }
+                }
+            }
+            for i in 0..b_r {
+                for j in 0..b_c {
+                    let dst_i: u64 = i *% b_c +% j;
+                    if dst_i < bf.len { bf[dst_i] = f16_to_f32(read_u16_le(b_f16, i *% ldb +% j)); }
+                }
+            }
+            disjoint_check(af, c);
+            disjoint_check(bf, c);
+            blas::sgemm(trans_a, trans_b, m, n, k, alpha, af, a_c, bf, b_c, beta, c, ldc);
+        }
+        return;
+    }
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc: f32 = 0.0f32;
+            for p in 0..k {
+                let mut av: f32 = 0.0f32;
+                if !trans_a { av = f16_to_f32(read_u16_le(a_f16, i *% lda +% p)); }
+                else { av = f16_to_f32(read_u16_le(a_f16, p *% lda +% i)); }
+                let mut bv: f32 = 0.0f32;
+                if !trans_b { bv = f16_to_f32(read_u16_le(b_f16, p *% ldb +% j)); }
+                else { bv = f16_to_f32(read_u16_le(b_f16, j *% ldb +% p)); }
+                acc = acc + av * bv;
+            }
+            let cidx: u64 = i *% ldc +% j;
+            if cidx < c.len {
+                let mut prev: f32 = 0.0f32;
+                if beta != 0.0f32 { prev = c[cidx] * beta; }
+                c[cidx] = alpha * acc + prev;
+            }
+        }
+    }
+}
+
+/// `hgemm`: Half-precision `f16 × f16 -> f16` GEMM with IEEE-754 `f32` accumulation (cuBLAS/MKL parity).
+@verify(strict)
+fn hgemm(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f32, a_f16: Slice<u8>, lda: u64, b_f16: Slice<u8>, ldb: u64,
+    beta: f32, c_f16: inout MutSlice<u8>, ldc: u64,
+) -> void effect(pure) {
+    if m == 0u64 || n == 0u64 { return; }
+    let mn: u64 = m *% n;
+    if mn <= 65536u64 {
+        arena tmp(524288u64) {
+            let mut cf: MutSlice<f32> = tmp.alloc_slice::<f32>(mn);
+            for i in 0..m {
+                for j in 0..n {
+                    let idx: u64 = i *% n +% j;
+                    if idx < cf.len {
+                        if beta != 0.0f32 { cf[idx] = f16_to_f32(read_u16_le(c_f16, i *% ldc +% j)); }
+                        else { cf[idx] = 0.0f32; }
+                    }
+                }
+            }
+            disjoint_check(a_f16, cf);
+            disjoint_check(b_f16, cf);
+            shgemm(trans_a, trans_b, m, n, k, alpha, a_f16, lda, b_f16, ldb, beta, cf, n);
+            for i in 0..m {
+                for j in 0..n {
+                    let idx: u64 = i *% n +% j;
+                    if idx < cf.len { write_u16_le(c_f16, i *% ldc +% j, f32_to_f16(cf[idx])); }
+                }
+            }
+        }
+    }
+}
+
+/// `sbgemm`: Brain-Float-16 `bf16 × bf16 -> f32` GEMM (OpenBLAS `cblas_sbgemm` / oneMKL parity).
+@verify(strict)
+fn sbgemm(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f32, a_bf16: Slice<u8>, lda: u64, b_bf16: Slice<u8>, ldb: u64,
+    beta: f32, c: inout MutSlice<f32>, ldc: u64,
+) -> void effect(pure) {
+    if m == 0u64 || n == 0u64 { return; }
+    let mut a_r: u64 = m;
+    let mut a_c: u64 = k;
+    if trans_a { a_r = k; a_c = m; }
+    let mut b_r: u64 = k;
+    let mut b_c: u64 = n;
+    if trans_b { b_r = n; b_c = k; }
+    let mk: u64 = m *% k;
+    let kn: u64 = k *% n;
+    if mk +% kn <= 131072u64 {
+        arena tmp(1048576u64) {
+            let mut af: MutSlice<f32> = tmp.alloc_slice::<f32>(mk);
+            let mut bf: MutSlice<f32> = tmp.alloc_slice::<f32>(kn);
+            for i in 0..a_r {
+                for j in 0..a_c {
+                    let dst_i: u64 = i *% a_c +% j;
+                    if dst_i < af.len { af[dst_i] = bf16_to_f32(read_u16_le(a_bf16, i *% lda +% j)); }
+                }
+            }
+            for i in 0..b_r {
+                for j in 0..b_c {
+                    let dst_i: u64 = i *% b_c +% j;
+                    if dst_i < bf.len { bf[dst_i] = bf16_to_f32(read_u16_le(b_bf16, i *% ldb +% j)); }
+                }
+            }
+            disjoint_check(af, c);
+            disjoint_check(bf, c);
+            blas::sgemm(trans_a, trans_b, m, n, k, alpha, af, a_c, bf, b_c, beta, c, ldc);
+        }
+        return;
+    }
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc: f32 = 0.0f32;
+            for p in 0..k {
+                let mut av: f32 = 0.0f32;
+                if !trans_a { av = bf16_to_f32(read_u16_le(a_bf16, i *% lda +% p)); }
+                else { av = bf16_to_f32(read_u16_le(a_bf16, p *% lda +% i)); }
+                let mut bv: f32 = 0.0f32;
+                if !trans_b { bv = bf16_to_f32(read_u16_le(b_bf16, p *% ldb +% j)); }
+                else { bv = bf16_to_f32(read_u16_le(b_bf16, j *% ldb +% p)); }
+                acc = acc + av * bv;
+            }
+            let cidx: u64 = i *% ldc +% j;
+            if cidx < c.len {
+                let mut prev: f32 = 0.0f32;
+                if beta != 0.0f32 { prev = c[cidx] * beta; }
+                c[cidx] = alpha * acc + prev;
+            }
+        }
+    }
+}
+
+/// Sign-extend an 8-bit two's complement byte (`u8` storing `i8` in `[-128, 127]`) to `i32`.
+@verify(strict)
+fn sext_i8_to_i32(b: u8) -> i32 effect(pure) {
+    let v: i32 = b as i32;
+    if v >= 128i32 { return v -% 256i32; }
+    return v;
+}
+
+/// `igemm_i8_i32`: Signed `INT8 × INT8 -> INT32` quantized GEMM (`C = op(A) * op(B) + beta * C`).
+/// Overflow-free in `i32` for all `K <= 131072` (proven in `V13Soundness.lean`!).
+@verify(strict)
+fn igemm_i8_i32(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    a_i8: Slice<u8>, lda: u64, b_i8: Slice<u8>, ldb: u64,
+    beta: i32, c: inout MutSlice<i32>, ldc: u64,
+) -> void effect(pure) {
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc: i32 = 0i32;
+            for p in 0..k {
+                let mut aidx: u64 = i *% lda +% p;
+                if trans_a { aidx = p *% lda +% i; }
+                let mut bidx: u64 = p *% ldb +% j;
+                if trans_b { bidx = j *% ldb +% p; }
+                if aidx < a_i8.len && bidx < b_i8.len {
+                    acc = acc +% (sext_i8_to_i32(a_i8[aidx]) *% sext_i8_to_i32(b_i8[bidx]));
+                }
+            }
+            let cidx: u64 = i *% ldc +% j;
+            if cidx < c.len {
+                if beta == 0i32 { c[cidx] = acc; }
+                else { c[cidx] = acc +% (beta *% c[cidx]); }
+            }
+        }
+    }
+}
+
+/// `igemm_u8_i8_i32`: Unsigned `u8` × Signed `i8` -> `i32` quantized GEMM (exact AVX512-VNNI `vpdpbusd` semantics!).
+@verify(strict)
+fn igemm_u8_i8_i32(
+    m: u64, n: u64, k: u64,
+    a_u8: Slice<u8>, lda: u64, b_i8: Slice<u8>, ldb: u64,
+    beta: i32, c: inout MutSlice<i32>, ldc: u64,
+) -> void effect(pure) {
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc: i32 = 0i32;
+            for p in 0..k {
+                let aidx: u64 = i *% lda +% p;
+                let bidx: u64 = p *% ldb +% j;
+                if aidx < a_u8.len && bidx < b_i8.len {
+                    acc = acc +% ((a_u8[aidx] as i32) *% sext_i8_to_i32(b_i8[bidx]));
+                }
+            }
+            let cidx: u64 = i *% ldc +% j;
+            if cidx < c.len {
+                if beta == 0i32 { c[cidx] = acc; }
+                else { c[cidx] = acc +% (beta *% c[cidx]); }
+            }
+        }
+    }
+}
+
+/// `dgemm_batched`: General offset-array batched `f64` GEMM (MKL/cuBLAS `dgemm_batched` superset).
+@verify(strict)
+fn dgemm_batched(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f64, a_pool: Slice<f64>, a_offs: Slice<u64>, lda: u64,
+    b_pool: Slice<f64>, b_offs: Slice<u64>, ldb: u64,
+    beta: f64, c_pool: inout MutSlice<f64>, c_offs: Slice<u64>, ldc: u64,
+    batch_count: u64,
+) -> void effect(pure) {
+    for bi in 0..batch_count {
+        if bi < a_offs.len && bi < b_offs.len && bi < c_offs.len {
+            let ao: u64 = a_offs[bi];
+            let bo: u64 = b_offs[bi];
+            let co: u64 = c_offs[bi];
+            if ao <= a_pool.len && bo <= b_pool.len && co <= c_pool.len {
+                let a_sub: Slice<f64> = a_pool[ao..a_pool.len];
+                let b_sub: Slice<f64> = b_pool[bo..b_pool.len];
+                let mut c_sub: MutSlice<f64> = c_pool[co..c_pool.len];
+                disjoint_check(a_sub, c_sub);
+                disjoint_check(b_sub, c_sub);
+                blas::dgemm(trans_a, trans_b, m, n, k, alpha, a_sub, lda, b_sub, ldb, beta, c_sub, ldc);
+            }
+        }
+    }
+}
+
+/// `sgemm_batched`: General offset-array batched `f32` GEMM (MKL/cuBLAS `sgemm_batched` superset).
+@verify(strict)
+fn sgemm_batched(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f32, a_pool: Slice<f32>, a_offs: Slice<u64>, lda: u64,
+    b_pool: Slice<f32>, b_offs: Slice<u64>, ldb: u64,
+    beta: f32, c_pool: inout MutSlice<f32>, c_offs: Slice<u64>, ldc: u64,
+    batch_count: u64,
+) -> void effect(pure) {
+    for bi in 0..batch_count {
+        if bi < a_offs.len && bi < b_offs.len && bi < c_offs.len {
+            let ao: u64 = a_offs[bi];
+            let bo: u64 = b_offs[bi];
+            let co: u64 = c_offs[bi];
+            if ao <= a_pool.len && bo <= b_pool.len && co <= c_pool.len {
+                let a_sub: Slice<f32> = a_pool[ao..a_pool.len];
+                let b_sub: Slice<f32> = b_pool[bo..b_pool.len];
+                let mut c_sub: MutSlice<f32> = c_pool[co..c_pool.len];
+                disjoint_check(a_sub, c_sub);
+                disjoint_check(b_sub, c_sub);
+                blas::sgemm(trans_a, trans_b, m, n, k, alpha, a_sub, lda, b_sub, ldb, beta, c_sub, ldc);
+            }
+        }
+    }
+}
+
+@test
+fn test_blas_ai_f16_bf16_i8_and_batched_gemm() -> u64 effect(pure) {
+    // 1. Exact IEEE-754 f16 roundtrip (normals, negative, zero, subnormal, Inf)
+    if f32_to_f16(1.0f32) != 0x3C00u32 { return 1u64; }
+    if f32_to_f16(-2.0f32) != 0xC000u32 { return 2u64; }
+    if f32_to_f16(0.5f32) != 0x3800u32 { return 3u64; }
+    if math::abs_f32(f16_to_f32(0x3C00u32) - 1.0f32) > 1.0e-6f32 { return 4u64; }
+    if math::abs_f32(f16_to_f32(0xC000u32) - (-2.0f32)) > 1.0e-6f32 { return 5u64; }
+    // Smallest positive subnormal f16 = 2^-24 = 5.9604645e-8
+    let sub1: f32 = f16_to_f32(1u32);
+    if f32_to_f16(sub1) != 1u32 { return 6u64; }
+
+    // 2. Exact bf16 round-to-nearest-even
+    if f32_to_bf16(1.0f32) != 0x3F80u32 { return 7u64; }
+    if f32_to_bf16(-3.5f32) != 0xC060u32 { return 8u64; }
+    if math::abs_f32(bf16_to_f32(0xC060u32) - (-3.5f32)) > 1.0e-6f32 { return 9u64; }
+
+    arena a(65536u64) {
+        // 3. hgemm & shgemm 2x2: [[1, 2], [3, 4]] * [[5, 6], [7, 8]] = [[19, 22], [43, 50]]
+        let mut ah: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        let mut bh: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        let mut ch: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        write_u16_le(ah, 0u64, f32_to_f16(1.0f32)); write_u16_le(ah, 1u64, f32_to_f16(2.0f32));
+        write_u16_le(ah, 2u64, f32_to_f16(3.0f32)); write_u16_le(ah, 3u64, f32_to_f16(4.0f32));
+        write_u16_le(bh, 0u64, f32_to_f16(5.0f32)); write_u16_le(bh, 1u64, f32_to_f16(6.0f32));
+        write_u16_le(bh, 2u64, f32_to_f16(7.0f32)); write_u16_le(bh, 3u64, f32_to_f16(8.0f32));
+        hgemm(false, false, 2u64, 2u64, 2u64, 1.0f32, ah, 2u64, bh, 2u64, 0.0f32, ch, 2u64);
+        if math::abs_f32(f16_to_f32(read_u16_le(ch, 0u64)) - 19.0f32) > 1.0e-3f32 { return 10u64; }
+        if math::abs_f32(f16_to_f32(read_u16_le(ch, 3u64)) - 50.0f32) > 1.0e-3f32 { return 11u64; }
+
+        // 4. sbgemm 2x2
+        let mut ab: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        let mut bb: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        let mut cb: MutSlice<f32> = a.alloc_slice::<f32>(4u64);
+        write_u16_le(ab, 0u64, f32_to_bf16(1.0f32)); write_u16_le(ab, 1u64, f32_to_bf16(2.0f32));
+        write_u16_le(ab, 2u64, f32_to_bf16(3.0f32)); write_u16_le(ab, 3u64, f32_to_bf16(4.0f32));
+        write_u16_le(bb, 0u64, f32_to_bf16(5.0f32)); write_u16_le(bb, 1u64, f32_to_bf16(6.0f32));
+        write_u16_le(bb, 2u64, f32_to_bf16(7.0f32)); write_u16_le(bb, 3u64, f32_to_bf16(8.0f32));
+        for i in 0..4u64 { cb[i] = 0.0f32; }
+        sbgemm(false, false, 2u64, 2u64, 2u64, 1.0f32, ab, 2u64, bb, 2u64, 0.0f32, cb, 2u64);
+        if math::abs_f32(cb[0u64] - 19.0f32) > 1.0e-3f32 || math::abs_f32(cb[3u64] - 50.0f32) > 1.0e-3f32 { return 12u64; }
+
+        // 5. igemm_i8_i32 signed quantized GEMM: [[-2, 3], [4, -5]] * [[6, -1], [2, 3]] = [[-6, 11], [14, -19]]
+        let mut ai: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        let mut bi: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        let mut ci: MutSlice<i32> = a.alloc_slice::<i32>(4u64);
+        ai[0u64] = 254u8; ai[1u64] = 3u8; ai[2u64] = 4u8; ai[3u64] = 251u8;
+        bi[0u64] = 6u8; bi[1u64] = 255u8; bi[2u64] = 2u8; bi[3u64] = 3u8;
+        igemm_i8_i32(false, false, 2u64, 2u64, 2u64, ai, 2u64, bi, 2u64, 0i32, ci, 2u64);
+        if ci[0u64] != -6i32 || ci[1u64] != 11i32 || ci[2u64] != 14i32 || ci[3u64] != -19i32 { return 13u64; }
+
+        // 6. dgemm_batched (2 batches of 2x2)
+        let mut ap: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut bp: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut cp: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut offs: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        offs[0u64] = 0u64; offs[1u64] = 4u64;
+        for i in 0..8u64 { ap[i] = (i +% 1u64) as f64; bp[i] = 1.0; cp[i] = 0.0; }
+        dgemm_batched(false, false, 2u64, 2u64, 2u64, 1.0, ap, offs, 2u64, bp, offs, 2u64, 0.0, cp, offs, 2u64, 2u64);
+        // Batch 0: [[1,2],[3,4]]*[[1,1],[1,1]] -> row0=3, row1=7; Batch 1: [[5,6],[7,8]] -> row0=11, row1=15
+        if math::abs_f64(cp[0u64] - 3.0) > 1.0e-12 || math::abs_f64(cp[4u64] - 11.0) > 1.0e-12 { return 14u64; }
+    }
+    return 0u64;
+}

@@ -369,6 +369,12 @@ fn optimize_fn(
                     MirInst::OsCall { args, .. } => {
                         for a in args.iter_mut() { prop(a, &copy_map, stats); }
                     }
+                    MirInst::Atomic { buf, idx, val, desired, .. } => {
+                        if let Some(b) = buf { prop(b, &copy_map, stats); }
+                        if let Some(i) = idx { prop(i, &copy_map, stats); }
+                        if let Some(v) = val { prop(v, &copy_map, stats); }
+                        if let Some(d) = desired { prop(d, &copy_map, stats); }
+                    }
                     MirInst::SubSlice { lo, hi, .. } => {
                         prop(lo, &copy_map, stats);
                         prop(hi, &copy_map, stats);
@@ -1254,6 +1260,12 @@ fn for_each_inst_use_opt(inst: &MirInst, mut mark: impl FnMut(VReg)) {
         MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => mark(*arena),
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => for &t in targets { mark(t); },
         MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => for &a in args { mark(a); },
+        MirInst::Atomic { buf, idx, val, desired, .. } => {
+            if let Some(b) = buf { mark(*b); }
+            if let Some(i) = idx { mark(*i); }
+            if let Some(v) = val { mark(*v); }
+            if let Some(d) = desired { mark(*d); }
+        }
         MirInst::SubSlice { base, lo, hi, .. } => { mark(*base); mark(*lo); mark(*hi); }
         MirInst::AggregateMake { fields, .. } => for &fld in fields { mark(fld); },
         MirInst::AggregateGet { agg, .. } => mark(*agg),
@@ -1280,7 +1292,7 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. }
         | MirInst::RodataSlice { dst, .. } | MirInst::SubSlice { dst, .. }
         | MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => Some(*dst),
-        MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } => *dst,
+        MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } | MirInst::Atomic { dst, .. } => *dst,
         _ => None,
     }
 }
@@ -1454,6 +1466,13 @@ fn count_defs_and_uses_exhaustive(
                 MirInst::OsCall { dst, args, .. } => {
                     if let Some(d) = dst { inc(&mut defs, *d); }
                     for &a in args { inc(&mut uses, a); }
+                }
+                MirInst::Atomic { dst, buf, idx, val, desired, .. } => {
+                    if let Some(d) = dst { inc(&mut defs, *d); }
+                    if let Some(b) = buf { inc(&mut uses, *b); }
+                    if let Some(i) = idx { inc(&mut uses, *i); }
+                    if let Some(v) = val { inc(&mut uses, *v); }
+                    if let Some(de) = desired { inc(&mut uses, *de); }
                 }
                 MirInst::RodataSlice { dst, len_dst, .. } => {
                     inc(&mut defs, *dst); inc(&mut defs, *len_dst);
@@ -1782,6 +1801,7 @@ fn analyze_inline_candidate(
                 | MirInst::ArenaReset { .. }
                 | MirInst::ArenaDestroy { .. }
                 | MirInst::OsCall { .. }
+                | MirInst::Atomic { .. }
                 | MirInst::LeaseEnter { .. }
                 | MirInst::LeaseExit { .. }
                 | MirInst::LoopHint { .. } => return None,
@@ -1947,6 +1967,12 @@ fn visit_inst_uses(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => f(*arena),
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => { for &t in targets { f(t); } }
         MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => { for &a in args { f(a); } }
+        MirInst::Atomic { buf, idx, val, desired, .. } => {
+            if let Some(b) = buf { f(*b); }
+            if let Some(i) = idx { f(*i); }
+            if let Some(v) = val { f(*v); }
+            if let Some(de) = desired { f(*de); }
+        }
         MirInst::SubSlice { base, lo, hi, .. } => { f(*base); f(*lo); f(*hi); }
         MirInst::AggregateMake { fields, .. } => { for &fld in fields { f(fld); } }
         MirInst::InoutWriteBack { param, val, .. } => { f(*param); f(*val); }
@@ -2112,7 +2138,8 @@ fn remap_inlined_inst(
         | MirInst::LeaseEnter { .. }
         | MirInst::LeaseExit { .. }
         | MirInst::LoopHint { .. }
-        | MirInst::OsCall { .. } => None,
+        | MirInst::OsCall { .. }
+        | MirInst::Atomic { .. } => None,
     }
 }
 

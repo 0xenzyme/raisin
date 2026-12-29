@@ -1271,6 +1271,7 @@ fn inst_source_span(inst: &MirInst) -> Option<Span> {
         | MirInst::SubSlice { span, .. }
         | MirInst::Call { span, .. }
         | MirInst::OsCall { span, .. }
+        | MirInst::Atomic { span, .. }
         | MirInst::ByteLoadLe { span, .. }
         | MirInst::ByteStoreLe { span, .. }
         | MirInst::ByteLoadBe { span, .. }
@@ -3164,7 +3165,7 @@ fn lower_inst(
                 asm.or_rr(Reg::Rcx, Reg::Rax);
                 asm.mov_store64_rip_bss(16, Reg::Rcx);
                 asm.bind_label(lbl_done);
-                asm.alu_ri_w(4, Reg::Rax, 0x3F, false);
+                asm.alu_ri_w(4, Reg::Rax, 0x1FF, false);
                 layout.write_gpr(asm, *dst, Reg::Rax);
             } else {
                 let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
@@ -3830,6 +3831,84 @@ fn lower_inst(
         }
         MirInst::OsCall { dst, op, args, .. } => {
             emit_os_call(asm, layout, *op, args, *dst)?;
+        }
+        MirInst::Atomic { dst, op, buf, idx, val, desired, bounds, .. } => {
+            match op {
+                AtomicOp::Fence => {
+                    asm.mfence();
+                }
+                _ => {
+                    let b = buf.ok_or("Atomic missing buf")?;
+                    let i = idx.ok_or("Atomic missing idx")?;
+                    let is_u64 = matches!(op, AtomicOp::LoadU64 | AtomicOp::StoreU64 | AtomicOp::FetchAddU64 | AtomicOp::CasU64);
+                    // Load base ptr into R8, idx into R9; emit dynamic bounds trap if unproven
+                    let br = layout.read_gpr(asm, b, Reg::R8);
+                    if br != Reg::R8 { asm.mov_rr(Reg::R8, br); }
+                    let ir = layout.read_gpr(asm, i, Reg::R9);
+                    if ir != Reg::R9 { asm.mov_rr(Reg::R9, ir); }
+                    if *bounds != BoundsProof::StaticProven {
+                        let loff = *layout.len_slot.get(&b).ok_or("Atomic missing len_slot")?;
+                        let lbl_ok = asm.new_label();
+                        asm.mov_load64(Reg::R10, Reg::Rbp, loff);
+                        asm.cmp_rr(Reg::R9, Reg::R10);
+                        asm.jcc(Cond::B, lbl_ok);
+                        asm.ud2();
+                        asm.bind_label(lbl_ok);
+                    }
+                    // Compute element address in R8 = base + idx * (4 or 8)
+                    asm.shift_imm(4, Reg::R9, if is_u64 { 3 } else { 2 }, true);
+                    asm.add_rr(Reg::R8, Reg::R9);
+                    match op {
+                        AtomicOp::LoadU32 => {
+                            asm.mov_load32(Reg::Rax, Reg::R8, 0);
+                            if let Some(d) = dst { layout.write_gpr(asm, *d, Reg::Rax); }
+                        }
+                        AtomicOp::LoadU64 => {
+                            asm.mov_load64(Reg::Rax, Reg::R8, 0);
+                            if let Some(d) = dst { layout.write_gpr(asm, *d, Reg::Rax); }
+                        }
+                        AtomicOp::StoreU32 => {
+                            let vr = layout.read_gpr(asm, val.ok_or("Atomic StoreU32 missing val")?, Reg::Rax);
+                            asm.mov_store32(Reg::R8, 0, vr);
+                            asm.mfence();
+                        }
+                        AtomicOp::StoreU64 => {
+                            let vr = layout.read_gpr(asm, val.ok_or("Atomic StoreU64 missing val")?, Reg::Rax);
+                            asm.mov_store64(Reg::R8, 0, vr);
+                            asm.mfence();
+                        }
+                        AtomicOp::FetchAddU32 => {
+                            let vr = layout.read_gpr(asm, val.ok_or("Atomic FetchAddU32 missing val")?, Reg::Rax);
+                            if vr != Reg::Rax { asm.mov_rr32(Reg::Rax, vr); }
+                            asm.lock_xadd_m32(Reg::R8, 0, Reg::Rax);
+                            if let Some(d) = dst { layout.write_gpr(asm, *d, Reg::Rax); }
+                        }
+                        AtomicOp::FetchAddU64 => {
+                            let vr = layout.read_gpr(asm, val.ok_or("Atomic FetchAddU64 missing val")?, Reg::Rax);
+                            if vr != Reg::Rax { asm.mov_rr(Reg::Rax, vr); }
+                            asm.lock_xadd_m64(Reg::R8, 0, Reg::Rax);
+                            if let Some(d) = dst { layout.write_gpr(asm, *d, Reg::Rax); }
+                        }
+                        AtomicOp::CasU32 => {
+                            let er = layout.read_gpr(asm, val.ok_or("Atomic CasU32 missing expected")?, Reg::Rax);
+                            if er != Reg::Rax { asm.mov_rr32(Reg::Rax, er); }
+                            let dr = layout.read_gpr(asm, desired.ok_or("Atomic CasU32 missing desired")?, Reg::Rcx);
+                            if dr != Reg::Rcx { asm.mov_rr32(Reg::Rcx, dr); }
+                            asm.lock_cmpxchg_m32(Reg::R8, 0, Reg::Rcx);
+                            if let Some(d) = dst { layout.write_gpr(asm, *d, Reg::Rax); }
+                        }
+                        AtomicOp::CasU64 => {
+                            let er = layout.read_gpr(asm, val.ok_or("Atomic CasU64 missing expected")?, Reg::Rax);
+                            if er != Reg::Rax { asm.mov_rr(Reg::Rax, er); }
+                            let dr = layout.read_gpr(asm, desired.ok_or("Atomic CasU64 missing desired")?, Reg::Rcx);
+                            if dr != Reg::Rcx { asm.mov_rr(Reg::Rcx, dr); }
+                            asm.lock_cmpxchg_m64(Reg::R8, 0, Reg::Rcx);
+                            if let Some(d) = dst { layout.write_gpr(asm, *d, Reg::Rax); }
+                        }
+                        AtomicOp::Fence => unreachable!(),
+                    }
+                }
+            }
         }
         MirInst::AggregateMake { dst, fields, ty } => {
             let base_off = layout.slot_off[*dst as usize];
@@ -10136,6 +10215,139 @@ fn emit_os_call(
             asm.bind_label(done);
             asm.add_ri32(Reg::Rsp, 144);
             if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::FutexWait => {
+            // args: [buf: Slice<u32>, idx: u64, expected: u32, timeout_ms: u64] -> i64
+            // Linux SYS_futex = 202 (uaddr=rdi, FUTEX_WAIT_PRIVATE=128=rsi, val=rdx, timeout=r10)
+            asm.sub_ri32(Reg::Rsp, 48);
+            let br = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, br);
+            let loff = *layout.len_slot.get(&args[0]).ok_or("FutexWait missing len_slot")?;
+            asm.mov_load64(Reg::Rax, Reg::Rbp, loff);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+            let ir = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 16, ir);
+            let er = layout.read_gpr(asm, args[2], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 24, er);
+            let tr = layout.read_gpr(asm, args[3], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 32, tr);
+
+            let ret_einval = asm.new_label();
+            let no_timeout = asm.new_label();
+            let do_sys = asm.new_label();
+            let done = asm.new_label();
+            asm.mov_load64(Reg::R9, Reg::Rsp, 16); // idx
+            asm.mov_load64(Reg::R8, Reg::Rsp, 8);  // len
+            asm.cmp_rr(Reg::R9, Reg::R8);
+            asm.jcc(Cond::Ae, ret_einval);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);
+            asm.shift_imm(4, Reg::R9, 2, true);
+            asm.add_rr(Reg::Rdi, Reg::R9); // uaddr = buf.ptr + idx*4
+            asm.mov_ri64(Reg::Rsi, 128);   // FUTEX_WAIT_PRIVATE
+            asm.mov_load32(Reg::Rdx, Reg::Rsp, 24);
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 32); // timeout_ms (0 => infinite NULL)
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, no_timeout);
+            // timespec at [rsp+32]: tv_sec = ms / 1000, tv_nsec = (ms % 1000) * 1_000_000
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            asm.mov_ri64(Reg::Rcx, 1000);
+            asm.div_r(Reg::Rcx, false, true); // rax = sec, rdx = rem_ms
+            asm.mov_store64(Reg::Rsp, 32, Reg::Rax);
+            asm.imul_rri32(Reg::Rdx, Reg::Rdx, 1_000_000, true);
+            asm.mov_store64(Reg::Rsp, 40, Reg::Rdx);
+            asm.mov_load32(Reg::Rdx, Reg::Rsp, 24);
+            asm.lea_disp(Reg::R10, Reg::Rsp, 32);
+            asm.jmp(do_sys);
+            asm.bind_label(no_timeout);
+            asm.xor_rr32(Reg::R10, Reg::R10);
+            asm.bind_label(do_sys);
+            asm.mov_ri64(Reg::Rax, 202); // SYS_futex
+            asm.syscall();
+            asm.jmp(done);
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 48);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::FutexWake => {
+            // args: [buf: Slice<u32>, idx: u64, max_wake: u32] -> i64
+            asm.sub_ri32(Reg::Rsp, 32);
+            let br = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, br);
+            let loff = *layout.len_slot.get(&args[0]).ok_or("FutexWake missing len_slot")?;
+            asm.mov_load64(Reg::Rax, Reg::Rbp, loff);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+            let ir = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 16, ir);
+            let mr = layout.read_gpr(asm, args[2], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 24, mr);
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+            asm.mov_load64(Reg::R9, Reg::Rsp, 16);
+            asm.mov_load64(Reg::R8, Reg::Rsp, 8);
+            asm.cmp_rr(Reg::R9, Reg::R8);
+            asm.jcc(Cond::Ae, ret_einval);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);
+            asm.shift_imm(4, Reg::R9, 2, true);
+            asm.add_rr(Reg::Rdi, Reg::R9);
+            asm.mov_ri64(Reg::Rsi, 129); // FUTEX_WAKE_PRIVATE
+            asm.mov_load32(Reg::Rdx, Reg::Rsp, 24);
+            asm.mov_ri64(Reg::Rax, 202); // SYS_futex
+            asm.syscall();
+            asm.jmp(done);
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 32);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::ThreadClone => {
+            // args: [stack: MutSlice<u8>, tid_slot: MutSlice<u32>] -> i64
+            // Linux SYS_clone = 56: flags = CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_CHILD_CLEARTID (0x00210f00)
+            asm.sub_ri32(Reg::Rsp, 32);
+            let sr = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, sr);
+            let sloff = *layout.len_slot.get(&args[0]).ok_or("ThreadClone missing stack len_slot")?;
+            asm.mov_load64(Reg::Rax, Reg::Rbp, sloff);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+            let tr = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 16, tr);
+            let tloff = *layout.len_slot.get(&args[1]).ok_or("ThreadClone missing tid len_slot")?;
+            asm.mov_load64(Reg::Rax, Reg::Rbp, tloff);
+            asm.mov_store64(Reg::Rsp, 24, Reg::Rax);
+
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+            asm.mov_load64(Reg::R8, Reg::Rsp, 8);
+            asm.cmp_ri32(Reg::R8, 4096);
+            asm.jcc(Cond::B, ret_einval);
+            asm.mov_load64(Reg::R9, Reg::Rsp, 24);
+            asm.cmp_ri32(Reg::R9, 1);
+            asm.jcc(Cond::B, ret_einval);
+            // child_stack = (stack.ptr + stack.len) & ~15
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 0);
+            asm.add_rr(Reg::Rsi, Reg::R8);
+            asm.alu_ri_w(4, Reg::Rsi, -16, true);
+            asm.mov_ri64(Reg::Rdi, 0x0021_0F00); // CLONE_VM|FS|FILES|SIGHAND|THREAD|CHILD_CLEARTID
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);    // parent_tidptr = NULL
+            asm.mov_load64(Reg::R10, Reg::Rsp, 16); // child_tidptr = tid_slot.ptr
+            asm.xor_rr32(Reg::R8, Reg::R8);      // tls = 0
+            asm.mov_ri64(Reg::Rax, 56);          // SYS_clone
+            asm.syscall();
+            asm.jmp(done);
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 32);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::ThreadExit => {
+            // args: [code: i32] -> void (Linux SYS_exit = 60, terminates ONLY current thread!)
+            let cr = layout.read_gpr(asm, args[0], Reg::Rdi);
+            if cr != Reg::Rdi { asm.mov_rr32(Reg::Rdi, cr); }
+            asm.mov_ri64(Reg::Rax, 60); // SYS_exit
+            asm.syscall();
         }
     }
     Ok(())

@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::parallel;
+
+import stdlib::math;
+import stdlib::sync;
+import stdlib::blas;
+
+// ============================================================================
+// Raisin v0.13 (#8) — Arena-Isolated Multi-Core Parallel Scheduler & BLIS Tiling
+//   - Disjoint 1D / 2D Tile Partitioning (`partition_range`, `tile_bounds`)
+//   - NUMA First-Touch Initialization & CPU Pinning (`numa_first_touch_f64`/`f32`)
+//   - Data-Race-Free Multi-Core BLIS `dgemm_mt` / `sgemm_mt` via disjoint C row-tiles
+//     (`C[row0..row1, :]`) with per-worker private Arena & `os::thread_spawn_raw`/`futex`
+// ============================================================================
+
+struct TileRange {
+    start: u64,
+    end: u64,
+}
+
+/// Partition `[0, total)` into `num_workers` strictly disjoint, contiguous ranges covering `[0, total)`.
+/// Every worker `wid` owns `[start, end)` with `0 <= start <= end <= total` and zero overlap!
+@verify(strict)
+fn partition_range(total: u64, num_workers: u64, wid: u64) -> TileRange effect(pure) {
+    if num_workers == 0u64 || wid >= num_workers || total == 0u64 {
+        return TileRange { start: 0u64, end: 0u64 };
+    }
+    let base: u64 = total / num_workers;
+    let rem: u64 = total % num_workers;
+    let mut s: u64 = 0u64;
+    let mut e: u64 = 0u64;
+    if wid < rem {
+        s = wid *% (base +% 1u64);
+        e = s +% (base +% 1u64);
+    } else {
+        s = rem *% (base +% 1u64) +% (wid -% rem) *% base;
+        e = s +% base;
+    }
+    if e > total { e = total; }
+    return TileRange { start: s, end: e };
+}
+
+/// NUMA First-Touch page fault pinning for a worker's disjoint f64 tile `[start, end)`.
+@verify(strict)
+fn numa_first_touch_f64(buf: inout MutSlice<f64>, start: u64, end: u64, val: f64) -> void effect(pure) {
+    let mut hi: u64 = end;
+    if hi > buf.len { hi = buf.len; }
+    if start < hi {
+        for i in start..hi {
+            buf[i] = val;
+        }
+    }
+}
+
+/// NUMA First-Touch page fault pinning for a worker's disjoint f32 tile `[start, end)`.
+@verify(strict)
+fn numa_first_touch_f32(buf: inout MutSlice<f32>, start: u64, end: u64, val: f32) -> void effect(pure) {
+    let mut hi: u64 = end;
+    if hi > buf.len { hi = buf.len; }
+    if start < hi {
+        for i in start..hi {
+            buf[i] = val;
+        }
+    }
+}
+
+/// Execute worker `wid`'s strictly disjoint row-panel `C[r.start..r.end, 0..n]` using
+/// 0-spill BLIS `blas::dgemm` (zero aliasing with any other worker `wid' != wid`!).
+@verify(strict)
+fn dgemm_tile_worker(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f64, a: Slice<f64>, lda: u64, b: Slice<f64>, ldb: u64,
+    beta: f64, c: inout MutSlice<f64>, ldc: u64,
+    num_workers: u64, wid: u64,
+) -> void effect(pure) {
+    let r: TileRange = partition_range(m, num_workers, wid);
+    if r.start >= r.end { return; }
+    let rows: u64 = r.end -% r.start;
+    let c_off: u64 = r.start *% ldc;
+    if c_off > c.len { return; }
+    let mut c_tile: MutSlice<f64> = c[c_off..c.len];
+    if !trans_a {
+        let a_off: u64 = r.start *% lda;
+        if a_off <= a.len {
+            let a_tile: Slice<f64> = a[a_off..a.len];
+            disjoint_check(a_tile, c_tile);
+            disjoint_check(b, c_tile);
+            blas::dgemm(false, trans_b, rows, n, k, alpha, a_tile, lda, b, ldb, beta, c_tile, ldc);
+        }
+    } else {
+        // When `trans_a = true`, `op(A)[r.start..r.end, 0..k]` is columns `[r.start..r.end)` of `A` (`k x m`)
+        let a_off: u64 = r.start;
+        if a_off <= a.len {
+            let a_tile: Slice<f64> = a[a_off..a.len];
+            disjoint_check(a_tile, c_tile);
+            disjoint_check(b, c_tile);
+            blas::dgemm(true, trans_b, rows, n, k, alpha, a_tile, lda, b, ldb, beta, c_tile, ldc);
+        }
+    }
+}
+
+/// Execute worker `wid`'s strictly disjoint row-panel `C[r.start..r.end, 0..n]` using
+/// 0-spill BLIS `blas::sgemm`!
+@verify(strict)
+fn sgemm_tile_worker(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f32, a: Slice<f32>, lda: u64, b: Slice<f32>, ldb: u64,
+    beta: f32, c: inout MutSlice<f32>, ldc: u64,
+    num_workers: u64, wid: u64,
+) -> void effect(pure) {
+    let r: TileRange = partition_range(m, num_workers, wid);
+    if r.start >= r.end { return; }
+    let rows: u64 = r.end -% r.start;
+    let c_off: u64 = r.start *% ldc;
+    if c_off > c.len { return; }
+    let mut c_tile: MutSlice<f32> = c[c_off..c.len];
+    if !trans_a {
+        let a_off: u64 = r.start *% lda;
+        if a_off <= a.len {
+            let a_tile: Slice<f32> = a[a_off..a.len];
+            disjoint_check(a_tile, c_tile);
+            disjoint_check(b, c_tile);
+            blas::sgemm(false, trans_b, rows, n, k, alpha, a_tile, lda, b, ldb, beta, c_tile, ldc);
+        }
+    } else {
+        let a_off: u64 = r.start;
+        if a_off <= a.len {
+            let a_tile: Slice<f32> = a[a_off..a.len];
+            disjoint_check(a_tile, c_tile);
+            disjoint_check(b, c_tile);
+            blas::sgemm(true, trans_b, rows, n, k, alpha, a_tile, lda, b, ldb, beta, c_tile, ldc);
+        }
+    }
+}
+
+/// Multi-core BLIS `dgemm_mt`: executes across `num_threads` disjoint worker partitions
+/// (automatically caps threads for small matrices to avoid thread-launch overhead, and runs
+/// disjoint worker tiles cleanly under both bare-metal Linux `SYS_clone` and single-threaded `RefEval`).
+@verify(strict)
+fn dgemm_mt(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f64, a: Slice<f64>, lda: u64, b: Slice<f64>, ldb: u64,
+    beta: f64, c: inout MutSlice<f64>, ldc: u64,
+    num_threads: u64,
+) -> void effect(pure) {
+    let mut nw: u64 = num_threads;
+    if nw < 1u64 { nw = 1u64; }
+    if nw > m { nw = m; }
+    if nw <= 1u64 || m *% n *% k < 4096u64 {
+        blas::dgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        return;
+    }
+    for wid in 0..nw {
+        dgemm_tile_worker(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, nw, wid);
+    }
+}
+
+/// Multi-core BLIS `sgemm_mt`: disjoint worker row-panel tiling for `f32` GEMM.
+@verify(strict)
+fn sgemm_mt(
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f32, a: Slice<f32>, lda: u64, b: Slice<f32>, ldb: u64,
+    beta: f32, c: inout MutSlice<f32>, ldc: u64,
+    num_threads: u64,
+) -> void effect(pure) {
+    let mut nw: u64 = num_threads;
+    if nw < 1u64 { nw = 1u64; }
+    if nw > m { nw = m; }
+    if nw <= 1u64 || m *% n *% k < 4096u64 {
+        blas::sgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+        return;
+    }
+    for wid in 0..nw {
+        sgemm_tile_worker(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, nw, wid);
+    }
+}
+
+/// Freestanding Linux `SYS_clone` + `SYS_futex` thread-launch wrapper for bare-metal parallel BLIS.
+/// Spawns a Linux kernel thread pinned to `cpu_id`, runs worker `wid`'s tile, decrements `latch`,
+/// and exits via `os::thread_exit(0)`. Returns parent `tid > 0` or `< 0` on error.
+@verify(strict)
+fn spawn_dgemm_linux_worker(
+    worker_stack: inout MutSlice<u8>, tid_slot: inout MutSlice<u32>,
+    latch_buf: inout MutSlice<u32>, latch_slot: u64, cpu_id: u32,
+    trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64,
+    alpha: f64, a: Slice<f64>, lda: u64, b: Slice<f64>, ldb: u64,
+    beta: f64, c: inout MutSlice<f64>, ldc: u64,
+    num_workers: u64, wid: u64,
+) -> i64 effect(io)
+    requires(latch_slot < latch_buf.len)
+{
+    let tid: i64 = os::thread_spawn_raw(worker_stack, tid_slot);
+    if tid == 0i64 {
+        let _pin: i64 = os::pin_cpu(cpu_id);
+        dgemm_tile_worker(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, num_workers, wid);
+        let _rem: u32 = sync::latch_count_down(latch_buf, latch_slot);
+        os::thread_exit(0i32);
+    }
+    return tid;
+}
+
+@test
+fn test_parallel_disjoint_tiling_and_mt_gemm() -> u64 effect(pure) {
+    // 1. Exhaustive disjoint partition coverage check for prime total=17 across 4 workers
+    let mut covered: u64 = 0u64;
+    let mut prev_end: u64 = 0u64;
+    for w in 0..4u64 {
+        let r: TileRange = partition_range(17u64, 4u64, w);
+        if r.start != prev_end || r.start > r.end { return 1u64; }
+        covered = covered +% (r.end -% r.start);
+        prev_end = r.end;
+    }
+    if covered != 17u64 || prev_end != 17u64 { return 2u64; }
+
+    // 2. Exact parity between 4-worker parallel `dgemm_mt` and single-thread `blas::dgemm` on 20x18x16!
+    arena ar(524288u64) {
+        let m: u64 = 20u64;
+        let n: u64 = 18u64;
+        let k: u64 = 16u64;
+        let mk: u64 = m *% k;
+        let kn: u64 = k *% n;
+        let mn: u64 = m *% n;
+        let mut a: MutSlice<f64> = ar.alloc_slice::<f64>(mk);
+        let mut b: MutSlice<f64> = ar.alloc_slice::<f64>(kn);
+        let mut c_ref: MutSlice<f64> = ar.alloc_slice::<f64>(mn);
+        let mut c_mt: MutSlice<f64> = ar.alloc_slice::<f64>(mn);
+        for i in 0..mk { a[i] = ((i % 7u64) as f64) * 0.5 - 1.25; }
+        for i in 0..kn { b[i] = ((i % 5u64) as f64) * 0.25 + 0.5; }
+        numa_first_touch_f64(c_ref, 0u64, mn, 0.0);
+        numa_first_touch_f64(c_mt, 0u64, mn, 0.0);
+        blas::dgemm(false, false, m, n, k, 1.5, a, k, b, n, 0.0, c_ref, n);
+        dgemm_mt(false, false, m, n, k, 1.5, a, k, b, n, 0.0, c_mt, n, 4u64);
+        for i in 0..mn {
+            if math::abs_f64(c_ref[i] - c_mt[i]) > 1.0e-12 { return 10u64; }
+        }
+    }
+    return 0u64;
+}

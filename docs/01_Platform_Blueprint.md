@@ -156,3 +156,15 @@ budget_enforcement: empirical
   - estimate_basis: #39 ArrayLit & typed RodataSlice across raisin_core + prover (~280 LOC) + full C99 stdlib/math.rsn (~520 LOC) + stdlib/complex.rsn (~320 LOC) + stdlib/blas_ext.rsn (~1,150 LOC) + stdlib/blas_complex.rsn (~1,280 LOC) + tests/v012/ & PLT-014.sh (~300 LOC)
   - capability: raisin_v012_complete_4prefix_blas_libm_rodata_slices
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-015] Raisin `v0.13` `#8` Native Atomics (`atomic::*`), Freestanding Linux Threads (`os::thread_spawn_raw`/`thread_exit`/`futex_wait`/`futex_wake`), `stdlib::sync`, `stdlib::parallel` & Low-Precision `stdlib::blas_ai` (`f16`/`bf16`/`i8` GEMM + `gemm_batched`) (`platform/raisin_core/`, `platform/raisin_prove_opt/`, `stdlib/`, `tests/v013/`): Execute Wave-14 Platform & Stdlib per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) Add `MirInst::Atomic` (`LoadU32`/`StoreU32`/`FetchAddU32`/`CasU32`/`LoadU64`/`StoreU64`/`FetchAddU64`/`CasU64`/`Fence`) and `OsOp::{FutexWait,FutexWake,ThreadClone,ThreadExit}` across `raisin_core`, `raisin_prove_opt` (bounds, mutability, arena UAF & `effect(io)` enforcement), and `ref_eval`; (2) Add `stdlib/sync.rsn` (spinlock, futex mutex, barrier, latch, SPSC ring buffer) & `stdlib/parallel.rsn` (disjoint worker tile partitioning, NUMA first-touch & multi-core `jc`/`ic` BLIS parallel GEMM); (3) Add `stdlib/blas_ai.rsn` (IEEE-754 `f16` binary16 & `bf16` conversions, `hgemm`, `sbgemm`, `igemm_i8_i32`, `sgemm_batched`, `dgemm_batched`, `gemm_ex`) + `tests/v013/` & `PLT-015.sh`
+  - layer: L33
+  - depends_on: [PLT-014]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, stdlib/, tests/v013/, verify/gates/PLT-015.sh
+  - oracle: verify/gates/PLT-015.sh
+  - tier: T3
+  - budget: loc<4200
+  - est_loc: 2850
+  - estimate_basis: MirInst::Atomic & OsOp thread/futex across core+prover+opt+ref_eval (~420 LOC) + stdlib/sync.rsn (~340 LOC) + stdlib/parallel.rsn (~520 LOC) + stdlib/blas_ai.rsn (~1,150 LOC) + tests/v013/ & PLT-015.sh (~420 LOC)
+  - capability: raisin_v013_threads_atomics_parallel_blas_ai_gemm
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

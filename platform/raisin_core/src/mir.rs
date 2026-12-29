@@ -220,6 +220,25 @@ pub enum OsOp {
     Kill,
     // v0.8: CPU affinity pinning (SYS_sched_setaffinity) for zero-jitter multi-core CPU pooling
     PinCpu,
+    // v0.13 (#8): Freestanding Linux threads (SYS_clone/SYS_exit) & futex wait/wake (SYS_futex)
+    FutexWait,
+    FutexWake,
+    ThreadClone,
+    ThreadExit,
+}
+
+/// v0.13 (#8): Primitive hardware atomic operations on proven-bounds `Slice`/`MutSlice` elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOp {
+    LoadU32,
+    StoreU32,
+    FetchAddU32,
+    CasU32,
+    LoadU64,
+    StoreU64,
+    FetchAddU64,
+    CasU64,
+    Fence,
 }
 
 /// True iff an `inout` parameter of this type requires value-level pass-by-pointer & write-back
@@ -530,8 +549,19 @@ pub enum MirInst {
         span: Span,
     },
     /// v0.11 (#7 / BLAS): Pure hardware CPU capability bitmask query (`effect(pure)`).
-    /// Bit 0: AVX2+FMA, Bit 1: AVX-512F+BW+DQ+VL, Bit 2: SHA-NI, Bit 3: PCLMULQDQ, Bit 4: VPCLMULQDQ, Bit 5: BMI1/TZCNT.
+    /// Bits: 0=AVX2+FMA, 1=AVX-512, 2=SHA-NI, 3=PCLMUL, 4=VPCLMUL, 5=CRC32/SSE4.2, 6=F16C, 7=AVX512_VNNI, 8=AVX512_BF16.
     CpuCaps { dst: VReg },
+    /// v0.13 (#8): Hardware atomic memory operation (`mov`, `lock xadd`, `lock cmpxchg`, `mfence`) on a slice element.
+    Atomic {
+        dst: Option<VReg>,
+        op: AtomicOp,
+        buf: Option<VReg>,
+        idx: Option<VReg>,
+        val: Option<VReg>,
+        desired: Option<VReg>,
+        bounds: BoundsProof,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5224,6 +5254,183 @@ impl<'a> FnLower<'a> {
                 }
                 let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
                 self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::PinCpu, args: vec![cpu_id], span: sp });
+                return dst;
+            }
+            "os::futex_wait" => {
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::futex_wait expects 4 arguments (buf, idx, expected, timeout_ms), got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let idx = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let expected = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U32)));
+                let timeout_ms = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                if !matches!(self.vreg_types[buf as usize], MirType::Slice { elem: PrimType::U32, .. } | MirType::MutSlice { elem: PrimType::U32, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::futex_wait arg 0 requires Slice<u32> or MutSlice<u32>", sp));
+                }
+                if self.vreg_types[idx as usize] != MirType::Prim(PrimType::U64)
+                    || self.vreg_types[expected as usize] != MirType::Prim(PrimType::U32)
+                    || self.vreg_types[timeout_ms as usize] != MirType::Prim(PrimType::U64)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::futex_wait expects (Slice<u32>, u64, u32, u64)", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::FutexWait, args: vec![buf, idx, expected, timeout_ms], span: sp });
+                return dst;
+            }
+            "os::futex_wake" => {
+                if args.len() != 3 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::futex_wake expects 3 arguments (buf, idx, max_wake), got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let idx = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let max_wake = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U32)));
+                if !matches!(self.vreg_types[buf as usize], MirType::Slice { elem: PrimType::U32, .. } | MirType::MutSlice { elem: PrimType::U32, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::futex_wake arg 0 requires Slice<u32> or MutSlice<u32>", sp));
+                }
+                if self.vreg_types[idx as usize] != MirType::Prim(PrimType::U64)
+                    || self.vreg_types[max_wake as usize] != MirType::Prim(PrimType::U32)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::futex_wake expects (Slice<u32>, u64, u32)", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::FutexWake, args: vec![buf, idx, max_wake], span: sp });
+                return dst;
+            }
+            "os::thread_spawn_raw" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::thread_spawn_raw expects 2 arguments (stack: MutSlice<u8>, tid_slot: MutSlice<u32>), got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let stack = self.lower_expr(args[0], None);
+                let tid_slot = self.lower_expr(args[1], None);
+                if !matches!(self.vreg_types[stack as usize], MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::thread_spawn_raw arg 0 (stack) requires MutSlice<u8>", sp));
+                }
+                if !matches!(self.vreg_types[tid_slot as usize], MirType::MutSlice { elem: PrimType::U32, .. }) {
+                    self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::thread_spawn_raw arg 1 (tid_slot) requires MutSlice<u32>", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::ThreadClone, args: vec![stack, tid_slot], span: sp });
+                return dst;
+            }
+            "os::thread_exit" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::thread_exit expects 1 argument (code: i32), got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+                }
+                let code = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I32)));
+                if self.vreg_types[code as usize] != MirType::Prim(PrimType::I32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::thread_exit expects i32", sp));
+                }
+                self.emit(MirInst::OsCall { dst: None, op: OsOp::ThreadExit, args: vec![code], span: sp });
+                return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+            }
+            "atomic::fence" => {
+                if !args.is_empty() {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("atomic::fence expects 0 arguments, got {}", args.len()), sp));
+                }
+                self.emit(MirInst::Atomic { dst: None, op: AtomicOp::Fence, buf: None, idx: None, val: None, desired: None, bounds: BoundsProof::StaticProven, span: sp });
+                return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+            }
+            "atomic::load_u32" | "atomic::load_u64" => {
+                let is_u64 = callee == "atomic::load_u64";
+                let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 2 arguments (buf, idx), got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(pt), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let idx = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let ok_buf = matches!(self.vreg_types[buf as usize], MirType::Slice { elem, .. } | MirType::MutSlice { elem, .. } if elem == pt);
+                if !ok_buf {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires Slice<{:?}> or MutSlice<{:?}>", callee, pt, pt), sp));
+                }
+                if self.vreg_types[idx as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 1 (idx) requires u64", callee), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(pt), None);
+                let op = if is_u64 { AtomicOp::LoadU64 } else { AtomicOp::LoadU32 };
+                self.emit(MirInst::Atomic { dst: Some(dst), op, buf: Some(buf), idx: Some(idx), val: None, desired: None, bounds: BoundsProof::Unproven, span: sp });
+                return dst;
+            }
+            "atomic::store_u32" | "atomic::store_u64" => {
+                let is_u64 = callee == "atomic::store_u64";
+                let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                if args.len() != 3 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 3 arguments (buf, idx, val), got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let idx = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let val = self.lower_expr(args[2], Some(&MirType::Prim(pt)));
+                if !matches!(self.vreg_types[buf as usize], MirType::MutSlice { elem, .. } if elem == pt) {
+                    if matches!(self.vreg_types[buf as usize], MirType::Slice { elem, .. } if elem == pt) {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", format!("{} requires MutSlice<{:?}>, got immutable Slice", callee, pt), sp));
+                    } else {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires MutSlice<{:?}>", callee, pt), sp));
+                    }
+                }
+                if self.vreg_types[idx as usize] != MirType::Prim(PrimType::U64) || self.vreg_types[val as usize] != MirType::Prim(pt) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} expects (MutSlice<{:?}>, u64, {:?})", callee, pt, pt), sp));
+                }
+                let op = if is_u64 { AtomicOp::StoreU64 } else { AtomicOp::StoreU32 };
+                self.emit(MirInst::Atomic { dst: None, op, buf: Some(buf), idx: Some(idx), val: Some(val), desired: None, bounds: BoundsProof::Unproven, span: sp });
+                return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+            }
+            "atomic::fetch_add_u32" | "atomic::fetch_add_u64" => {
+                let is_u64 = callee == "atomic::fetch_add_u64";
+                let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                if args.len() != 3 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 3 arguments (buf, idx, delta), got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(pt), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let idx = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let val = self.lower_expr(args[2], Some(&MirType::Prim(pt)));
+                if !matches!(self.vreg_types[buf as usize], MirType::MutSlice { elem, .. } if elem == pt) {
+                    if matches!(self.vreg_types[buf as usize], MirType::Slice { elem, .. } if elem == pt) {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", format!("{} requires MutSlice<{:?}>, got immutable Slice", callee, pt), sp));
+                    } else {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires MutSlice<{:?}>", callee, pt), sp));
+                    }
+                }
+                if self.vreg_types[idx as usize] != MirType::Prim(PrimType::U64) || self.vreg_types[val as usize] != MirType::Prim(pt) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} expects (MutSlice<{:?}>, u64, {:?})", callee, pt, pt), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(pt), None);
+                let op = if is_u64 { AtomicOp::FetchAddU64 } else { AtomicOp::FetchAddU32 };
+                self.emit(MirInst::Atomic { dst: Some(dst), op, buf: Some(buf), idx: Some(idx), val: Some(val), desired: None, bounds: BoundsProof::Unproven, span: sp });
+                return dst;
+            }
+            "atomic::cas_u32" | "atomic::cas_u64" => {
+                let is_u64 = callee == "atomic::cas_u64";
+                let pt = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 4 arguments (buf, idx, expected, desired), got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(pt), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let idx = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let expected = self.lower_expr(args[2], Some(&MirType::Prim(pt)));
+                let desired = self.lower_expr(args[3], Some(&MirType::Prim(pt)));
+                if !matches!(self.vreg_types[buf as usize], MirType::MutSlice { elem, .. } if elem == pt) {
+                    if matches!(self.vreg_types[buf as usize], MirType::Slice { elem, .. } if elem == pt) {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", format!("{} requires MutSlice<{:?}>, got immutable Slice", callee, pt), sp));
+                    } else {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires MutSlice<{:?}>", callee, pt), sp));
+                    }
+                }
+                if self.vreg_types[idx as usize] != MirType::Prim(PrimType::U64)
+                    || self.vreg_types[expected as usize] != MirType::Prim(pt)
+                    || self.vreg_types[desired as usize] != MirType::Prim(pt)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} expects (MutSlice<{:?}>, u64, {:?}, {:?})", callee, pt, pt, pt), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(pt), None);
+                let op = if is_u64 { AtomicOp::CasU64 } else { AtomicOp::CasU32 };
+                self.emit(MirInst::Atomic { dst: Some(dst), op, buf: Some(buf), idx: Some(idx), val: Some(expected), desired: Some(desired), bounds: BoundsProof::Unproven, span: sp });
                 return dst;
             }
             _ => {}

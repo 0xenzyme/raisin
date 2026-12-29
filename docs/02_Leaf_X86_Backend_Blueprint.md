@@ -144,3 +144,14 @@ budget_enforcement: empirical
   - est_loc: 520
   - estimate_basis: 64B rodata alignment in lower_x86.rs & elf64.rs (~40 LOC) + vfmaddsub231ps/pd & rsqrtss encoders in asm_x86.rs (~120 LOC) + disasm_oracle tests (~220 LOC) + X86-014.sh (~140 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-015] Raisin `v0.13` x86-64 Backend — `lock xadd`/`lock cmpxchg`/`mfence` Atomics, Linux `SYS_clone`/`SYS_futex`/`SYS_exit` Thread Codegen, `F16C`/`AVX512_VNNI`/`AVX512_BF16` Encoders & Extended `CPUID` Dispatch (`targets/x86_backend/raisin_x86/`): Execute Wave-14 x86-64 Backend per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) Lower `MirInst::Atomic` to x86-64 TSO `mov`, `lock xadd`, `lock cmpxchg`, and `mfence` + Linux `SYS_clone` (`56`), `SYS_futex` (`202`), and `SYS_exit` (`60`); (2) Add `F16C` (`vcvtph2ps`/`vcvtps2ph`), `AVX512_VNNI` (`vpdpbusd`), and `AVX512_BF16` (`vdpbf16ps`) encoders in `asm_x86.rs` + extend runtime `CPUID` probe (`bits 6..8`: F16C/VNNI/BF16) in `--cpu dispatch`; (3) Verify via `disasm_oracle` & 4-mode cross-compile + `X86-015.sh`
+  - layer: L34
+  - depends_on: [X86-014, plt#PLT-015]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-015.sh
+  - oracle: verify/gates/X86-015.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 920
+  - estimate_basis: asm_x86 lock xadd/cmpxchg/mfence & F16C/VNNI/BF16 encoders (~260 LOC) + lower_x86 atomic & clone/futex/exit lowering + CPUID bits 6..8 (~360 LOC) + disasm_oracle tests (~180 LOC) + X86-015.sh (~120 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
