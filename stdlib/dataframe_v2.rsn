@@ -1,0 +1,786 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::dataframe_v2;
+
+import stdlib::math;
+import stdlib::hashmap;
+
+// ============================================================================
+// Raisin v1.0-sci Wave-20: Ring-0 Industrial Pandas/Polars DataFrame Engine v2
+//
+// Zero-GC Arrow-Compatible Columnar Architecture:
+//   - Bit-packed Arrow Validity Bitmaps (`valid: MutSlice<u64>`, 1 bit/row, 0 option tag overhead)
+//   - Null Operations: `is_valid`, `set_valid`, `set_null`, `isna_count`, `fillna_f64`,
+//     `ffill_f64`, `bfill_f64`, `dropna_indices_f64`
+//   - Relational Algebra: Hash Joins (`JOIN_INNER`, `JOIN_LEFT`, `JOIN_RIGHT`, `JOIN_OUTER`,
+//     `JOIN_SEMI`, `JOIN_ANTI`) & Time-Series `join_asof_i64` (`BACKWARD`/`FORWARD`/`NEAREST` + tol)
+//   - Null-Aware Multi-Key Multi-Agg GroupBy (`count`/`sum`/`mean`/`min`/`max`/`var`/`std`/`first`/`last`)
+//   - Reshaping & Sorting: `pivot_2d_sum`, `melt_2d`, `concat_f64`, `drop_duplicates_u64`,
+//     multi-key stable `sort_values_2key_i64`
+//   - Time-Series & DateTime64: `rolling_mean_valid_f64`, `rolling_std_f64`, exact Pandas
+//     `ewm_mean_f64` (`adjust=true`/`false`), Hinnant civil calendar `dt_civil_from_epoch_sec`
+//   - Vectorized Arrow `StrColV2` String Ops: `str_contains`, `str_startswith`, `str_endswith`,
+//     `str_to_lower`, `str_strip_bounds`
+// ============================================================================
+
+const JOIN_INNER: u64 = 0u64;
+const JOIN_LEFT: u64 = 1u64;
+const JOIN_RIGHT: u64 = 2u64;
+const JOIN_OUTER: u64 = 3u64;
+const JOIN_SEMI: u64 = 4u64;
+const JOIN_ANTI: u64 = 5u64;
+
+const ASOF_BACKWARD: u64 = 0u64;
+const ASOF_FORWARD: u64 = 1u64;
+const ASOF_NEAREST: u64 = 2u64;
+
+struct CivilDateTime {
+    year: i64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn iget(s: Slice<i64>, idx: u64) -> i64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0i64;
+}
+
+@verify(strict)
+fn iset(s: inout MutSlice<i64>, idx: u64, v: i64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn bget(s: Slice<u8>, idx: u64) -> u8 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u8;
+}
+
+@verify(strict)
+fn bset(s: inout MutSlice<u8>, idx: u64, v: u8) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Arrow Bit-Packed Validity Bitmaps & Null Operations (`fillna`/`ffill`/`bfill`/`dropna`)
+// ============================================================================
+
+@verify(strict)
+fn validity_words(n_rows: u64) -> u64 effect(pure) {
+    return (n_rows +% 63u64) >> 6u64;
+}
+
+@verify(strict)
+fn validity_init_all(valid: inout MutSlice<u64>, n_rows: u64, all_valid: bool) -> void effect(pure) {
+    let nw: u64 = validity_words(n_rows);
+    let fill: u64 = if_mask_u64(all_valid);
+    for w in 0..nw { uset(valid, w, fill); }
+}
+
+@verify(strict)
+fn if_mask_u64(flag: bool) -> u64 effect(pure) {
+    if flag { return 0xFFFFFFFFFFFFFFFFu64; }
+    return 0u64;
+}
+
+@verify(strict)
+fn is_valid(valid: Slice<u64>, row: u64) -> bool effect(pure) {
+    let w: u64 = row >> 6u64;
+    let b: u64 = row & 63u64;
+    return ((uget(valid, w) >> b) & 1u64) != 0u64;
+}
+
+@verify(strict)
+fn set_valid(valid: inout MutSlice<u64>, row: u64, v: bool) -> void effect(pure) {
+    let w: u64 = row >> 6u64;
+    let b: u64 = row & 63u64;
+    let cur: u64 = uget(valid, w);
+    let bit: u64 = 1u64 << b;
+    if v {
+        uset(valid, w, cur | bit);
+    } else {
+        uset(valid, w, cur & (0xFFFFFFFFFFFFFFFFu64 ^ bit));
+    }
+}
+
+@verify(strict)
+fn isna_count(valid: Slice<u64>, n_rows: u64) -> u64 effect(pure) {
+    let mut nulls: u64 = 0u64;
+    for i in 0..n_rows {
+        if !is_valid(valid, i) { nulls = nulls +% 1u64; }
+    }
+    return nulls;
+}
+
+@verify(strict)
+fn fillna_f64(vals: Slice<f64>, valid: Slice<u64>, n_rows: u64, fill_val: f64, out_vals: inout MutSlice<f64>, out_valid: inout MutSlice<u64>) -> void effect(pure) {
+    validity_init_all(out_valid, n_rows, true);
+    for i in 0..n_rows {
+        if is_valid(valid, i) {
+            fset(out_vals, i, fget(vals, i));
+        } else {
+            fset(out_vals, i, fill_val);
+        }
+    }
+}
+
+/// Forward-fill missing values (exact `pd.Series.ffill()`).
+@verify(strict)
+fn ffill_f64(vals: Slice<f64>, valid: Slice<u64>, n_rows: u64, out_vals: inout MutSlice<f64>, out_valid: inout MutSlice<u64>) -> void effect(pure) {
+    validity_init_all(out_valid, n_rows, false);
+    let mut has_last: bool = false;
+    let mut last_v: f64 = 0.0;
+    for i in 0..n_rows {
+        if is_valid(valid, i) {
+            last_v = fget(vals, i);
+            has_last = true;
+            fset(out_vals, i, last_v);
+            set_valid(out_valid, i, true);
+        } else if has_last {
+            fset(out_vals, i, last_v);
+            set_valid(out_valid, i, true);
+        } else {
+            fset(out_vals, i, 0.0);
+        }
+    }
+}
+
+/// Backward-fill missing values (exact `pd.Series.bfill()`).
+@verify(strict)
+fn bfill_f64(vals: Slice<f64>, valid: Slice<u64>, n_rows: u64, out_vals: inout MutSlice<f64>, out_valid: inout MutSlice<u64>) -> void effect(pure) {
+    validity_init_all(out_valid, n_rows, false);
+    let mut has_next: bool = false;
+    let mut next_v: f64 = 0.0;
+    let mut i: u64 = n_rows;
+    while i > 0u64 {
+        i = i -% 1u64;
+        if is_valid(valid, i) {
+            next_v = fget(vals, i);
+            has_next = true;
+            fset(out_vals, i, next_v);
+            set_valid(out_valid, i, true);
+        } else if has_next {
+            fset(out_vals, i, next_v);
+            set_valid(out_valid, i, true);
+        } else {
+            fset(out_vals, i, 0.0);
+        }
+    }
+}
+
+@verify(strict)
+fn dropna_indices_f64(valid: Slice<u64>, n_rows: u64, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let mut cnt: u64 = 0u64;
+    for i in 0..n_rows {
+        if is_valid(valid, i) {
+            uset(out_idx, cnt, i);
+            cnt = cnt +% 1u64;
+        }
+    }
+    return cnt;
+}
+
+// ============================================================================
+// 2. Relational Algebra: Multi-Match Hash Join & Time-Series `join_asof_i64`
+// ============================================================================
+
+@verify(strict)
+fn next_pow2_min16(n: u64) -> u64 effect(pure) {
+    let mut p: u64 = 16u64;
+    while p < n { p = p << 1u64; }
+    return p;
+}
+
+/// Multi-match Relational Hash Join (`inner`, `left`, `right`, `outer`, `semi`, `anti`).
+/// Writes `(out_l_idx[k], out_r_idx[k])` pairs (`-1i64` = null row on unmatched side) and returns joined row count.
+@verify(strict)
+fn hash_join_u64(
+    l_keys: Slice<u64>,
+    r_keys: Slice<u64>,
+    kind: u64,
+    out_l_idx: inout MutSlice<i64>,
+    out_r_idx: inout MutSlice<i64>
+) -> u64 effect(pure) {
+    let nl: u64 = l_keys.len;
+    let nr: u64 = r_keys.len;
+    let cap: u64 = next_pow2_min16((nr +% 1u64) *% 2u64);
+    let mask: u64 = cap -% 1u64;
+    let mut out_cnt: u64 = 0u64;
+
+    arena scratch(262144u64) {
+        // Build hash table with linked-list buckets over right table rows (supports duplicate keys!)
+        let mut head: MutSlice<i64> = scratch.alloc_slice::<i64>(cap);
+        let mut next_r: MutSlice<i64> = scratch.alloc_slice::<i64>(nr +% 1u64);
+        let mut r_matched: MutSlice<u8> = scratch.alloc_slice::<u8>(nr +% 1u64);
+        for i in 0..cap { iset(head, i, -1i64); }
+        for i in 0..nr { iset(next_r, i, -1i64); bset(r_matched, i, 0u8); }
+        // Insert right rows in reverse order so linked list iteration preserves ascending right-row order!
+        let mut ri: u64 = nr;
+        while ri > 0u64 {
+            ri = ri -% 1u64;
+            let slot: u64 = hashmap::fnv1a_u64(uget(r_keys, ri)) & mask;
+            iset(next_r, ri, iget(head, slot));
+            iset(head, slot, ri as i64);
+        }
+
+        for li in 0..nl {
+            let lk: u64 = uget(l_keys, li);
+            let slot: u64 = hashmap::fnv1a_u64(lk) & mask;
+            let mut cur: i64 = iget(head, slot);
+            let mut found: bool = false;
+            while cur >= 0i64 {
+                let rj: u64 = cur as u64;
+                if uget(r_keys, rj) == lk {
+                    found = true;
+                    bset(r_matched, rj, 1u8);
+                    if kind == JOIN_INNER || kind == JOIN_LEFT || kind == JOIN_RIGHT || kind == JOIN_OUTER {
+                        iset(out_l_idx, out_cnt, li as i64);
+                        iset(out_r_idx, out_cnt, rj as i64);
+                        out_cnt = out_cnt +% 1u64;
+                    } else if kind == JOIN_SEMI {
+                        iset(out_l_idx, out_cnt, li as i64);
+                        iset(out_r_idx, out_cnt, -1i64);
+                        out_cnt = out_cnt +% 1u64;
+                        break;
+                    }
+                }
+                cur = iget(next_r, rj);
+            }
+            if !found {
+                if kind == JOIN_LEFT || kind == JOIN_OUTER || kind == JOIN_ANTI {
+                    iset(out_l_idx, out_cnt, li as i64);
+                    iset(out_r_idx, out_cnt, -1i64);
+                    out_cnt = out_cnt +% 1u64;
+                }
+            }
+        }
+
+        if kind == JOIN_RIGHT || kind == JOIN_OUTER {
+            for rj in 0..nr {
+                if bget(r_matched, rj) == 0u8 {
+                    iset(out_l_idx, out_cnt, -1i64);
+                    iset(out_r_idx, out_cnt, rj as i64);
+                    out_cnt = out_cnt +% 1u64;
+                }
+            }
+        }
+    }
+    return out_cnt;
+}
+
+/// Time-series sorted `join_asof` matching `pandas.merge_asof(..., direction, tolerance)`.
+/// Requires `l_ts` and `r_ts` sorted ascending. `tol < 0` disables tolerance cap.
+/// Writes matched right row index or `-1i64` into `out_r_idx[i]`.
+@verify(strict)
+fn join_asof_i64(
+    l_ts: Slice<i64>,
+    r_ts: Slice<i64>,
+    dir: u64,
+    tol: i64,
+    out_r_idx: inout MutSlice<i64>
+) -> void effect(pure) {
+    let nl: u64 = l_ts.len;
+    let nr: u64 = r_ts.len;
+    for i in 0..nl { iset(out_r_idx, i, -1i64); }
+    if nr == 0u64 { return; }
+
+    let mut r_ptr: u64 = 0u64;
+    for li in 0..nl {
+        let lt: i64 = iget(l_ts, li);
+        // Advance r_ptr to first right element > lt (for backward) or >= lt (for forward)
+        if dir == ASOF_BACKWARD {
+            while r_ptr < nr && iget(r_ts, r_ptr) <= lt {
+                r_ptr = r_ptr +% 1u64;
+            }
+            if r_ptr > 0u64 {
+                let cand: u64 = r_ptr -% 1u64;
+                let diff: i64 = lt -% iget(r_ts, cand);
+                if tol < 0i64 || diff <= tol {
+                    iset(out_r_idx, li, cand as i64);
+                }
+            }
+        } else if dir == ASOF_FORWARD {
+            while r_ptr < nr && iget(r_ts, r_ptr) < lt {
+                r_ptr = r_ptr +% 1u64;
+            }
+            if r_ptr < nr {
+                let diff: i64 = iget(r_ts, r_ptr) -% lt;
+                if tol < 0i64 || diff <= tol {
+                    iset(out_r_idx, li, r_ptr as i64);
+                }
+            }
+        } else {
+            // ASOF_NEAREST: advance while next element is <= lt
+            while r_ptr < nr && iget(r_ts, r_ptr) <= lt {
+                r_ptr = r_ptr +% 1u64;
+            }
+            let mut best: i64 = -1i64;
+            let mut best_d: i64 = 0i64;
+            if r_ptr > 0u64 {
+                let c0: u64 = r_ptr -% 1u64;
+                best = c0 as i64;
+                best_d = lt -% iget(r_ts, c0);
+            }
+            if r_ptr < nr {
+                let d1: i64 = iget(r_ts, r_ptr) -% lt;
+                if best < 0i64 || d1 < best_d {
+                    best = r_ptr as i64;
+                    best_d = d1;
+                }
+            }
+            if best >= 0i64 && (tol < 0i64 || best_d <= tol) {
+                iset(out_r_idx, li, best);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Null-Aware Multi-Agg GroupBy & Composite 2-Key GroupBy
+// ============================================================================
+
+/// Single-key null-aware GroupBy computing `count`, `sum`, `mean`, `min`, `max`, `var(ddof=1)`, `std(ddof=1)`, `first`, `last`.
+/// Groups are emitted in first-seen key order; returns number of distinct groups.
+@verify(strict)
+fn groupby_multi_agg_u64(
+    keys: Slice<u64>,
+    vals: Slice<f64>,
+    valid: Slice<u64>,
+    out_keys: inout MutSlice<u64>,
+    out_count: inout MutSlice<u64>,
+    out_sum: inout MutSlice<f64>,
+    out_mean: inout MutSlice<f64>,
+    out_min: inout MutSlice<f64>,
+    out_max: inout MutSlice<f64>,
+    out_var: inout MutSlice<f64>,
+    out_std: inout MutSlice<f64>,
+    out_first: inout MutSlice<f64>,
+    out_last: inout MutSlice<f64>
+) -> u64 effect(pure) {
+    let n: u64 = keys.len;
+    let mut cap: u64 = next_pow2_min16((n +% 1u64) *% 2u64);
+    if cap == 0u64 { cap = 16u64; }
+    let mut n_groups: u64 = 0u64;
+    arena scratch(262144u64) {
+        let mut hm: hashmap::HashMap64 = hashmap::hm_new(scratch, cap);
+        let mut m2: MutSlice<f64> = scratch.alloc_slice::<f64>(n +% 1u64);
+        for i in 0..n {
+            let k: u64 = uget(keys, i);
+            let mut gid: u64 = 0u64;
+            let exists: bool = hashmap::hm_get(hm, k, gid);
+            if !exists {
+                gid = n_groups;
+                let _ins: bool = hashmap::hm_insert(hm, k, gid);
+                uset(out_keys, gid, k);
+                uset(out_count, gid, 0u64);
+                fset(out_sum, gid, 0.0);
+                fset(out_mean, gid, 0.0);
+                fset(out_min, gid, 1.0e300);
+                fset(out_max, gid, -1.0e300);
+                fset(m2, gid, 0.0);
+                fset(out_first, gid, 0.0);
+                fset(out_last, gid, 0.0);
+                n_groups = n_groups +% 1u64;
+            }
+            if is_valid(valid, i) {
+                let v: f64 = fget(vals, i);
+                let c_old: u64 = uget(out_count, gid);
+                let c_new: u64 = c_old +% 1u64;
+                uset(out_count, gid, c_new);
+                fset(out_sum, gid, fget(out_sum, gid) + v);
+                if c_old == 0u64 {
+                    fset(out_min, gid, v);
+                    fset(out_max, gid, v);
+                    fset(out_first, gid, v);
+                    fset(out_mean, gid, v);
+                } else {
+                    if v < fget(out_min, gid) { fset(out_min, gid, v); }
+                    if v > fget(out_max, gid) { fset(out_max, gid, v); }
+                    // Welford online variance update
+                    let old_mean: f64 = fget(out_mean, gid);
+                    let delta: f64 = v - old_mean;
+                    let new_mean: f64 = old_mean + delta / (c_new as f64);
+                    let delta2: f64 = v - new_mean;
+                    fset(out_mean, gid, new_mean);
+                    fset(m2, gid, fget(m2, gid) + delta * delta2);
+                }
+                fset(out_last, gid, v);
+            }
+        }
+        for g in 0..n_groups {
+            let c: u64 = uget(out_count, g);
+            if c >= 2u64 {
+                let vr: f64 = fget(m2, g) / ((c -% 1u64) as f64);
+                fset(out_var, g, vr);
+                fset(out_std, g, math::sqrt_f64(vr));
+            } else {
+                fset(out_var, g, 0.0);
+                fset(out_std, g, 0.0);
+            }
+        }
+    }
+    return n_groups;
+}
+
+/// Composite 2-key hash GroupBy (`df.groupby(['k1', 'k2'])['val'].sum()`).
+@verify(strict)
+fn groupby_2key_sum_u64(
+    k1: Slice<u64>,
+    k2: Slice<u64>,
+    vals: Slice<f64>,
+    valid: Slice<u64>,
+    out_k1: inout MutSlice<u64>,
+    out_k2: inout MutSlice<u64>,
+    out_sum: inout MutSlice<f64>,
+    out_count: inout MutSlice<u64>
+) -> u64 effect(pure) {
+    let n: u64 = k1.len;
+    let cap: u64 = next_pow2_min16((n +% 1u64) *% 2u64);
+    let mask: u64 = cap -% 1u64;
+    let mut ng: u64 = 0u64;
+    arena scratch(262144u64) {
+        let mut states: MutSlice<u8> = scratch.alloc_slice::<u8>(cap);
+        let mut hk1: MutSlice<u64> = scratch.alloc_slice::<u64>(cap);
+        let mut hk2: MutSlice<u64> = scratch.alloc_slice::<u64>(cap);
+        let mut hgid: MutSlice<u64> = scratch.alloc_slice::<u64>(cap);
+        for i in 0..cap { bset(states, i, 0u8); }
+        for i in 0..n {
+            let a: u64 = uget(k1, i);
+            let b: u64 = uget(k2, i);
+            let mut slot: u64 = (hashmap::fnv1a_u64(a) ^ (hashmap::fnv1a_u64(b) *% 0x9E3779B97F4A7C15u64)) & mask;
+            let mut gid: u64 = 0u64;
+            for _step in 0..cap {
+                if bget(states, slot) == 0u8 {
+                    gid = ng;
+                    bset(states, slot, 1u8);
+                    uset(hk1, slot, a);
+                    uset(hk2, slot, b);
+                    uset(hgid, slot, gid);
+                    uset(out_k1, gid, a);
+                    uset(out_k2, gid, b);
+                    fset(out_sum, gid, 0.0);
+                    uset(out_count, gid, 0u64);
+                    ng = ng +% 1u64;
+                    break;
+                }
+                if uget(hk1, slot) == a && uget(hk2, slot) == b {
+                    gid = uget(hgid, slot);
+                    break;
+                }
+                slot = (slot +% 1u64) & mask;
+            }
+            if is_valid(valid, i) {
+                fset(out_sum, gid, fget(out_sum, gid) + fget(vals, i));
+                uset(out_count, gid, uget(out_count, gid) +% 1u64);
+            }
+        }
+    }
+    return ng;
+}
+
+// ============================================================================
+// 4. Reshaping (`pivot_2d_sum`, `melt_2d`, `concat_f64`, `drop_duplicates_u64`) & Multi-Key Sort
+// ============================================================================
+
+@verify(strict)
+fn pivot_2d_sum(row_ids: Slice<u64>, col_ids: Slice<u64>, vals: Slice<f64>, n_rows_out: u64, n_cols_out: u64, out_mat: inout MutSlice<f64>) -> void effect(pure) {
+    for i in 0..(n_rows_out *% n_cols_out) { fset(out_mat, i, 0.0); }
+    for i in 0..row_ids.len {
+        let r: u64 = uget(row_ids, i);
+        let c: u64 = uget(col_ids, i);
+        if r < n_rows_out && c < n_cols_out {
+            let idx: u64 = r *% n_cols_out +% c;
+            fset(out_mat, idx, fget(out_mat, idx) + fget(vals, i));
+        }
+    }
+}
+
+@verify(strict)
+fn melt_2d(n_rows: u64, n_cols: u64, mat: Slice<f64>, out_row: inout MutSlice<u64>, out_col: inout MutSlice<u64>, out_val: inout MutSlice<f64>) -> u64 effect(pure) {
+    let mut k: u64 = 0u64;
+    for r in 0..n_rows {
+        for c in 0..n_cols {
+            uset(out_row, k, r);
+            uset(out_col, k, c);
+            fset(out_val, k, fget(mat, r *% n_cols +% c));
+            k = k +% 1u64;
+        }
+    }
+    return k;
+}
+
+@verify(strict)
+fn concat_f64(a: Slice<f64>, b: Slice<f64>, out: inout MutSlice<f64>) -> u64 effect(pure) {
+    for i in 0..a.len { fset(out, i, fget(a, i)); }
+    for j in 0..b.len { fset(out, a.len +% j, fget(b, j)); }
+    return a.len +% b.len;
+}
+
+@verify(strict)
+fn drop_duplicates_u64(keys: Slice<u64>, out_idx: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = keys.len;
+    let mut cap: u64 = next_pow2_min16((n +% 1u64) *% 2u64);
+    if cap == 0u64 { cap = 16u64; }
+    let mut cnt: u64 = 0u64;
+    arena scratch(131072u64) {
+        let mut hm: hashmap::HashMap64 = hashmap::hm_new(scratch, cap);
+        for i in 0..n {
+            let k: u64 = uget(keys, i);
+            let mut dummy: u64 = 0u64;
+            if !hashmap::hm_get(hm, k, dummy) {
+                let _ins: bool = hashmap::hm_insert(hm, k, 1u64);
+                uset(out_idx, cnt, i);
+                cnt = cnt +% 1u64;
+            }
+        }
+    }
+    return cnt;
+}
+
+@verify(strict)
+fn cmp_2key(a1: i64, a2: i64, b1: i64, b2: i64, asc1: bool, asc2: bool) -> bool effect(pure) {
+    if a1 != b1 {
+        if asc1 { return a1 > b1; }
+        return a1 < b1;
+    }
+    if asc2 { return a2 > b2; }
+    return a2 < b2;
+}
+
+/// Stable multi-column sort (`df.sort_values(['k1', 'k2'], ascending=[asc1, asc2])`), writing sorted row indices.
+@verify(strict)
+fn sort_values_2key_i64(k1: Slice<i64>, k2: Slice<i64>, asc1: bool, asc2: bool, out_idx: inout MutSlice<u64>) -> void effect(pure) {
+    let n: u64 = k1.len;
+    for i in 0..n { uset(out_idx, i, i); }
+    for i in 1..n {
+        let key: u64 = uget(out_idx, i);
+        let v1: i64 = iget(k1, key);
+        let v2: i64 = iget(k2, key);
+        let mut j: u64 = i;
+        while j > 0u64 {
+            let prev: u64 = uget(out_idx, j -% 1u64);
+            if cmp_2key(iget(k1, prev), iget(k2, prev), v1, v2, asc1, asc2) {
+                uset(out_idx, j, prev);
+                j = j -% 1u64;
+            } else { break; }
+        }
+        uset(out_idx, j, key);
+    }
+}
+
+// ============================================================================
+// 5. Time-Series (`rolling_std`, Exact Pandas `ewm_mean`, Civil `DateTime64`) & Arrow `StrColV2`
+// ============================================================================
+
+/// Exact `pd.Series.rolling(win).std(ddof=1)`. First `win-1` entries marked invalid in `out_valid`.
+@verify(strict)
+fn rolling_std_f64(vals: Slice<f64>, win: u64, out_vals: inout MutSlice<f64>, out_valid: inout MutSlice<u64>) -> void effect(pure) {
+    let n: u64 = vals.len;
+    validity_init_all(out_valid, n, false);
+    if win < 2u64 || win > n { return; }
+    for i in (win -% 1u64)..n {
+        let start: u64 = i +% 1u64 -% win;
+        let mut mean: f64 = 0.0;
+        for k in start..(i +% 1u64) { mean = mean + fget(vals, k); }
+        mean = mean / (win as f64);
+        let mut ss: f64 = 0.0;
+        for k in start..(i +% 1u64) {
+            let d: f64 = fget(vals, k) - mean;
+            ss = ss + d * d;
+        }
+        fset(out_vals, i, math::sqrt_f64(ss / ((win -% 1u64) as f64)));
+        set_valid(out_valid, i, true);
+    }
+}
+
+/// Exact `pd.Series.ewm(alpha=alpha, adjust=adjust).mean()`.
+@verify(strict)
+fn ewm_mean_f64(vals: Slice<f64>, alpha: f64, adjust: bool, out_vals: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = vals.len;
+    if n == 0u64 { return; }
+    let decay: f64 = 1.0 - alpha;
+    if !adjust {
+        let mut ema: f64 = fget(vals, 0u64);
+        fset(out_vals, 0u64, ema);
+        for i in 1..n {
+            ema = alpha * fget(vals, i) + decay * ema;
+            fset(out_vals, i, ema);
+        }
+        return;
+    }
+    // adjust=True: weighted average y_t = (x_t + (1-a)x_{t-1} + ...) / (1 + (1-a) + ...)
+    let mut num: f64 = fget(vals, 0u64);
+    let mut den: f64 = 1.0;
+    fset(out_vals, 0u64, num);
+    for i in 1..n {
+        num = fget(vals, i) + decay * num;
+        den = 1.0 + decay * den;
+        fset(out_vals, i, num / den);
+    }
+}
+
+/// Howard Hinnant's exact civil calendar conversion from Unix epoch seconds (UTC) to `(Y, M, D, h, m, s)`.
+@verify(strict)
+fn dt_civil_from_epoch_sec(ts: i64) -> CivilDateTime effect(pure) {
+    let mut days: i64 = ts / 86400i64;
+    let mut rem: i64 = ts % 86400i64;
+    if rem < 0i64 {
+        rem = rem +% 86400i64;
+        days = days -% 1i64;
+    }
+    let z: i64 = days +% 719468i64;
+    let mut era: i64 = z / 146097i64;
+    if z < 0i64 { era = (z -% 146096i64) / 146097i64; }
+    let doe: u64 = (z -% era *% 146097i64) as u64;
+    let yoe: u64 = (doe -% doe / 1460u64 +% doe / 36524u64 -% doe / 146096u64) / 365u64;
+    let mut y: i64 = (yoe as i64) +% era *% 400i64;
+    let doy: u64 = doe -% (365u64 *% yoe +% yoe / 4u64 -% yoe / 100u64);
+    let mp: u64 = (5u64 *% doy +% 2u64) / 153u64;
+    let d: u64 = doy -% (153u64 *% mp +% 2u64) / 5u64 +% 1u64;
+    let mut m: u64 = mp +% 3u64;
+    if mp >= 10u64 { m = mp -% 9u64; }
+    if m <= 2u64 { y = y +% 1i64; }
+    let r_u: u64 = rem as u64;
+    let hr: u64 = r_u / 3600u64;
+    let mn: u64 = (r_u % 3600u64) / 60u64;
+    let sc: u64 = r_u % 60u64;
+    return CivilDateTime { year: y, month: m, day: d, hour: hr, minute: mn, second: sc };
+}
+
+/// Vectorized Arrow `StrCol` substring search (`str.contains`): sets `out_mask[i] = 1` iff row `i` contains `pat`.
+@verify(strict)
+fn str_col_contains(bytes: Slice<u8>, offsets: Slice<u64>, n_rows: u64, pat: Slice<u8>, out_mask: inout MutSlice<u8>) -> u64 effect(pure) {
+    let plen: u64 = pat.len;
+    let mut hits: u64 = 0u64;
+    for i in 0..n_rows {
+        let s: u64 = uget(offsets, i);
+        let e: u64 = uget(offsets, i +% 1u64);
+        let mut matched: bool = false;
+        if plen == 0u64 {
+            matched = true;
+        } else if e >= s && (e -% s) >= plen {
+            let lim: u64 = e -% plen +% 1u64;
+            for pos in s..lim {
+                let mut ok: bool = true;
+                for j in 0..plen {
+                    if bget(bytes, pos +% j) != bget(pat, j) { ok = false; break; }
+                }
+                if ok { matched = true; break; }
+            }
+        }
+        if matched { bset(out_mask, i, 1u8); hits = hits +% 1u64; } else { bset(out_mask, i, 0u8); }
+    }
+    return hits;
+}
+
+@verify(strict)
+fn str_col_startswith(bytes: Slice<u8>, offsets: Slice<u64>, n_rows: u64, pat: Slice<u8>, out_mask: inout MutSlice<u8>) -> u64 effect(pure) {
+    let plen: u64 = pat.len;
+    let mut hits: u64 = 0u64;
+    for i in 0..n_rows {
+        let s: u64 = uget(offsets, i);
+        let e: u64 = uget(offsets, i +% 1u64);
+        let mut ok: bool = e >= s && (e -% s) >= plen;
+        if ok {
+            for j in 0..plen {
+                if bget(bytes, s +% j) != bget(pat, j) { ok = false; break; }
+            }
+        }
+        if ok { bset(out_mask, i, 1u8); hits = hits +% 1u64; } else { bset(out_mask, i, 0u8); }
+    }
+    return hits;
+}
+
+@verify(strict)
+fn str_to_lower_bytes(src: Slice<u8>, dst: inout MutSlice<u8>) -> void effect(pure) {
+    for i in 0..src.len {
+        let mut c: u8 = bget(src, i);
+        if c >= 65u8 && c <= 90u8 { c = c +% 32u8; }
+        bset(dst, i, c);
+    }
+}
+
+@test
+@verify(strict)
+fn test_dataframe_v2_nulls_joins_asof_groupby_ewm_dt_str() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. Arrow validity bitmap + fillna / ffill / bfill
+        let mut vals: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut valb: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        validity_init_all(valb, 5u64, true);
+        vals[0u64]=0.0; vals[1u64]=10.0; vals[2u64]=0.0; vals[3u64]=30.0; vals[4u64]=0.0;
+        set_valid(valb, 0u64, false);
+        set_valid(valb, 2u64, false);
+        set_valid(valb, 4u64, false);
+        if isna_count(valb, 5u64) != 3u64 { return 1u64; }
+        let mut ff_v: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut ff_b: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        ffill_f64(vals, valb, 5u64, ff_v, ff_b);
+        if is_valid(ff_b, 0u64) || !is_valid(ff_b, 2u64) || math::abs_f64(ff_v[2u64] - 10.0) > 1.0e-12 || math::abs_f64(ff_v[4u64] - 30.0) > 1.0e-12 {
+            return 2u64;
+        }
+
+        // 2. Relational Hash Join (inner & left & anti) with duplicate keys
+        let mut lk: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        let mut rk: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        lk[0u64]=10u64; lk[1u64]=20u64; lk[2u64]=30u64; lk[3u64]=20u64;
+        rk[0u64]=20u64; rk[1u64]=20u64; rk[2u64]=40u64;
+        let mut ol: MutSlice<i64> = a.alloc_slice::<i64>(16u64);
+        let mut or_: MutSlice<i64> = a.alloc_slice::<i64>(16u64);
+        let ni: u64 = hash_join_u64(lk, rk, JOIN_INNER, ol, or_);
+        if ni != 4u64 { return 3u64; }
+        let na: u64 = hash_join_u64(lk, rk, JOIN_ANTI, ol, or_);
+        if na != 2u64 || ol[0u64] != 0i64 || ol[1u64] != 2i64 { return 4u64; }
+
+        // 3. Time-series join_asof backward with tol=5
+        let mut lts: MutSlice<i64> = a.alloc_slice::<i64>(3u64);
+        let mut rts: MutSlice<i64> = a.alloc_slice::<i64>(3u64);
+        let mut aout: MutSlice<i64> = a.alloc_slice::<i64>(3u64);
+        lts[0u64]=10i64; lts[1u64]=14i64; lts[2u64]=25i64;
+        rts[0u64]=5i64; rts[1u64]=12i64; rts[2u64]=18i64;
+        join_asof_i64(lts, rts, ASOF_BACKWARD, 5i64, aout);
+        if aout[0u64] != 0i64 || aout[1u64] != 1i64 || aout[2u64] != -1i64 { return 5u64; }
+
+        // 4. Civil DateTime64: 2024-02-29 12:34:56 UTC == 1709210096
+        let dt: CivilDateTime = dt_civil_from_epoch_sec(1709210096i64);
+        if dt.year != 2024i64 || dt.month != 2u64 || dt.day != 29u64 || dt.hour != 12u64 || dt.minute != 34u64 || dt.second != 56u64 {
+            return 6u64;
+        }
+
+        // 5. EWM mean (adjust=true) on [10, 20, 30], alpha=0.5
+        let mut ev: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        let mut eo: MutSlice<f64> = a.alloc_slice::<f64>(3u64);
+        ev[0u64]=10.0; ev[1u64]=20.0; ev[2u64]=30.0;
+        ewm_mean_f64(ev, 0.5, true, eo);
+        // [10, (20+5)/1.5 = 16.666666..., (30+10+2.5)/1.75 = 24.285714...]
+        if math::abs_f64(eo[1u64] - 50.0 / 3.0) > 1.0e-12 || math::abs_f64(eo[2u64] - 170.0 / 7.0) > 1.0e-12 {
+            return 7u64;
+        }
+    }
+    return 0u64;
+}

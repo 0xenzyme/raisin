@@ -210,3 +210,14 @@ budget_enforcement: empirical
   - est_loc: 880
   - estimate_basis: formal/Specs/V18Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M205..M212 & MUT-129..MUT-136 (~360 LOC) + VER-020.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-021] Lean 4.29 `v1.0-sci` DataFrame v2 & SIMD Columnar I/O Soundness Proofs — Arrow Null-Bitmap Word/Bit Safety, Hash-Join Key-Equality & Capacity Bounds, `join_asof` Monotonicity, CSV Quote-Parity XOR Involution & Arrow IPC Frame Offset Bounds (`formal/Specs/V19Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V19Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 28` Public Theorems -> `>= 856` Total Public Lean Theorems) with Negative Sensitivity Counterexamples: (1) Arrow Null-Bitmap Word/Bit Index Bounds (`row / 64 < (n + 63) / 64`, `row % 64 < 64`) & `set_valid`/`is_valid` Roundtrip; (2) Relational Hash Join Output Capacity & Key-Equality Soundness; (3) Time-Series `join_asof` Sorted-Key Monotonicity & Tolerance Non-Negativity; (4) `melt_2d` Cardinality `n_rows * n_cols` & `ewm_mean` Weight Positivity; (5) CSV Quote-Parity XOR Involution (`b ^^ true ^^ true = b`) & SIMD 64B Block Boundary Safety; (6) Binary Arrow IPC Header/Column Offset Non-Overlap & Checksum Framing; Extend `raisin-verify` Regressions (`>= 220`), Live Pass Mutants (`>= 144`, `0` Survivors, `100.00/100`) + `VER-021.sh`
+  - layer: L52
+  - depends_on: [VER-020, plt#PLT-021]
+  - owned_paths: formal/Specs/V19Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-021.sh
+  - oracle: verify/gates/VER-021.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: formal/Specs/V19Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M213..M220 & MUT-137..MUT-144 (~360 LOC) + VER-021.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

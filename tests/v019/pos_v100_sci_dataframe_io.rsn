@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v019::pos_v100_sci_dataframe_io;
+
+import stdlib::math;
+import stdlib::dataframe_v2;
+import stdlib::io_table;
+
+@test
+@verify(checked)
+fn test_v100_sci_e2e_simd_csv_dataframe_v2_join_groupby_arrow_ipc() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. Parse multi-row SIMD CSV with nulls and scientific notation
+        let csv: Slice<u8> = b"grp,val\n1,10.0\n2,20.0\n1,\n2,40.0\n1,30.0\n";
+        let mut cols: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut valid: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let nr: u64 = io_table::csv_parse_f64_table(csv, 44u8, true, 2u64, 8u64, cols, valid);
+        if nr != 5u64 { return 1u64; }
+
+        // 2. Null-aware GroupBy on parsed columns: group 1 -> [10, null, 30] (cnt=2, sum=40, mean=20); group 2 -> [20, 40] (cnt=2, sum=60, mean=30)
+        let mut keys: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        let mut vals: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut vbit: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        vbit[0u64] = valid[1u64];
+        for i in 0..5u64 {
+            keys[i] = cols[i] as u64;
+            vals[i] = cols[8u64 +% i];
+        }
+        let mut gk: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        let mut gc: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        let mut gs: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gm: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gmin: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gmax: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gvar: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gstd: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gf: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut gl: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let ng: u64 = dataframe_v2::groupby_multi_agg_u64(keys, vals, vbit, gk, gc, gs, gm, gmin, gmax, gvar, gstd, gf, gl);
+        if ng != 2u64 || gc[0u64] != 2u64 || math::abs_f64(gs[0u64] - 40.0) > 1.0e-12 || math::abs_f64(gm[1u64] - 30.0) > 1.0e-12 {
+            return 2u64;
+        }
+
+        // 3. Round-trip CSV write -> re-parse & Arrow IPC write -> read
+        let mut out_csv: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let nbytes: u64 = io_table::csv_write_f64_table(cols, valid, 5u64, 2u64, 8u64, 44u8, out_csv);
+        if nbytes < 10u64 { return 3u64; }
+        let mut cols_rt: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut val_rt: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let nr2: u64 = io_table::csv_parse_f64_table(out_csv[0..nbytes], 44u8, false, 2u64, 8u64, cols_rt, val_rt);
+        if nr2 != 5u64 || math::abs_f64(cols_rt[8u64 +% 4u64] - 30.0) > 1.0e-12 { return 4u64; }
+
+        let fsize: u64 = io_table::arrow_ipc_frame_size(5u64, 2u64);
+        let mut ipc: MutSlice<u8> = a.alloc_slice::<u8>(fsize);
+        let _wb: u64 = io_table::arrow_ipc_write_f64_table(cols, valid, 5u64, 2u64, 8u64, ipc);
+        let mut r_out: u64 = 0u64;
+        let mut c_out: u64 = 0u64;
+        if io_table::arrow_ipc_read_f64_table(ipc, 8u64, cols_rt, val_rt, r_out, c_out) != 0i64 { return 5u64; }
+        if r_out != 5u64 || c_out != 2u64 || cols_rt[8u64 +% 3u64] != 40.0 { return 6u64; }
+    }
+    return 0u64;
+}

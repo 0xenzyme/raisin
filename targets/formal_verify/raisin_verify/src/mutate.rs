@@ -1744,6 +1744,36 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
             Some("v0.18 spatial::cdist_f64 BLAS dgemm Gram fast path exact to <1e-12".into())
         } else { None });
 
+    // ========================================================================
+    // Wave-20 v1.0-sci Industrial DataFrame v2 & SIMD Columnar I/O Mutants (MUT-137..MUT-144)
+    // ========================================================================
+    push(&mut results, "MUT-137", "v100_dataframe_v2", "v100_dataframe_v2_nulls_joins_asof_ewm_mutant",
+        eval_std("stdlib/dataframe_v2.rsn", "test_dataframe_v2_nulls_joins_asof_groupby_ewm_dt_str", "v1.0-sci stdlib::dataframe_v2 passes null bitmaps/joins/asof/ewm/dt strict O3"));
+    push(&mut results, "MUT-138", "v100_io_table", "v100_io_table_simd_csv_ndjson_arrow_ipc_mutant",
+        eval_std("stdlib/io_table.rsn", "test_io_table_simd_csv_ndjson_and_arrow_ipc_roundtrip", "v1.0-sci stdlib::io_table passes SIMD CSV/NDJSON/Arrow-IPC roundtrip at O3"));
+    push(&mut results, "MUT-139", "v100_e2e", "v100_sci_dataframe_io_e2e_mutant",
+        eval_std("tests/v019/pos_v100_sci_dataframe_io.rsn", "test_v100_sci_e2e_simd_csv_dataframe_v2_join_groupby_arrow_ipc", "v1.0-sci e2e CSV->DataFrame-v2->GroupBy->Arrow-IPC passes at O3"));
+    push(&mut results, "MUT-140", "v100_bitmap", "v100_multiword_arrow_bitmap_mutant",
+        if crate::regression::run_regression(Some("M216"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0-sci Arrow validity bitmap handles 130 rows across 3 u64 words".into())
+        } else { None });
+    push(&mut results, "MUT-141", "v100_joins", "v100_hash_join_all_modes_mutant",
+        if crate::regression::run_regression(Some("M217"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0-sci hash_join_u64 passes inner/outer/semi/anti cardinalities".into())
+        } else { None });
+    push(&mut results, "MUT-142", "v100_asof", "v100_join_asof_nearest_tol_mutant",
+        if crate::regression::run_regression(Some("M218"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0-sci join_asof_i64 nearest+tolerance matches Pandas merge_asof".into())
+        } else { None });
+    push(&mut results, "MUT-143", "v100_simd_csv", "v100_io_table_simd_eq_mask_ctz64_mutant",
+        if crate::regression::run_regression(Some("M219"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0-sci io_table CSV scanner lowers MirInst::EqMaskU8 + Ctz64".into())
+        } else { None });
+    push(&mut results, "MUT-144", "v100_ipc_corrupt", "v100_arrow_ipc_fail_closed_corrupt_mutant",
+        if crate::regression::run_regression(Some("M220"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0-sci Arrow IPC RIPC v1 rejects truncated/corrupt frames fail-closed".into())
+        } else { None });
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -2026,6 +2056,16 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "kdtree_midpoint_strict_split",
         "cross2d_antisymmetric",
         "buggy_kdtree_mid_eq_hi_nonterminating",
+        "validity_words_bounds",
+        "validity_set_true_read_true",
+        "buggy_validity_floor_div_oob",
+        "hash_join_pair_bounds",
+        "join_asof_backward_nonneg",
+        "buggy_asof_backward_accepts_future",
+        "csv_quote_xor_involution",
+        "csv_simd_64b_block_bounds",
+        "arrow_ipc_col_segment_bounds",
+        "buggy_arrow_ipc_truncated_header_rejected",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

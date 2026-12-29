@@ -219,3 +219,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 680
   - estimate_basis: wave19_v018_scipy_domains.json (~160 LOC) + GRAND_TABLE_V018.md (~140 LOC) + README.md update (~240 LOC) + M-020.sh (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-021] Wave-20 `v1.0-sci` Industrial Pandas/Polars DataFrame v2 (`stdlib::dataframe_v2`), Zero-Copy SIMD I/O (`stdlib::io_table`: CSV/TSV/NDJSON/Arrow IPC) & Final Scientific Stack Grand Audit (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Final v1.0-sci Stack (`plt#PLT-021` + `x86#X86-021` + `ver#VER-021`), Deliver Ring-0 Pure-`.rsn` Multi-Column Arrow-Validity `DataFrame` (Null Bitmaps, `fillna`/`ffill`/`bfill`/`dropna`, Relational Hash Joins `inner`/`left`/`right`/`outer`/`semi`/`anti`, Time-Series `join_asof`, Multi-Key Multi-Agg `groupby`, `pivot`/`melt`/`concat`/`drop_duplicates`, Multi-Key `sort_values`, `rolling`/`ewm`, Civil `DateTime64`, Vectorized `StrColV2` Ops) and `stdlib::io_table` (`simd::eq_mask_u8`+`bit::ctz64` SIMD CSV/TSV Parser & Writer, NDJSON Columnar Reader, Checksummed Binary Arrow IPC Frame Roundtrip), Verify `0` Failures Against Pandas 2.3.3 Differential Oracle, Record `verify/waves/wave20_v100_sci_dataframe_io.json`, Render & Lint Unified Per-Column Medal `verify/GRAND_TABLE_V100_SCI.md` & `README.md`, Audit All 8 Scientific Waves (`M-014`–`M-021`, `0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`), and Certify Complete `75/75` `b3ehive v3.3` Stack
+  - layer: L53
+  - depends_on: [M-020, x86#X86-021, ver#VER-021]
+  - owned_paths: verify/waves/wave20_v100_sci_dataframe_io.json, verify/GRAND_TABLE_V100_SCI.md, README.md, verify/gates/M-021.sh
+  - oracle: verify/gates/M-021.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 760
+  - estimate_basis: wave20_v100_sci_dataframe_io.json (~180 LOC) + unified 8-wave GRAND_TABLE_V100_SCI.md (~180 LOC) + README.md v1.0-sci closure (~240 LOC) + M-021.sh final Grand Audit (~160 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

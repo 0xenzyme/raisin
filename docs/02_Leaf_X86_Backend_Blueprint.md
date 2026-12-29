@@ -210,3 +210,14 @@ budget_enforcement: empirical
   - est_loc: 180
   - estimate_basis: X86-020.sh 4-mode 5-domain cross-compile & ISA audit (~180 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-021] Raisin `v1.0-sci` x86-64 Backend — DataFrame v2 & SIMD `eq_mask_u8`/`ctz64` CSV/Arrow-IPC 4-Mode Cross-Compilation & ISA Hygiene Audit (`targets/x86_backend/raisin_x86/`): Verify `stdlib/{dataframe_v2,io_table}.rsn` and full scientific stack compile cleanly across `scalar`, `avx2`, `avx512`, `dispatch` (`ET_EXEC` + `--debug-info` + `ET_REL`) with hardware `simd::eq_mask_u8`+`bit::ctz64` CSV scanning, strict ISA hygiene (`0` YMM/ZMM in `scalar`, `0` ZMM in `avx2`), and full corpus differential test + `X86-021.sh`
+  - layer: L52
+  - depends_on: [X86-020, plt#PLT-021]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-021.sh
+  - oracle: verify/gates/X86-021.sh
+  - tier: T3
+  - budget: loc<1200
+  - est_loc: 180
+  - estimate_basis: X86-021.sh 4-mode DataFrame v2 + SIMD I/O cross-compile & ISA audit (~180 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

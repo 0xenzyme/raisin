@@ -3434,6 +3434,144 @@ fn run() -> u64 effect(pure) {
     MutationResult { id: 212, name: "v018_spatial_cdist_blas_dgemm_gram_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
 }
 
+fn m213() -> MutationResult { eval_stdlib_strict_o0_o3(213, "v100_stdlib_dataframe_v2_nulls_joins_asof_ewm_dt_o0_o3", "../../../stdlib/dataframe_v2.rsn", "test_dataframe_v2_nulls_joins_asof_groupby_ewm_dt_str") }
+fn m214() -> MutationResult { eval_stdlib_strict_o0_o3(214, "v100_stdlib_io_table_simd_csv_ndjson_arrow_ipc_o0_o3", "../../../stdlib/io_table.rsn", "test_io_table_simd_csv_ndjson_and_arrow_ipc_roundtrip") }
+fn m215() -> MutationResult { eval_stdlib_strict_o0_o3(215, "v100_pos_dataframe_io_e2e_pipeline_o0_o3", "../../../tests/v019/pos_v100_sci_dataframe_io.rsn", "test_v100_sci_e2e_simd_csv_dataframe_v2_join_groupby_arrow_ipc") }
+fn m216() -> MutationResult {
+    // Verify Arrow validity bitmap spans multiple 64-bit words (rows 0..130)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m216_bitmap;
+import stdlib::dataframe_v2;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(8192u64) {
+        let nw: u64 = dataframe_v2::validity_words(130u64);
+        if nw != 3u64 { return 1u64; }
+        let mut vb: MutSlice<u64> = a.alloc_slice::<u64>(nw);
+        dataframe_v2::validity_init_all(vb, 130u64, true);
+        dataframe_v2::set_valid(vb, 0u64, false);
+        dataframe_v2::set_valid(vb, 64u64, false);
+        dataframe_v2::set_valid(vb, 129u64, false);
+        if dataframe_v2::isna_count(vb, 130u64) == 3u64 && !dataframe_v2::is_valid(vb, 64u64) && dataframe_v2::is_valid(vb, 63u64) {
+            return 0u64;
+        }
+    }
+    return 2u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m216", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 216, name: "v100_dataframe_v2_multiword_arrow_bitmap_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m217() -> MutationResult {
+    // Verify hash_join_u64 left/right/outer/semi/anti semantics
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m217_joins;
+import stdlib::dataframe_v2;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(32768u64) {
+        let mut lk: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        let mut rk: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        lk[0u64]=1u64; lk[1u64]=2u64; lk[2u64]=3u64;
+        rk[0u64]=2u64; rk[1u64]=3u64; rk[2u64]=4u64;
+        let mut ol: MutSlice<i64> = a.alloc_slice::<i64>(16u64);
+        let mut or_: MutSlice<i64> = a.alloc_slice::<i64>(16u64);
+        if dataframe_v2::hash_join_u64(lk, rk, dataframe_v2::JOIN_INNER, ol, or_) != 2u64 { return 1u64; }
+        if dataframe_v2::hash_join_u64(lk, rk, dataframe_v2::JOIN_OUTER, ol, or_) != 4u64 { return 2u64; }
+        if dataframe_v2::hash_join_u64(lk, rk, dataframe_v2::JOIN_SEMI, ol, or_) != 2u64 { return 3u64; }
+        if dataframe_v2::hash_join_u64(lk, rk, dataframe_v2::JOIN_ANTI, ol, or_) != 1u64 { return 4u64; }
+    }
+    return 0u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m217", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 217, name: "v100_dataframe_v2_hash_join_all_modes_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m218() -> MutationResult {
+    // Verify join_asof backward/forward/nearest & tolerance enforcement
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m218_asof;
+import stdlib::dataframe_v2;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(8192u64) {
+        let mut lt: MutSlice<i64> = a.alloc_slice::<i64>(3u64);
+        let mut rt: MutSlice<i64> = a.alloc_slice::<i64>(3u64);
+        let mut ao: MutSlice<i64> = a.alloc_slice::<i64>(3u64);
+        lt[0u64]=10i64; lt[1u64]=20i64; lt[2u64]=30i64;
+        rt[0u64]=8i64; rt[1u64]=21i64; rt[2u64]=50i64;
+        dataframe_v2::join_asof_i64(lt, rt, dataframe_v2::ASOF_NEAREST, 3i64, ao);
+        if ao[0u64] == 0i64 && ao[1u64] == 1i64 && ao[2u64] == -1i64 { return 0u64; }
+    }
+    return 1u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m218", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 218, name: "v100_dataframe_v2_join_asof_nearest_tol_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m219() -> MutationResult {
+    // Verify io_table::csv_scan_structural_simd lowers MirInst::EqMaskU8 + Ctz64 and handles >64B quoted CSV!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/io_table.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let has_eq_mask = m.funcs.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.insts.iter())
+        .any(|i| matches!(i, raisin_core::MirInst::SimdEqMaskU8 { .. }));
+    let has_ctz = m.funcs.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.insts.iter())
+        .any(|i| matches!(i, raisin_core::MirInst::BitCtz64 { .. }));
+    MutationResult { id: 219, name: "v100_io_table_simd_eq_mask_u8_and_ctz64_lowering", killed: ps.unproven_ops == 0 && has_eq_mask && has_ctz, detail: format!("unp={} eq_mask={} ctz={}", ps.unproven_ops, has_eq_mask, has_ctz) }
+}
+fn m220() -> MutationResult {
+    // Verify Arrow IPC RIPC v1 fails closed on truncated/corrupt frames
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m220_ipc_corrupt;
+import stdlib::io_table;
+@verify(checked)
+fn run() -> u64 effect(pure) {
+    arena a(8192u64) {
+        let bad: Slice<u8> = b"BAD_SHORT_FRAME";
+        let mut c: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        let mut v: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        let mut ro: u64 = 0u64;
+        let mut co: u64 = 0u64;
+        if io_table::arrow_ipc_read_f64_table(bad, 4u64, c, v, ro, co) == -1i64 { return 0u64; }
+    }
+    return 1u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m220", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 220, name: "v100_io_table_arrow_ipc_fail_closed_corrupt", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3647,6 +3785,14 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 210, name: "v018_pos_scipy_domains_e2e_pipeline_o0_o3", run: m210 },
     RegressionCase { id: 211, name: "v018_integrate_gk15_rodata_tables_strict", run: m211 },
     RegressionCase { id: 212, name: "v018_spatial_cdist_blas_dgemm_gram_strict", run: m212 },
+    RegressionCase { id: 213, name: "v100_stdlib_dataframe_v2_nulls_joins_asof_ewm_dt_o0_o3", run: m213 },
+    RegressionCase { id: 214, name: "v100_stdlib_io_table_simd_csv_ndjson_arrow_ipc_o0_o3", run: m214 },
+    RegressionCase { id: 215, name: "v100_pos_dataframe_io_e2e_pipeline_o0_o3", run: m215 },
+    RegressionCase { id: 216, name: "v100_dataframe_v2_multiword_arrow_bitmap_strict", run: m216 },
+    RegressionCase { id: 217, name: "v100_dataframe_v2_hash_join_all_modes_strict", run: m217 },
+    RegressionCase { id: 218, name: "v100_dataframe_v2_join_asof_nearest_tol_strict", run: m218 },
+    RegressionCase { id: 219, name: "v100_io_table_simd_eq_mask_u8_and_ctz64_lowering", run: m219 },
+    RegressionCase { id: 220, name: "v100_io_table_arrow_ipc_fail_closed_corrupt", run: m220 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

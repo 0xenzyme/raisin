@@ -228,3 +228,15 @@ budget_enforcement: empirical
   - estimate_basis: optimize (~850) + integrate (~750) + interpolate (~700) + signal (~850) + spatial (~750) + tests/v018 & PLT-020.sh (~200)
   - capability: raisin_v018_scipy_domains_opt_int_interp_sig_spatial
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-021] Raisin `v1.0-sci` Industrial DataFrame v2 & Zero-Copy SIMD Columnar I/O Pure-`.rsn` Stdlib (`stdlib/dataframe_v2.rsn`, `stdlib/io_table.rsn`, `tests/v019/`): Execute Wave-20 per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) `stdlib/dataframe_v2.rsn` (Arrow bit-packed `validity: MutSlice<u64>` null bitmaps, `fillna`/`ffill`/`bfill`/`dropna`, relational hash joins `inner`/`left`/`right`/`outer`/`semi`/`anti`, time-series `join_asof` backward/forward/nearest with tolerance, null-aware multi-key multi-agg `groupby`, `pivot`/`melt`/`concat`/`drop_duplicates`, multi-key stable `sort_values`, `rolling_mean`/`rolling_std`/`ewm_mean`, Hinnant civil `DateTime64`, vectorized `StrColV2` ops); (2) `stdlib/io_table.rsn` (`simd::eq_mask_u8`+`bit::ctz64` SIMD CSV/TSV parser & writer with quotes/escapes/nulls, NDJSON columnar extractor, checksummed binary Arrow IPC columnar serializer & deserializer) + `tests/v019/` & `PLT-021.sh`
+  - layer: L51
+  - depends_on: [PLT-020]
+  - owned_paths: stdlib/, tests/v019/, verify/gates/PLT-021.sh
+  - oracle: verify/gates/PLT-021.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 2100
+  - estimate_basis: stdlib/dataframe_v2.rsn (~1,050 LOC) + stdlib/io_table.rsn (~800 LOC) + tests/v019/ & PLT-021.sh (~250 LOC)
+  - capability: raisin_v100_sci_dataframe_v2_simd_io_complete
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

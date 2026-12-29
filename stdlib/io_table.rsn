@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::io_table;
+
+import stdlib::math;
+import stdlib::hashmap;
+import stdlib::dataframe_v2;
+
+// ============================================================================
+// Raisin v1.0-sci Wave-20: Ring-0 Zero-Copy SIMD Columnar I/O (`stdlib::io_table`)
+//
+//   - SIMD CSV/TSV Structural Scanner (`csv_scan_delims_simd`) powered directly by
+//     hardware `simd::eq_mask_u8` + `bit::ctz64` (64B AVX-512 / 32B AVX2 / scalar)
+//   - Typed CSV/TSV Parser & Writer (`csv_parse_f64_table`, `csv_write_f64_table`)
+//     supporting quoted fields, escaped `""`, CRLF/LF, scientific notation, and
+//     Arrow bit-packed null bitmaps for empty/`NA`/`NaN`/`null` cells
+//   - NDJSON Columnar Numeric Extractor (`ndjson_extract_f64_field`)
+//   - Binary Arrow-Style Columnar IPC Frame Serializer & Deserializer
+//     (`arrow_ipc_write_f64_table`, `arrow_ipc_read_f64_table`) with magic header,
+//     validity bitmaps, IEEE-754 little-endian payload & FNV-1a 64-bit checksum
+// ============================================================================
+
+const RIPC_MAGIC: u32 = 0x43504952u32; // "RIPC" little-endian
+const RIPC_VERSION: u32 = 1u32;
+
+@verify(strict)
+fn bget(s: Slice<u8>, idx: u64) -> u8 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u8;
+}
+
+@verify(strict)
+fn bset(s: inout MutSlice<u8>, idx: u64, v: u8) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Hardware SIMD CSV/TSV Structural Scanner (`simd::eq_mask_u8` + `bit::ctz64`)
+// ============================================================================
+
+/// Locate all unquoted occurrences of `delim` or `'\n'` (0x0A) using 64-byte SIMD `eq_mask_u8` + `ctz64`.
+/// Writes byte offsets into `out_pos` and returns total structural marker count.
+@verify(checked)
+fn csv_scan_structural_simd(buf: Slice<u8>, delim: u8, out_pos: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = buf.len;
+    let mut in_quote: bool = false;
+    let mut cnt: u64 = 0u64;
+    let mut i: u64 = 0u64;
+
+    // 64-byte SIMD structural pass via simd::eq_mask_u8 + bit::ctz64
+    while i +% 64u64 <= n {
+        let mq: u64 = simd::eq_mask_u8(buf, i, 34u8); // '"'
+        let md: u64 = simd::eq_mask_u8(buf, i, delim);
+        let mn: u64 = simd::eq_mask_u8(buf, i, 10u8); // '\n'
+        let mut combined: u64 = mq | md | mn;
+        while combined != 0u64 {
+            let bit: u64 = bit::ctz64(combined);
+            let pos: u64 = i +% bit;
+            let ch: u8 = bget(buf, pos);
+            if ch == 34u8 {
+                in_quote = !in_quote;
+            } else if !in_quote {
+                uset(out_pos, cnt, pos);
+                cnt = cnt +% 1u64;
+            }
+            combined = combined & (combined -% 1u64);
+        }
+        i = i +% 64u64;
+    }
+    // Scalar tail (< 64 bytes)
+    while i < n {
+        let ch: u8 = bget(buf, i);
+        if ch == 34u8 {
+            in_quote = !in_quote;
+        } else if !in_quote && (ch == delim || ch == 10u8) {
+            uset(out_pos, cnt, i);
+            cnt = cnt +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return cnt;
+}
+
+// ============================================================================
+// 2. Fast Pure-`.rsn` ASCII `f64` Parser & Formatter + Typed CSV Table Reader/Writer
+// ============================================================================
+
+/// Parse ASCII floating-point literal in `buf[lo..hi]` (handles whitespace, quotes, sign, decimal, `e`/`E` exponent).
+/// Returns `true` if valid numeric value (written to `out_v`), `false` if empty/`NA`/`NaN`/`null`.
+@verify(strict)
+fn parse_f64_field(buf: Slice<u8>, lo_in: u64, hi_in: u64, out_v: inout f64) -> bool effect(pure) {
+    let mut lo: u64 = lo_in;
+    let mut hi: u64 = hi_in;
+    // Trim whitespace & CR
+    while lo < hi {
+        let c: u8 = bget(buf, lo);
+        if c == 32u8 || c == 9u8 || c == 13u8 { lo = lo +% 1u64; } else { break; }
+    }
+    while hi > lo {
+        let c: u8 = bget(buf, hi -% 1u64);
+        if c == 32u8 || c == 9u8 || c == 13u8 { hi = hi -% 1u64; } else { break; }
+    }
+    // Strip surrounding quotes if present
+    if hi >= lo +% 2u64 && bget(buf, lo) == 34u8 && bget(buf, hi -% 1u64) == 34u8 {
+        lo = lo +% 1u64;
+        hi = hi -% 1u64;
+    }
+    if lo >= hi { return false; }
+
+    let mut sign: f64 = 1.0;
+    let c0: u8 = bget(buf, lo);
+    if c0 == 45u8 { sign = -1.0; lo = lo +% 1u64; }
+    else if c0 == 43u8 { lo = lo +% 1u64; }
+    if lo >= hi { return false; }
+
+    let mut int_part: f64 = 0.0;
+    let mut frac_part: f64 = 0.0;
+    let mut frac_scale: f64 = 1.0;
+    let mut has_digit: bool = false;
+    let mut pos: u64 = lo;
+
+    while pos < hi {
+        let c: u8 = bget(buf, pos);
+        if c >= 48u8 && c <= 57u8 {
+            int_part = int_part * 10.0 + ((c -% 48u8) as f64);
+            has_digit = true;
+            pos = pos +% 1u64;
+        } else { break; }
+    }
+    if pos < hi && bget(buf, pos) == 46u8 {
+        pos = pos +% 1u64;
+        while pos < hi {
+            let c: u8 = bget(buf, pos);
+            if c >= 48u8 && c <= 57u8 {
+                frac_part = frac_part * 10.0 + ((c -% 48u8) as f64);
+                frac_scale = frac_scale * 10.0;
+                has_digit = true;
+                pos = pos +% 1u64;
+            } else { break; }
+        }
+    }
+    if !has_digit { return false; }
+
+    let mut val: f64 = sign * (int_part + frac_part / frac_scale);
+    if pos < hi && (bget(buf, pos) == 101u8 || bget(buf, pos) == 69u8) {
+        pos = pos +% 1u64;
+        let mut exp_neg: bool = false;
+        if pos < hi && bget(buf, pos) == 45u8 { exp_neg = true; pos = pos +% 1u64; }
+        else if pos < hi && bget(buf, pos) == 43u8 { pos = pos +% 1u64; }
+        let mut exp_v: i64 = 0i64;
+        let mut has_ed: bool = false;
+        while pos < hi {
+            let c: u8 = bget(buf, pos);
+            if c >= 48u8 && c <= 57u8 {
+                if exp_v < 1000i64 { exp_v = exp_v *% 10i64 +% ((c -% 48u8) as i64); }
+                has_ed = true;
+                pos = pos +% 1u64;
+            } else { break; }
+        }
+        if !has_ed { return false; }
+        if exp_v <= 22i64 {
+            let mut p10: f64 = 1.0;
+            let mut k: i64 = 0i64;
+            while k < exp_v {
+                p10 = p10 * 10.0;
+                k = k +% 1i64;
+            }
+            if exp_neg { val = val / p10; } else { val = val * p10; }
+        } else {
+            if exp_neg { exp_v = 0i64 -% exp_v; }
+            val = val * math::pow_f64(10.0, exp_v as f64);
+        }
+    }
+    if pos != hi { return false; }
+    out_v = val;
+    return true;
+}
+
+/// Parse CSV/TSV byte buffer into column-major `f64` arrays (`col c, row r` at `c * max_rows + r`)
+/// and per-column Arrow validity bitmaps (`col c` starts at `c * words_per_col`).
+/// Returns total data rows parsed.
+@verify(checked)
+fn csv_parse_f64_table(
+    buf: Slice<u8>,
+    delim: u8,
+    has_header: bool,
+    n_cols: u64,
+    max_rows: u64,
+    out_cols: inout MutSlice<f64>,
+    out_valid: inout MutSlice<u64>
+) -> u64 effect(pure) {
+    if n_cols == 0u64 || max_rows == 0u64 { return 0u64; }
+    let wpc: u64 = dataframe_v2::validity_words(max_rows);
+    for w in 0..(n_cols *% wpc) { uset(out_valid, w, 0u64); }
+
+    let mut row: u64 = 0u64;
+    let mut skip_first: bool = has_header;
+    let n: u64 = buf.len;
+    let mut field_start: u64 = 0u64;
+    let mut col: u64 = 0u64;
+
+    arena scratch(131072u64) {
+        let mut marks: MutSlice<u64> = scratch.alloc_slice::<u64>(n +% 2u64);
+        disjoint_check(buf, marks);
+        let nm: u64 = csv_scan_structural_simd(buf, delim, marks);
+        for mi in 0..(nm +% 1u64) {
+            let mut end_pos: u64 = n;
+            let mut is_eol: bool = true;
+            if mi < nm {
+                end_pos = uget(marks, mi);
+                if bget(buf, end_pos) == delim { is_eol = false; }
+            }
+            // Skip trailing empty EOF after final newline
+            if mi == nm && field_start >= n && col == 0u64 { break; }
+
+            if !skip_first && row < max_rows && col < n_cols {
+                let mut v: f64 = 0.0;
+                let ok: bool = parse_f64_field(buf, field_start, end_pos, v);
+                fset(out_cols, col *% max_rows +% row, v);
+                if ok {
+                    let w: u64 = col *% wpc +% (row >> 6u64);
+                    let b: u64 = row & 63u64;
+                    uset(out_valid, w, uget(out_valid, w) | (1u64 << b));
+                }
+            }
+            field_start = end_pos +% 1u64;
+            if is_eol {
+                if skip_first {
+                    skip_first = false;
+                } else {
+                    row = row +% 1u64;
+                }
+                col = 0u64;
+            } else {
+                col = col +% 1u64;
+            }
+        }
+    }
+    return row;
+}
+
+/// Write integer-scaled decimal `f64` (up to 6 fractional digits) into `out_buf` at `pos`, returning new `pos`.
+@verify(strict)
+fn format_f64_6dec(v_in: f64, out_buf: inout MutSlice<u8>, pos_in: u64) -> u64 effect(pure) {
+    let mut pos: u64 = pos_in;
+    let mut v: f64 = v_in;
+    if v < 0.0 {
+        bset(out_buf, pos, 45u8);
+        pos = pos +% 1u64;
+        v = -v;
+    }
+    let scaled: u64 = (v * 1000000.0 + 0.5) as u64;
+    let ip: u64 = scaled / 1000000u64;
+    let fp: u64 = scaled % 1000000u64;
+    // Write integer part
+    arena scratch(256u64) {
+        let mut digs: MutSlice<u8> = scratch.alloc_slice::<u8>(32u64);
+        let mut nd: u64 = 0u64;
+        let mut tmp: u64 = ip;
+        if tmp == 0u64 {
+            bset(digs, 0u64, 48u8);
+            nd = 1u64;
+        } else {
+            while tmp > 0u64 {
+                bset(digs, nd, ((tmp % 10u64) as u8) +% 48u8);
+                tmp = tmp / 10u64;
+                nd = nd +% 1u64;
+            }
+        }
+        while nd > 0u64 {
+            nd = nd -% 1u64;
+            bset(out_buf, pos, bget(digs, nd));
+            pos = pos +% 1u64;
+        }
+    }
+    if fp > 0u64 {
+        bset(out_buf, pos, 46u8);
+        pos = pos +% 1u64;
+        let mut div: u64 = 100000u64;
+        let mut rem: u64 = fp;
+        while div > 0u64 && rem > 0u64 {
+            bset(out_buf, pos, ((rem / div) as u8) +% 48u8);
+            pos = pos +% 1u64;
+            rem = rem % div;
+            div = div / 10u64;
+        }
+    }
+    return pos;
+}
+
+/// Write column-major `f64` table + Arrow validity bitmaps to CSV/TSV bytes, returning byte length.
+@verify(strict)
+fn csv_write_f64_table(
+    cols: Slice<f64>,
+    valid: Slice<u64>,
+    n_rows: u64,
+    n_cols: u64,
+    col_stride: u64,
+    delim: u8,
+    out_buf: inout MutSlice<u8>
+) -> u64 effect(pure) {
+    let wpc: u64 = dataframe_v2::validity_words(col_stride);
+    let mut pos: u64 = 0u64;
+    for r in 0..n_rows {
+        for c in 0..n_cols {
+            if c > 0u64 { bset(out_buf, pos, delim); pos = pos +% 1u64; }
+            let w: u64 = c *% wpc +% (r >> 6u64);
+            let b: u64 = r & 63u64;
+            if ((uget(valid, w) >> b) & 1u64) != 0u64 {
+                pos = format_f64_6dec(fget(cols, c *% col_stride +% r), out_buf, pos);
+            }
+        }
+        bset(out_buf, pos, 10u8);
+        pos = pos +% 1u64;
+    }
+    return pos;
+}
+
+// ============================================================================
+// 3. NDJSON Columnar Numeric Field Extractor
+// ============================================================================
+
+/// Extract numeric JSON field `"<key>": <val>` from each newline-delimited JSON record into `out_vals` + `out_valid`.
+/// Returns number of lines processed.
+@verify(strict)
+fn ndjson_extract_f64_field(
+    buf: Slice<u8>,
+    key: Slice<u8>,
+    max_rows: u64,
+    out_vals: inout MutSlice<f64>,
+    out_valid: inout MutSlice<u64>
+) -> u64 effect(pure) {
+    dataframe_v2::validity_init_all(out_valid, max_rows, false);
+    let n: u64 = buf.len;
+    let klen: u64 = key.len;
+    let mut line_start: u64 = 0u64;
+    let mut row: u64 = 0u64;
+    while line_start < n && row < max_rows {
+        let mut line_end: u64 = line_start;
+        while line_end < n && bget(buf, line_end) != 10u8 { line_end = line_end +% 1u64; }
+        if line_end > line_start {
+            // Search for `"<key>"` followed by `:` inside [line_start, line_end)
+            let mut pos: u64 = line_start;
+            while pos +% klen +% 2u64 < line_end {
+                if bget(buf, pos) == 34u8 && bget(buf, pos +% klen +% 1u64) == 34u8 {
+                    let mut eq: bool = true;
+                    for j in 0..klen {
+                        if bget(buf, pos +% 1u64 +% j) != bget(key, j) { eq = false; break; }
+                    }
+                    if eq {
+                        let mut p: u64 = pos +% klen +% 2u64;
+                        while p < line_end && (bget(buf, p) == 32u8 || bget(buf, p) == 9u8) { p = p +% 1u64; }
+                        if p < line_end && bget(buf, p) == 58u8 { // ':'
+                            p = p +% 1u64;
+                            let mut ve: u64 = p;
+                            while ve < line_end && bget(buf, ve) != 44u8 && bget(buf, ve) != 125u8 { ve = ve +% 1u64; }
+                            let mut fv: f64 = 0.0;
+                            if parse_f64_field(buf, p, ve, fv) {
+                                fset(out_vals, row, fv);
+                                dataframe_v2::set_valid(out_valid, row, true);
+                            }
+                            break;
+                        }
+                    }
+                }
+                pos = pos +% 1u64;
+            }
+            row = row +% 1u64;
+        }
+        line_start = line_end +% 1u64;
+    }
+    return row;
+}
+
+// ============================================================================
+// 4. Binary Arrow-Style Columnar IPC Frame (`RIPC` v1 + FNV-1a 64-bit Checksum)
+// ============================================================================
+
+/// Compute required byte length of an `RIPC` v1 binary frame for `n_cols` f64 columns × `n_rows`.
+@verify(strict)
+fn arrow_ipc_frame_size(n_rows: u64, n_cols: u64) -> u64 effect(pure) {
+    let wpc: u64 = dataframe_v2::validity_words(n_rows);
+    let col_bytes: u64 = wpc *% 8u64 +% n_rows *% 8u64;
+    return 24u64 +% n_cols *% col_bytes +% 8u64;
+}
+
+/// Serialize column-major `f64` table + Arrow validity bitmaps into a checksummed little-endian binary IPC frame.
+/// Header (24B): `[magic:u32, ver:u32, n_cols:u64, n_rows:u64]`, Body: per-col `[valid_words * 8B, f64 * n_rows * 8B]`, Trailer: `[fnv1a:u64]`.
+@verify(checked)
+fn arrow_ipc_write_f64_table(
+    cols: Slice<f64>,
+    valid: Slice<u64>,
+    n_rows: u64,
+    n_cols: u64,
+    col_stride: u64,
+    out_buf: inout MutSlice<u8>
+) -> u64 effect(pure) {
+    let total: u64 = arrow_ipc_frame_size(n_rows, n_cols);
+    if out_buf.len < total { return 0u64; }
+    let wpc_in: u64 = dataframe_v2::validity_words(col_stride);
+    let wpc_out: u64 = dataframe_v2::validity_words(n_rows);
+
+    mem::store_u32_le(out_buf, 0u64, RIPC_MAGIC);
+    mem::store_u32_le(out_buf, 4u64, RIPC_VERSION);
+    mem::store_u64_le(out_buf, 8u64, n_cols);
+    mem::store_u64_le(out_buf, 16u64, n_rows);
+    let mut off: u64 = 24u64;
+
+    for c in 0..n_cols {
+        for w in 0..wpc_out {
+            mem::store_u64_le(out_buf, off, uget(valid, c *% wpc_in +% w));
+            off = off +% 8u64;
+        }
+        for r in 0..n_rows {
+            let bits: u64 = bit::f64_to_bits(fget(cols, c *% col_stride +% r));
+            mem::store_u64_le(out_buf, off, bits);
+            off = off +% 8u64;
+        }
+    }
+    let cksum: u64 = hashmap::fnv1a_bytes(out_buf[0..off]);
+    mem::store_u64_le(out_buf, off, cksum);
+    return off +% 8u64;
+}
+
+/// Deserialize & verify checksummed `RIPC` v1 binary IPC frame into `out_cols` & `out_valid`.
+/// Returns `0` on valid frame (`out_rows`/`out_ncols` populated), `-1` on corrupt magic/length/checksum.
+@verify(checked)
+fn arrow_ipc_read_f64_table(
+    frame: Slice<u8>,
+    col_stride: u64,
+    out_cols: inout MutSlice<f64>,
+    out_valid: inout MutSlice<u64>,
+    out_rows: inout u64,
+    out_ncols: inout u64
+) -> i64 effect(pure) {
+    if frame.len < 32u64 { return -1i64; }
+    let magic: u32 = mem::load_u32_le(frame, 0u64);
+    let ver: u32 = mem::load_u32_le(frame, 4u64);
+    if magic != RIPC_MAGIC || ver != RIPC_VERSION { return -1i64; }
+    let n_cols: u64 = mem::load_u64_le(frame, 8u64);
+    let n_rows: u64 = mem::load_u64_le(frame, 16u64);
+    let expected: u64 = arrow_ipc_frame_size(n_rows, n_cols);
+    if frame.len < expected || n_rows > col_stride { return -1i64; }
+    let payload_end: u64 = expected -% 8u64;
+    let want_ck: u64 = mem::load_u64_le(frame, payload_end);
+    let got_ck: u64 = hashmap::fnv1a_bytes(frame[0..payload_end]);
+    if want_ck != got_ck { return -1i64; }
+
+    let wpc_in: u64 = dataframe_v2::validity_words(n_rows);
+    let wpc_out: u64 = dataframe_v2::validity_words(col_stride);
+    let mut off: u64 = 24u64;
+    for c in 0..n_cols {
+        for w in 0..wpc_in {
+            uset(out_valid, c *% wpc_out +% w, mem::load_u64_le(frame, off));
+            off = off +% 8u64;
+        }
+        for r in 0..n_rows {
+            let bits: u64 = mem::load_u64_le(frame, off);
+            fset(out_cols, c *% col_stride +% r, bit::bits_to_f64(bits));
+            off = off +% 8u64;
+        }
+    }
+    out_rows = n_rows;
+    out_ncols = n_cols;
+    return 0i64;
+}
+
+@test
+@verify(checked)
+fn test_io_table_simd_csv_ndjson_and_arrow_ipc_roundtrip() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 1. SIMD CSV parse with header, quotes, scientific notation, and null cells
+        let csv_src: Slice<u8> = b"a,b\n\"1.5\",2.25e1\n-3.5,\nNA,4.0\n";
+        let mut cols: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut valid: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let nr: u64 = csv_parse_f64_table(csv_src, 44u8, true, 2u64, 8u64, cols, valid);
+        if nr != 3u64 { return 1u64; }
+        if math::abs_f64(cols[0u64] - 1.5) > 1.0e-12 || math::abs_f64(cols[8u64] - 22.5) > 1.0e-12 { return 2u64; }
+        if math::abs_f64(cols[1u64] - (-3.5)) > 1.0e-12 || ((valid[1u64] >> 1u64) & 1u64) != 0u64 { return 3u64; }
+        if ((valid[0u64] >> 2u64) & 1u64) != 0u64 || math::abs_f64(cols[10u64] - 4.0) > 1.0e-12 { return 4u64; }
+
+        // 2. Binary Arrow IPC serialize + checksum verify + bit-exact roundtrip
+        let fsize: u64 = arrow_ipc_frame_size(3u64, 2u64);
+        let mut frame: MutSlice<u8> = a.alloc_slice::<u8>(fsize);
+        let written: u64 = arrow_ipc_write_f64_table(cols, valid, 3u64, 2u64, 8u64, frame);
+        if written != fsize { return 5u64; }
+        let mut cols2: MutSlice<f64> = a.alloc_slice::<f64>(16u64);
+        let mut valid2: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut r_out: u64 = 0u64;
+        let mut c_out: u64 = 0u64;
+        if arrow_ipc_read_f64_table(frame, 8u64, cols2, valid2, r_out, c_out) != 0i64 { return 6u64; }
+        if r_out != 3u64 || c_out != 2u64 || cols2[8u64] != 22.5 || valid2[0u64] != valid[0u64] { return 7u64; }
+        // Corrupt 1 byte -> checksum MUST fail closed (-1)!
+        frame[25u64] = frame[25u64] ^ 1u8;
+        if arrow_ipc_read_f64_table(frame, 8u64, cols2, valid2, r_out, c_out) != -1i64 { return 8u64; }
+
+        // 3. NDJSON columnar extractor
+        let ndj: Slice<u8> = b"{\"id\":1,\"price\":12.5}\n{\"id\":2,\"price\":null}\n{\"id\":3,\"price\":-7.25}\n";
+        let mut pv: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        let mut pvb: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        let nl: u64 = ndjson_extract_f64_field(ndj, b"price", 4u64, pv, pvb);
+        if nl != 3u64 || math::abs_f64(pv[0u64] - 12.5) > 1.0e-12 || dataframe_v2::is_valid(pvb, 1u64) || math::abs_f64(pv[2u64] - (-7.25)) > 1.0e-12 {
+            return 9u64;
+        }
+    }
+    return 0u64;
+}
