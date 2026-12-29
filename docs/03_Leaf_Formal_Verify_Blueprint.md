@@ -188,3 +188,14 @@ budget_enforcement: empirical
   - est_loc: 880
   - estimate_basis: formal/Specs/V16Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M193..M198 & MUT-117..MUT-122 (~360 LOC) + VER-018.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-019] Lean 4.29 `v0.17` Special Functions & Statistics Soundness Proofs — Domain-Split Coverage, CDF/SF Complementarity, `logsumexp` Shift Invariance, `rankdata` Tie-Averaging Bounds & Binomial/Pascal Identities (`formal/Specs/V17Soundness.lean`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V17Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only, `>= 24` Public Theorems) with Negative Sensitivity Counterexamples: (1) Domain-Split Range Reduction Coverage Without Gaps (`erf`/`gammainc`/`betainc`/`bessel`); (2) Probability Complementarity `cdf + sf = 1` & `[0, 1]` Clamping Invariants; (3) `logsumexp` Shift Invariance & Overflow-Free Non-Positive Shifted Exponents (`x_i - m <= 0`); (4) `rankdata` 1-Based Tie-Averaging Bounds & Rank-Sum Identity `sum(1..n) = n*(n+1)/2`; (5) Binomial Symmetry, Pascal Recurrence, Welch-Satterthwaite DOF Bounds & Lanczos `.rodata` Table Bounds; Extend `raisin-verify` Regressions (`>= 204`), Live Pass Mutants (`>= 128`, `0` Survivors, `100.00/100`) + `VER-019.sh`
+  - layer: L46
+  - depends_on: [VER-018, plt#PLT-019]
+  - owned_paths: formal/Specs/V17Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-019.sh
+  - oracle: verify/gates/VER-019.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: formal/Specs/V17Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify M199..M204 & MUT-123..MUT-128 (~360 LOC) + VER-019.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

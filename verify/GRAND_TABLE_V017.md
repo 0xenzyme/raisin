@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+# Raisin v0.17 Wave-18 — `stdlib::special` & `stdlib::stats` (126-Check SciPy 1.13.1 Parity) Grand Table
+
+Certified `b3ehive v3.3` Wave-18 (**Raisin v0.17**, [`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`](../docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md)): delivers Ring-0 pure-`.rsn` `stdlib::special` (`#39` 64B-aligned `.rodata` Lanczos & Bernoulli tables, `erf`/`erfc`/`erfcx`/`erfinv`/`erfcinv`/`ndtr`/`ndtri`, `gammaln`/`gamma`/`gammasgn`/`digamma`/`trigamma`/`gammainc`/`gammaincc`/`gammaincinv`/`betaln`/`beta`/`betainc`/`betaincinv`/`binom`/`comb`/`factorial`, Bessel `j0`/`j1`/`jn`/`y0`/`y1`/`i0`/`i1`/`k0`/`k1`, `airy_ai`, Gauss-AGM `ellipk`/`ellipe`, orthogonal polys `chebyt`/`legendre`/`hermite`/`laguerre`, Halley `lambertw`, Euler-Maclaurin `zeta`, `exp1`, `expit`/`logit`/`logsumexp`/`softmax`/`entr`/`rel_entr`/`kl_div`) and `stdlib::stats` (18 continuous & discrete distributions × `{pdf/pmf,logpdf,cdf,sf,ppf}`, descriptive/rank/correlation `skew`/`kurtosis`/`zscore`/`sem`/`rankdata_avg`/`pearsonr`/`spearmanr`/`kendalltau_b`/`linregress`/`gaussian_kde_eval`, and hypothesis tests `ttest_1samp`/`ttest_ind` Student & Welch/`ttest_rel`/`mannwhitneyu`/`ks_1samp_norm`/`chisquare_gof`/`f_oneway`).
+
+Mechanized in Lean 4.29 ([`V17Soundness.lean`](../formal/Specs/V17Soundness.lean): `28` new public theorems, **`800`** total public / `934` total Lean theorems, `0 sorry`, `0 warnings`, standard axioms only; **`204/204`** twin regressions, **`97/97`** disk twins, **`128/128`** live pass mutants, `0` survivors, **`332`** total mutation kills, **`100.00/100`** formal score; `0` failures across **126** SciPy 1.13.1 differential checks; [`wave18_v017_special_stats.json`](waves/wave18_v017_special_stats.json)).
+
+| Raisin v0.17 x86-64 Profile (5-Run Medians & Audits) | Special+Stats Compile (ms ↓) | +DWARF Compile (ms ↓) | `ET_REL` `.o` Compile (ms ↓) | ELF64 Size (KiB ↓) | `ET_REL`+DWARF (KiB ↓) | SciPy 1.13.1 126-Check Parity Fails (↓) | Lean Public Thms (↑) | Mut Kills (↑) | Formal Score (↑) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raisin v0.17 `--cpu dispatch` (CPUID+XGETBV)** | `27.56` | `42.38` | 🏅 `22.03` | 🏅 `40.0` | 🏅 `34.5` | 🏅 `0` | 🏅 `800` | 🏅 `332` | 🏅 `100.00` |
+| **Raisin v0.17 `--cpu avx512` (Static AVX-512)** | 🥈 `23.83` | 🥉 `35.61` | 🥈 `23.34` | 🏅 `40.0` | 🏅 `34.5` | 🏅 `0` | 🏅 `800` | 🏅 `332` | 🏅 `100.00` |
+| **Raisin v0.17 `--cpu avx2` (Static AVX2)** | 🥉 `25.78` | 🥈 `29.14` | 🥉 `38.59` | 🏅 `40.0` | 🏅 `34.5` | 🏅 `0` | 🏅 `800` | 🏅 `332` | 🏅 `100.00` |
+| **Raisin v0.17 `--cpu scalar` (Pure x86-64)** | 🏅 `23.34` | 🏅 `28.77` | `42.41` | 🏅 `40.0` | 🏅 `34.5` | 🏅 `0` | 🏅 `800` | 🏅 `332` | 🏅 `100.00` |

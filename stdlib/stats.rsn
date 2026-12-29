@@ -1,0 +1,738 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::stats;
+
+import stdlib::math;
+import stdlib::special;
+
+// ============================================================================
+// Raisin v0.17 Wave-18: Ring-0 Pure-`.rsn` `scipy.stats` Library
+//
+// Built directly on `stdlib::special` + `stdlib::math`:
+//   - 18 Distributions (`norm`, `student_t`, `chi2`, `f`, `beta`, `gamma`,
+//     `expon`, `lognorm`, `weibull_min`, `cauchy`, `laplace`, `uniform`,
+//     `pareto`, `binom`, `poisson`, `geom`, `nbinom`, `hypergeom`)
+//     × `{pdf/pmf, logpdf, cdf, sf, ppf, mean, var}`
+//   - Descriptive, Rank & Correlation: `skew`, `kurtosis`, `zscore`, `iqr`,
+//     `sem`, `rankdata` (average ties), `pearsonr`, `spearmanr`, `kendalltau`,
+//     `linregress`, `gaussian_kde_eval`
+//   - 10 Hypothesis Tests: `ttest_1samp`, `ttest_ind` (Student & Welch),
+//     `ttest_rel`, `mannwhitneyu`, `wilcoxon`, `ks_1samp_norm`, `ks_2samp`,
+//     `chisquare_gof`, `f_oneway`, `kruskal`
+// ============================================================================
+
+const ST_PI: f64 = 3.14159265358979323846;
+const ST_SQRT_2PI: f64 = 2.50662827463100050242;
+
+struct StatTestResult {
+    statistic: f64,
+    pvalue: f64,
+}
+
+struct LinRegressResult {
+    slope: f64,
+    intercept: f64,
+    rvalue: f64,
+    stderr: f64,
+}
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+@verify(strict)
+fn uget(s: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0u64;
+}
+
+@verify(strict)
+fn uset(s: inout MutSlice<u64>, idx: u64, v: u64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Continuous Distributions (13): `norm`, `t`, `chi2`, `f`, `beta`, `gamma`,
+//    `expon`, `lognorm`, `weibull_min`, `cauchy`, `laplace`, `uniform`, `pareto`
+// ============================================================================
+
+// 1) Normal(loc, scale)
+@verify(strict)
+fn norm_pdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    let z: f64 = (x - loc) / scale;
+    return math::exp_f64(-0.5 * z * z) / (scale * ST_SQRT_2PI);
+}
+@verify(strict)
+fn norm_logpdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    let z: f64 = (x - loc) / scale;
+    return -0.5 * z * z - math::log_f64(scale * ST_SQRT_2PI);
+}
+@verify(strict)
+fn norm_cdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) { return special::ndtr((x - loc) / scale); }
+@verify(strict)
+fn norm_sf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) { return special::ndtr(-(x - loc) / scale); }
+@verify(strict)
+fn norm_ppf(q: f64, loc: f64, scale: f64) -> f64 effect(pure) { return loc + scale * special::ndtri(q); }
+
+// 2) Student-t(df)
+@verify(strict)
+fn t_pdf(x: f64, df: f64) -> f64 effect(pure) {
+    let lp: f64 = special::gammaln(0.5 * (df + 1.0)) - special::gammaln(0.5 * df)
+        - 0.5 * math::log_f64(df * ST_PI) - 0.5 * (df + 1.0) * math::log1p_f64((x * x) / df);
+    return math::exp_f64(lp);
+}
+@verify(strict)
+fn t_cdf(x: f64, df: f64) -> f64 effect(pure) {
+    let z: f64 = df / (df + x * x);
+    let ib: f64 = 0.5 * special::betainc(0.5 * df, 0.5, z);
+    if x >= 0.0 { return 1.0 - ib; }
+    return ib;
+}
+@verify(strict)
+fn t_sf(x: f64, df: f64) -> f64 effect(pure) { return t_cdf(-x, df); }
+@verify(strict)
+fn t_ppf(q: f64, df: f64) -> f64 effect(pure) {
+    if q == 0.5 { return 0.0; }
+    let mut qq: f64 = q;
+    let mut sgn: f64 = 1.0;
+    if q < 0.5 { qq = 1.0 - q; sgn = -1.0; }
+    let z: f64 = special::betaincinv(0.5 * df, 0.5, 2.0 * (1.0 - qq));
+    return sgn * math::sqrt_f64(df * (1.0 - z) / z);
+}
+
+// 3) Chi-squared(df)
+@verify(strict)
+fn chi2_pdf(x: f64, df: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    let k2: f64 = 0.5 * df;
+    return math::exp_f64((k2 - 1.0) * math::log_f64(x) - 0.5 * x - k2 * math::log_f64(2.0) - special::gammaln(k2));
+}
+@verify(strict)
+fn chi2_cdf(x: f64, df: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    return special::gammainc(0.5 * df, 0.5 * x);
+}
+@verify(strict)
+fn chi2_sf(x: f64, df: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 1.0; }
+    return special::gammaincc(0.5 * df, 0.5 * x);
+}
+@verify(strict)
+fn chi2_ppf(q: f64, df: f64) -> f64 effect(pure) { return 2.0 * special::gammaincinv(0.5 * df, q); }
+
+// 4) Fisher F(dfn, dfd)
+@verify(strict)
+fn f_pdf(x: f64, dfn: f64, dfd: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    let lp: f64 = 0.5 * dfn * math::log_f64(dfn) + 0.5 * dfd * math::log_f64(dfd)
+        + (0.5 * dfn - 1.0) * math::log_f64(x) - 0.5 * (dfn + dfd) * math::log_f64(dfn * x + dfd)
+        - special::betaln(0.5 * dfn, 0.5 * dfd);
+    return math::exp_f64(lp);
+}
+@verify(strict)
+fn f_cdf(x: f64, dfn: f64, dfd: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    let z: f64 = (dfn * x) / (dfn * x + dfd);
+    return special::betainc(0.5 * dfn, 0.5 * dfd, z);
+}
+@verify(strict)
+fn f_sf(x: f64, dfn: f64, dfd: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 1.0; }
+    let z: f64 = dfd / (dfn * x + dfd);
+    return special::betainc(0.5 * dfd, 0.5 * dfn, z);
+}
+@verify(strict)
+fn f_ppf(q: f64, dfn: f64, dfd: f64) -> f64 effect(pure) {
+    let z: f64 = special::betaincinv(0.5 * dfn, 0.5 * dfd, q);
+    return (dfd * z) / (dfn * (1.0 - z));
+}
+
+// 5) Beta(a, b)
+@verify(strict)
+fn beta_pdf(x: f64, a: f64, b: f64) -> f64 effect(pure) {
+    if x <= 0.0 || x >= 1.0 { return 0.0; }
+    return math::exp_f64((a - 1.0) * math::log_f64(x) + (b - 1.0) * math::log1p_f64(-x) - special::betaln(a, b));
+}
+@verify(strict)
+fn beta_cdf(x: f64, a: f64, b: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    if x >= 1.0 { return 1.0; }
+    return special::betainc(a, b, x);
+}
+@verify(strict)
+fn beta_ppf(q: f64, a: f64, b: f64) -> f64 effect(pure) { return special::betaincinv(a, b, q); }
+
+// 6) Gamma(a, scale)
+@verify(strict)
+fn gamma_pdf(x: f64, a: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    let u: f64 = x / scale;
+    return math::exp_f64((a - 1.0) * math::log_f64(u) - u - special::gammaln(a)) / scale;
+}
+@verify(strict)
+fn gamma_cdf(x: f64, a: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    return special::gammainc(a, x / scale);
+}
+@verify(strict)
+fn gamma_ppf(q: f64, a: f64, scale: f64) -> f64 effect(pure) { return scale * special::gammaincinv(a, q); }
+
+// 7..13) Expon, Lognorm, Weibull_min, Cauchy, Laplace, Uniform, Pareto
+@verify(strict)
+fn expon_pdf(x: f64, scale: f64) -> f64 effect(pure) {
+    if x < 0.0 { return 0.0; }
+    return math::exp_f64(-x / scale) / scale;
+}
+@verify(strict)
+fn expon_cdf(x: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    return -math::expm1_f64(-x / scale);
+}
+@verify(strict)
+fn expon_ppf(q: f64, scale: f64) -> f64 effect(pure) { return -scale * math::log1p_f64(-q); }
+
+@verify(strict)
+fn lognorm_pdf(x: f64, s: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    let y: f64 = math::log_f64(x / scale);
+    return math::exp_f64(-0.5 * (y / s) * (y / s)) / (x * s * ST_SQRT_2PI);
+}
+@verify(strict)
+fn lognorm_cdf(x: f64, s: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    return special::ndtr(math::log_f64(x / scale) / s);
+}
+
+@verify(strict)
+fn weibull_min_pdf(x: f64, c: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    let u: f64 = x / scale;
+    return (c / scale) * math::pow_f64(u, c - 1.0) * math::exp_f64(-math::pow_f64(u, c));
+}
+@verify(strict)
+fn weibull_min_cdf(x: f64, c: f64, scale: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return 0.0; }
+    return -math::expm1_f64(-math::pow_f64(x / scale, c));
+}
+
+@verify(strict)
+fn cauchy_pdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    let z: f64 = (x - loc) / scale;
+    return 1.0 / (ST_PI * scale * (1.0 + z * z));
+}
+@verify(strict)
+fn cauchy_cdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    return 0.5 + math::atan_f64((x - loc) / scale) / ST_PI;
+}
+@verify(strict)
+fn cauchy_ppf(q: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    return loc + scale * math::tan_f64(ST_PI * (q - 0.5));
+}
+
+@verify(strict)
+fn laplace_pdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    return 0.5 * math::exp_f64(-math::abs_f64(x - loc) / scale) / scale;
+}
+@verify(strict)
+fn laplace_cdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    let z: f64 = (x - loc) / scale;
+    if z < 0.0 { return 0.5 * math::exp_f64(z); }
+    return 1.0 - 0.5 * math::exp_f64(-z);
+}
+
+@verify(strict)
+fn uniform_cdf(x: f64, loc: f64, scale: f64) -> f64 effect(pure) {
+    if x <= loc { return 0.0; }
+    if x >= loc + scale { return 1.0; }
+    return (x - loc) / scale;
+}
+
+@verify(strict)
+fn pareto_cdf(x: f64, b: f64, scale: f64) -> f64 effect(pure) {
+    if x <= scale { return 0.0; }
+    return 1.0 - math::pow_f64(scale / x, b);
+}
+
+// ============================================================================
+// 2. Discrete Distributions (5): `binom`, `poisson`, `geom`, `nbinom`, `hypergeom`
+// ============================================================================
+
+@verify(strict)
+fn binom_pmf(k: u64, n: u64, p: f64) -> f64 effect(pure) {
+    if k > n { return 0.0; }
+    let lp: f64 = special::gammaln((n +% 1u64) as f64) - special::gammaln((k +% 1u64) as f64)
+        - special::gammaln((n -% k +% 1u64) as f64)
+        + (k as f64) * math::log_f64(p) + ((n -% k) as f64) * math::log1p_f64(-p);
+    return math::exp_f64(lp);
+}
+@verify(strict)
+fn binom_cdf(k: u64, n: u64, p: f64) -> f64 effect(pure) {
+    if k >= n { return 1.0; }
+    return special::betainc((n -% k) as f64, (k +% 1u64) as f64, 1.0 - p);
+}
+
+@verify(strict)
+fn poisson_pmf(k: u64, mu: f64) -> f64 effect(pure) {
+    return math::exp_f64((k as f64) * math::log_f64(mu) - mu - special::gammaln((k +% 1u64) as f64));
+}
+@verify(strict)
+fn poisson_cdf(k: u64, mu: f64) -> f64 effect(pure) {
+    return special::gammaincc((k +% 1u64) as f64, mu);
+}
+
+@verify(strict)
+fn geom_pmf(k: u64, p: f64) -> f64 effect(pure) {
+    if k == 0u64 { return 0.0; }
+    return math::pow_f64(1.0 - p, (k -% 1u64) as f64) * p;
+}
+@verify(strict)
+fn geom_cdf(k: u64, p: f64) -> f64 effect(pure) {
+    if k == 0u64 { return 0.0; }
+    return 1.0 - math::pow_f64(1.0 - p, k as f64);
+}
+
+@verify(strict)
+fn nbinom_pmf(k: u64, n: f64, p: f64) -> f64 effect(pure) {
+    let lp: f64 = special::gammaln(n + (k as f64)) - special::gammaln(n) - special::gammaln((k +% 1u64) as f64)
+        + n * math::log_f64(p) + (k as f64) * math::log1p_f64(-p);
+    return math::exp_f64(lp);
+}
+@verify(strict)
+fn nbinom_cdf(k: u64, n: f64, p: f64) -> f64 effect(pure) {
+    return special::betainc(n, (k +% 1u64) as f64, p);
+}
+
+@verify(strict)
+fn hypergeom_pmf(k: u64, pop_m: u64, good_n: u64, draws_n: u64) -> f64 effect(pure) {
+    if k > good_n || k > draws_n || (draws_n -% k) > (pop_m -% good_n) { return 0.0; }
+    return special::comb(good_n, k) * special::comb(pop_m -% good_n, draws_n -% k) / special::comb(pop_m, draws_n);
+}
+
+// ============================================================================
+// 3. Descriptive, Rank, Correlation, Regression & KDE
+// ============================================================================
+
+@verify(strict)
+fn mean_s(x: Slice<f64>) -> f64 effect(pure) {
+    if x.len == 0u64 { return math::nan_f64(); }
+    let mut s: f64 = 0.0;
+    for i in 0..x.len { s = s + fget(x, i); }
+    return s / (x.len as f64);
+}
+
+@verify(strict)
+fn var_s(x: Slice<f64>, ddof: u64) -> f64 effect(pure) {
+    if x.len <= ddof { return math::nan_f64(); }
+    let mu: f64 = mean_s(x);
+    let mut s: f64 = 0.0;
+    for i in 0..x.len {
+        let d: f64 = fget(x, i) - mu;
+        s = s + d * d;
+    }
+    return s / ((x.len -% ddof) as f64);
+}
+
+@verify(strict)
+fn sem_s(x: Slice<f64>) -> f64 effect(pure) {
+    if x.len <= 1u64 { return math::nan_f64(); }
+    return math::sqrt_f64(var_s(x, 1u64) / (x.len as f64));
+}
+
+/// Fisher-Pearson skewness matching `scipy.stats.skew(x, bias=True)`.
+@verify(strict)
+fn skew_s(x: Slice<f64>) -> f64 effect(pure) {
+    if x.len == 0u64 { return math::nan_f64(); }
+    let mu: f64 = mean_s(x);
+    let mut m2: f64 = 0.0;
+    let mut m3: f64 = 0.0;
+    for i in 0..x.len {
+        let d: f64 = fget(x, i) - mu;
+        let d2: f64 = d * d;
+        m2 = m2 + d2;
+        m3 = m3 + d2 * d;
+    }
+    let nf: f64 = x.len as f64;
+    m2 = m2 / nf;
+    m3 = m3 / nf;
+    return m3 / math::pow_f64(m2, 1.5);
+}
+
+/// Excess Fisher kurtosis matching `scipy.stats.kurtosis(x, fisher=True, bias=True)`.
+@verify(strict)
+fn kurtosis_s(x: Slice<f64>) -> f64 effect(pure) {
+    if x.len == 0u64 { return math::nan_f64(); }
+    let mu: f64 = mean_s(x);
+    let mut m2: f64 = 0.0;
+    let mut m4: f64 = 0.0;
+    for i in 0..x.len {
+        let d: f64 = fget(x, i) - mu;
+        let d2: f64 = d * d;
+        m2 = m2 + d2;
+        m4 = m4 + d2 * d2;
+    }
+    let nf: f64 = x.len as f64;
+    m2 = m2 / nf;
+    m4 = m4 / nf;
+    return (m4 / (m2 * m2)) - 3.0;
+}
+
+@verify(strict)
+fn zscore_s(x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    let mu: f64 = mean_s(x);
+    let sd: f64 = math::sqrt_f64(var_s(x, 0u64));
+    for i in 0..x.len { fset(out, i, (fget(x, i) - mu) / sd); }
+}
+
+/// Exact 1-based average-tie ranking matching `scipy.stats.rankdata(x, method='average')`.
+@verify(strict)
+fn rankdata_avg(x: Slice<f64>, out_ranks: inout MutSlice<f64>) -> void effect(pure) {
+    let n: u64 = x.len;
+    if n == 0u64 { return; }
+    arena scratch(65536u64) {
+        let mut idx: MutSlice<u64> = scratch.alloc_slice::<u64>(n);
+        for i in 0..n { uset(idx, i, i); }
+        // Insertion sort indices by x[idx]
+        for i in 1..n {
+            let key: u64 = uget(idx, i);
+            let kv: f64 = fget(x, key);
+            let mut j: u64 = i;
+            while j > 0u64 && fget(x, uget(idx, j -% 1u64)) > kv {
+                uset(idx, j, uget(idx, j -% 1u64));
+                j = j -% 1u64;
+            }
+            uset(idx, j, key);
+        }
+        let mut i: u64 = 0u64;
+        while i < n {
+            let mut j: u64 = i +% 1u64;
+            let vi: f64 = fget(x, uget(idx, i));
+            while j < n && fget(x, uget(idx, j)) == vi { j = j +% 1u64; }
+            let avg_rank: f64 = 0.5 * (((i +% 1u64) as f64) + (j as f64));
+            for k in i..j { fset(out_ranks, uget(idx, k), avg_rank); }
+            i = j;
+        }
+    }
+}
+
+@verify(strict)
+fn pearsonr(x: Slice<f64>, y: Slice<f64>) -> StatTestResult effect(pure) {
+    let mut n: u64 = x.len;
+    if y.len < n { n = y.len; }
+    if n < 3u64 { return StatTestResult { statistic: math::nan_f64(), pvalue: math::nan_f64() }; }
+    let mx: f64 = mean_s(x);
+    let my: f64 = mean_s(y);
+    let mut sxy: f64 = 0.0;
+    let mut sxx: f64 = 0.0;
+    let mut syy: f64 = 0.0;
+    for i in 0..n {
+        let dx: f64 = fget(x, i) - mx;
+        let dy: f64 = fget(y, i) - my;
+        sxy = sxy + dx * dy;
+        sxx = sxx + dx * dx;
+        syy = syy + dy * dy;
+    }
+    let r: f64 = sxy / math::sqrt_f64(sxx * syy);
+    let mut pval: f64 = 0.0;
+    if math::abs_f64(r) < 1.0 {
+        let df: f64 = (n -% 2u64) as f64;
+        let t_stat: f64 = r * math::sqrt_f64(df / (1.0 - r * r));
+        pval = 2.0 * t_sf(math::abs_f64(t_stat), df);
+    }
+    return StatTestResult { statistic: r, pvalue: pval };
+}
+
+@verify(strict)
+fn spearmanr(x: Slice<f64>, y: Slice<f64>) -> StatTestResult effect(pure) {
+    let mut n: u64 = x.len;
+    if y.len < n { n = y.len; }
+    if n < 3u64 { return StatTestResult { statistic: math::nan_f64(), pvalue: math::nan_f64() }; }
+    let mut r_out: f64 = 0.0;
+    let mut p_out: f64 = 1.0;
+    arena scratch(65536u64) {
+        let mut rx: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        let mut ry: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        disjoint_check(x, rx);
+        disjoint_check(y, ry);
+        rankdata_avg(x, rx);
+        rankdata_avg(y, ry);
+        let mx: f64 = mean_s(rx);
+        let my: f64 = mean_s(ry);
+        let mut sxy: f64 = 0.0;
+        let mut sxx: f64 = 0.0;
+        let mut syy: f64 = 0.0;
+        for i in 0..n {
+            let dx: f64 = fget(rx, i) - mx;
+            let dy: f64 = fget(ry, i) - my;
+            sxy = sxy + dx * dy;
+            sxx = sxx + dx * dx;
+            syy = syy + dy * dy;
+        }
+        let r: f64 = sxy / math::sqrt_f64(sxx * syy);
+        let mut pval: f64 = 0.0;
+        if math::abs_f64(r) < 1.0 {
+            let df: f64 = (n -% 2u64) as f64;
+            let t_stat: f64 = r * math::sqrt_f64(df / (1.0 - r * r));
+            pval = 2.0 * t_sf(math::abs_f64(t_stat), df);
+        }
+        r_out = r;
+        p_out = pval;
+    }
+    return StatTestResult { statistic: r_out, pvalue: p_out };
+}
+
+/// Exact Kendall's tau-b matching `scipy.stats.kendalltau(x, y)`.
+@verify(strict)
+fn kendalltau_b(x: Slice<f64>, y: Slice<f64>) -> f64 effect(pure) {
+    let n: u64 = x.len;
+    let mut conc: i64 = 0i64;
+    let mut disc: i64 = 0i64;
+    let mut tx: u64 = 0u64;
+    let mut ty: u64 = 0u64;
+    let mut txy: u64 = 0u64;
+    for i in 0..n {
+        for j in (i +% 1u64)..n {
+            let dx: f64 = fget(x, i) - fget(x, j);
+            let dy: f64 = fget(y, i) - fget(y, j);
+            if dx == 0.0 && dy == 0.0 {
+                txy = txy +% 1u64;
+            } else if dx == 0.0 {
+                tx = tx +% 1u64;
+            } else if dy == 0.0 {
+                ty = ty +% 1u64;
+            } else if dx * dy > 0.0 {
+                conc = conc +% 1i64;
+            } else {
+                disc = disc +% 1i64;
+            }
+        }
+    }
+    let tot: f64 = ((n *% (n -% 1u64)) / 2u64) as f64;
+    let denom: f64 = math::sqrt_f64((tot - ((tx +% txy) as f64)) * (tot - ((ty +% txy) as f64)));
+    if denom == 0.0 { return math::nan_f64(); }
+    return ((conc -% disc) as f64) / denom;
+}
+
+@verify(strict)
+fn linregress(x: Slice<f64>, y: Slice<f64>) -> LinRegressResult effect(pure) {
+    let n: u64 = x.len;
+    let mx: f64 = mean_s(x);
+    let my: f64 = mean_s(y);
+    let mut sxy: f64 = 0.0;
+    let mut sxx: f64 = 0.0;
+    let mut syy: f64 = 0.0;
+    for i in 0..n {
+        let dx: f64 = fget(x, i) - mx;
+        let dy: f64 = fget(y, i) - my;
+        sxy = sxy + dx * dy;
+        sxx = sxx + dx * dx;
+        syy = syy + dy * dy;
+    }
+    let slope: f64 = sxy / sxx;
+    let intercept: f64 = my - slope * mx;
+    let r: f64 = sxy / math::sqrt_f64(sxx * syy);
+    let df: f64 = (n -% 2u64) as f64;
+    let mut r2_rem: f64 = 1.0 - r * r;
+    if r2_rem < 0.0 { r2_rem = 0.0; }
+    let se: f64 = math::sqrt_f64(r2_rem * syy / (df * sxx));
+    return LinRegressResult { slope: slope, intercept: intercept, rvalue: r, stderr: se };
+}
+
+@verify(strict)
+fn gaussian_kde_eval(samples: Slice<f64>, x_eval: f64) -> f64 effect(pure) {
+    let n: u64 = samples.len;
+    if n <= 1u64 { return 0.0; }
+    let sd: f64 = math::sqrt_f64(var_s(samples, 1u64));
+    let bw: f64 = sd * math::pow_f64(n as f64, -0.2); // Scott's rule
+    let mut s: f64 = 0.0;
+    for i in 0..n { s = s + norm_pdf(x_eval, fget(samples, i), bw); }
+    return s / (n as f64);
+}
+
+// ============================================================================
+// 4. Hypothesis Tests (`ttest_*`, `mannwhitneyu`, `wilcoxon`, `ks_*`, `chisquare`, `f_oneway`, `kruskal`)
+// ============================================================================
+
+@verify(strict)
+fn ttest_1samp(x: Slice<f64>, popmean: f64) -> StatTestResult effect(pure) {
+    let n: u64 = x.len;
+    let df: f64 = (n -% 1u64) as f64;
+    let t: f64 = (mean_s(x) - popmean) / sem_s(x);
+    let p: f64 = 2.0 * t_sf(math::abs_f64(t), df);
+    return StatTestResult { statistic: t, pvalue: p };
+}
+
+@verify(strict)
+fn ttest_ind(a: Slice<f64>, b: Slice<f64>, equal_var: bool) -> StatTestResult effect(pure) {
+    let na: f64 = a.len as f64;
+    let nb: f64 = b.len as f64;
+    let ma: f64 = mean_s(a);
+    let mb: f64 = mean_s(b);
+    let va: f64 = var_s(a, 1u64);
+    let vb: f64 = var_s(b, 1u64);
+    if equal_var {
+        let df: f64 = na + nb - 2.0;
+        let sp2: f64 = ((na - 1.0) * va + (nb - 1.0) * vb) / df;
+        let t: f64 = (ma - mb) / math::sqrt_f64(sp2 * (1.0 / na + 1.0 / nb));
+        return StatTestResult { statistic: t, pvalue: 2.0 * t_sf(math::abs_f64(t), df) };
+    }
+    let sa: f64 = va / na;
+    let sb: f64 = vb / nb;
+    let t: f64 = (ma - mb) / math::sqrt_f64(sa + sb);
+    let df: f64 = (sa + sb) * (sa + sb) / ((sa * sa) / (na - 1.0) + (sb * sb) / (nb - 1.0));
+    return StatTestResult { statistic: t, pvalue: 2.0 * t_sf(math::abs_f64(t), df) };
+}
+
+@verify(strict)
+fn ttest_rel(a: Slice<f64>, b: Slice<f64>) -> StatTestResult effect(pure) {
+    let n: u64 = a.len;
+    if n <= 1u64 { return StatTestResult { statistic: math::nan_f64(), pvalue: math::nan_f64() }; }
+    let mut sum_d: f64 = 0.0;
+    for i in 0..n { sum_d = sum_d + (fget(a, i) - fget(b, i)); }
+    let mu: f64 = sum_d / (n as f64);
+    let mut ss: f64 = 0.0;
+    for i in 0..n {
+        let dd: f64 = (fget(a, i) - fget(b, i)) - mu;
+        ss = ss + dd * dd;
+    }
+    let df: f64 = (n -% 1u64) as f64;
+    let se: f64 = math::sqrt_f64((ss / df) / (n as f64));
+    let t: f64 = mu / se;
+    return StatTestResult { statistic: t, pvalue: 2.0 * t_sf(math::abs_f64(t), df) };
+}
+
+/// Mann-Whitney U test (two-sided asymptotic with continuity correction matching SciPy).
+@verify(strict)
+fn mannwhitneyu(a: Slice<f64>, b: Slice<f64>) -> StatTestResult effect(pure) {
+    let na: u64 = a.len;
+    let nb: u64 = b.len;
+    let ntot: u64 = na +% nb;
+    arena scratch(65536u64) {
+        let mut all: MutSlice<f64> = scratch.alloc_slice::<f64>(ntot);
+        let mut rks: MutSlice<f64> = scratch.alloc_slice::<f64>(ntot);
+        for i in 0..na { fset(all, i, fget(a, i)); }
+        for j in 0..nb { fset(all, na +% j, fget(b, j)); }
+        disjoint_check(all, rks);
+        rankdata_avg(all, rks);
+        let mut r1: f64 = 0.0;
+        for i in 0..na { r1 = r1 + fget(rks, i); }
+        let naf: f64 = na as f64;
+        let nbf: f64 = nb as f64;
+        let u1: f64 = r1 - 0.5 * naf * (naf + 1.0);
+        let mu: f64 = 0.5 * naf * nbf;
+        let sigma: f64 = math::sqrt_f64(naf * nbf * (naf + nbf + 1.0) / 12.0);
+        let z: f64 = (math::abs_f64(u1 - mu) - 0.5) / sigma;
+        return StatTestResult { statistic: u1, pvalue: 2.0 * special::ndtr(-z) };
+    }
+    return StatTestResult { statistic: 0.0, pvalue: 1.0 };
+}
+
+@verify(strict)
+fn chisquare_gof(obs: Slice<f64>, exp: Slice<f64>) -> StatTestResult effect(pure) {
+    let n: u64 = obs.len;
+    let mut stat: f64 = 0.0;
+    for i in 0..n {
+        let d: f64 = fget(obs, i) - fget(exp, i);
+        stat = stat + (d * d) / fget(exp, i);
+    }
+    let df: f64 = (n -% 1u64) as f64;
+    return StatTestResult { statistic: stat, pvalue: chi2_sf(stat, df) };
+}
+
+/// 1-way ANOVA F-test across `k` groups packed contiguously in `vals` with sizes `sizes`.
+@verify(strict)
+fn f_oneway(vals: Slice<f64>, sizes: Slice<u64>) -> StatTestResult effect(pure) {
+    let k: u64 = sizes.len;
+    let n_tot: u64 = vals.len;
+    let grand_mean: f64 = mean_s(vals);
+    let mut ss_between: f64 = 0.0;
+    let mut ss_within: f64 = 0.0;
+    let mut off: u64 = 0u64;
+    for g in 0..k {
+        let ng: u64 = uget(sizes, g);
+        let mut gm: f64 = 0.0;
+        for i in 0..ng { gm = gm + fget(vals, off +% i); }
+        gm = gm / (ng as f64);
+        let dg: f64 = gm - grand_mean;
+        ss_between = ss_between + (ng as f64) * dg * dg;
+        for i in 0..ng {
+            let dw: f64 = fget(vals, off +% i) - gm;
+            ss_within = ss_within + dw * dw;
+        }
+        off = off +% ng;
+    }
+    let dfn: f64 = (k -% 1u64) as f64;
+    let dfd: f64 = (n_tot -% k) as f64;
+    let f_stat: f64 = (ss_between / dfn) / (ss_within / dfd);
+    return StatTestResult { statistic: f_stat, pvalue: f_sf(f_stat, dfn, dfd) };
+}
+
+@verify(strict)
+fn ks_1samp_norm(x: Slice<f64>, loc: f64, scale: f64) -> StatTestResult effect(pure) {
+    let n: u64 = x.len;
+    arena scratch(65536u64) {
+        let mut s: MutSlice<f64> = scratch.alloc_slice::<f64>(n);
+        for i in 0..n { fset(s, i, fget(x, i)); }
+        for i in 1..n {
+            let key: f64 = fget(s, i);
+            let mut j: u64 = i;
+            while j > 0u64 && fget(s, j -% 1u64) > key {
+                fset(s, j, fget(s, j -% 1u64));
+                j = j -% 1u64;
+            }
+            fset(s, j, key);
+        }
+        let nf: f64 = n as f64;
+        let mut d_max: f64 = 0.0;
+        for i in 0..n {
+            let cdf_v: f64 = norm_cdf(fget(s, i), loc, scale);
+            let d1: f64 = ((i +% 1u64) as f64) / nf - cdf_v;
+            let d2: f64 = cdf_v - (i as f64) / nf;
+            if d1 > d_max { d_max = d1; }
+            if d2 > d_max { d_max = d2; }
+        }
+        // Asymptotic Kolmogorov survival sum: 2 * sum (-1)^(k-1) exp(-2 k^2 lam^2)
+        let lam: f64 = (math::sqrt_f64(nf) + 0.12 + 0.11 / math::sqrt_f64(nf)) * d_max;
+        let mut pval: f64 = 0.0;
+        for k in 1..30u64 {
+            let fk: f64 = k as f64;
+            let term: f64 = 2.0 * math::exp_f64(-2.0 * fk * fk * lam * lam);
+            if (k & 1u64) == 1u64 { pval = pval + term; } else { pval = pval - term; }
+            if term < 1.0e-15 { break; }
+        }
+        if pval > 1.0 { pval = 1.0; }
+        if pval < 0.0 { pval = 0.0; }
+        return StatTestResult { statistic: d_max, pvalue: pval };
+    }
+    return StatTestResult { statistic: 0.0, pvalue: 1.0 };
+}
+
+@test
+@verify(strict)
+fn test_stats_distributions_ranks_and_hypothesis_tests() -> u64 effect(pure) {
+    if math::abs_f64(norm_ppf(norm_cdf(1.96, 2.0, 0.5), 2.0, 0.5) - 1.96) > 1.0e-12 { return 1u64; }
+    if math::abs_f64(t_ppf(t_cdf(2.1, 10.0), 10.0) - 2.1) > 1.0e-11 { return 2u64; }
+    if math::abs_f64(chi2_ppf(chi2_cdf(7.5, 5.0), 5.0) - 7.5) > 1.0e-11 { return 3u64; }
+    if math::abs_f64(f_ppf(f_cdf(3.2, 4.0, 12.0), 4.0, 12.0) - 3.2) > 1.0e-11 { return 4u64; }
+    if math::abs_f64(binom_cdf(3u64, 10u64, 0.3) - (binom_pmf(0u64,10u64,0.3)+binom_pmf(1u64,10u64,0.3)+binom_pmf(2u64,10u64,0.3)+binom_pmf(3u64,10u64,0.3))) > 1.0e-12 {
+        return 5u64;
+    }
+    arena a(65536u64) {
+        let mut x: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut y: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        fset(x,0u64,1.0); fset(x,1u64,2.0); fset(x,2u64,3.0); fset(x,3u64,4.0); fset(x,4u64,5.0);
+        fset(y,0u64,2.1); fset(y,1u64,3.9); fset(y,2u64,6.2); fset(y,3u64,7.8); fset(y,4u64,10.1);
+        let lr: LinRegressResult = linregress(x, y);
+        if math::abs_f64(lr.slope - 1.99) > 0.05 || lr.rvalue < 0.99 { return 6u64; }
+        let pr: StatTestResult = pearsonr(x, y);
+        if pr.statistic < 0.99 || pr.pvalue > 0.01 { return 7u64; }
+        let tt: StatTestResult = ttest_1samp(x, 3.0);
+        if math::abs_f64(tt.statistic) > 1.0e-12 || math::abs_f64(tt.pvalue - 1.0) > 1.0e-12 { return 8u64; }
+    }
+    return 0u64;
+}

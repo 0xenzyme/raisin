@@ -197,3 +197,14 @@ DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwar
   - est_loc: 680
   - estimate_basis: wave17_v016_fft_sparse_random.json (~160 LOC) + GRAND_TABLE_V016.md (~140 LOC) + README.md update (~240 LOC) + M-018.sh (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-019] Wave-18 `v0.17` `stdlib::special` & `stdlib::stats` (`docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`): Execute Full v0.17 Stack (`plt#PLT-019` + `x86#X86-019` + `ver#VER-019`), Deliver Pure-`.rsn` `stdlib::special` (`erf`/`erfc`/`erfcx`/`erfinv`/`erfcinv`/`ndtr`/`ndtri`, Lanczos `.rodata` `gamma`/`gammaln`/`digamma`/`trigamma`/`gammainc`/`gammaincc`/`gammaincinv`/`beta`/`betaln`/`betainc`/`betaincinv`/`binom`, Bessel `j0`/`j1`/`jn`/`y0`/`y1`/`i0`/`i1`/`k0`/`k1`, `airy_ai`, AGM `ellipk`/`ellipe`, orthogonal polys `chebyt`/`legendre`/`hermite`/`laguerre`, `lambertw`, `zeta`, `exp1`/`expi`/`sici`, `expit`/`logit`/`logsumexp`/`softmax`/`entr`/`rel_entr`/`kl_div`) and `stdlib::stats` (18 distributions × `{pdf/pmf,logpdf,cdf,sf,ppf,mean,var}`, `skew`/`kurtosis`/`zscore`/`iqr`/`sem`/`rankdata`/`pearsonr`/`spearmanr`/`kendalltau`/`linregress`/`gaussian_kde`, and 10 hypothesis tests `ttest_1samp`/`ttest_ind`/`ttest_rel`/`mannwhitneyu`/`wilcoxon`/`ks_1samp`/`ks_2samp`/`chisquare_gof`/`f_oneway`/`kruskal`), Verify `< 1e-10` Parity Against `scipy.special` & `scipy.stats` (`0` Failures), Record `verify/waves/wave18_v017_special_stats.json`, Render & Lint `verify/GRAND_TABLE_V017.md` & `README.md`, and Certify `b3ehive` Stack
+  - layer: L47
+  - depends_on: [M-018, x86#X86-019, ver#VER-019]
+  - owned_paths: verify/waves/wave18_v017_special_stats.json, verify/GRAND_TABLE_V017.md, README.md, verify/gates/M-019.sh
+  - oracle: verify/gates/M-019.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 680
+  - estimate_basis: wave18_v017_special_stats.json (~160 LOC) + GRAND_TABLE_V017.md (~140 LOC) + README.md update (~240 LOC) + M-019.sh (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

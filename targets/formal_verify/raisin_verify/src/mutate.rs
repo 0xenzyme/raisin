@@ -1698,6 +1698,28 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
             Some("v0.16 sparse coo_to_csr duplicate merge & double transpose exact".into())
         } else { None });
 
+    // ========================================================================
+    // Wave-18 v0.17 SciPy Special & Stats Mutants (MUT-123..MUT-128)
+    // ========================================================================
+    push(&mut results, "MUT-123", "v017_special", "v017_special_erf_gamma_bessel_ellip_mutant",
+        eval_std("stdlib/special.rsn", "test_special_erf_gamma_beta_bessel_elliptic_ml", "v0.17 stdlib::special passes erf/gamma/beta/bessel/ellip/lambertw/zeta strict O3"));
+    push(&mut results, "MUT-124", "v017_stats", "v017_stats_dists_ranks_tests_mutant",
+        eval_std("stdlib/stats.rsn", "test_stats_distributions_ranks_and_hypothesis_tests", "v0.17 stdlib::stats passes 18 dists + linregress/pearsonr/ttest strict O3"));
+    push(&mut results, "MUT-125", "v017_e2e", "v017_special_stats_logsumexp_anova_mutant",
+        eval_std("tests/v017/pos_v017_special_stats.rsn", "test_v017_special_and_stats_e2e_pipeline", "v0.17 e2e logsumexp/softmax/Welch ttest/ANOVA passes strict O3"));
+    push(&mut results, "MUT-126", "v017_rodata", "v017_lanczos_bernoulli_rodata_mutant",
+        if crate::regression::run_regression(Some("M202"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.17 LANCZOS_G7 & BERNOULLI_EVEN stored in 64B-aligned .rodata".into())
+        } else { None });
+    push(&mut results, "MUT-127", "v017_ranks", "v017_rankdata_tie_avg_mutant",
+        if crate::regression::run_regression(Some("M203"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.17 rankdata_avg computes exact tie-averaged 1-based ranks".into())
+        } else { None });
+    push(&mut results, "MUT-128", "v017_cdf_sf", "v017_cdf_plus_sf_identity_mutant",
+        if crate::regression::run_regression(Some("M204"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v0.17 norm/t/chi2/f satisfy cdf + sf == 1 to <1e-13".into())
+        } else { None });
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1960,6 +1982,14 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "ilu0_lower_upper_split_bounds",
         "pcg64_inc_always_odd",
         "u64_add_carry_iff",
+        "gammainc_domain_split_total",
+        "buggy_strict_domain_split_misses_boundary",
+        "logsumexp_shifted_nonpos",
+        "buggy_unshifted_logsumexp_overflows",
+        "choose_self_eq_one",
+        "rankdata_tie_sum_exact",
+        "mannwhitney_u1_plus_u2",
+        "anova_dof_sum",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

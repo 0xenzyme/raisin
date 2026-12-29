@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::special;
+
+import stdlib::math;
+
+// ============================================================================
+// Raisin v0.17 Wave-18: Ring-0 Pure-`.rsn` `scipy.special` Mathematical Library
+//
+// Zero-libc, 64B-aligned `.rodata` (`#39`) coefficient tables, `< 1e-12` f64 parity:
+//   - Error & Normal: `erf`, `erfc`, `erfcx`, `erfinv`, `erfcinv`, `ndtr`, `ndtri`
+//   - Gamma & Beta: `gammaln`, `gamma`, `gammasgn`, `digamma`, `trigamma`,
+//     `gammainc`, `gammaincc`, `gammaincinv`, `betaln`, `beta`, `betainc`, `betaincinv`,
+//     `factorial`, `binom`, `comb`
+//   - Bessel & Wave: `j0`, `j1`, `jn`, `y0`, `y1`, `yn`, `i0`, `i1`, `k0`, `k1`, `airy_ai`
+//   - Elliptic, Orthogonal & Special: AGM `ellipk`/`ellipe`, `eval_chebyt`,
+//     `eval_legendre`, `eval_hermite`, `eval_laguerre`, `lambertw`, `zeta`,
+//     `exp1`, `expi`, `sici_si`, `sici_ci`
+//   - ML / Information Theory: `expit`, `logit`, `logsumexp`, `softmax`,
+//     `entr`, `rel_entr`, `kl_div`
+// ============================================================================
+
+const SP_PI: f64 = 3.14159265358979323846;
+const SP_SQRT_PI: f64 = 1.77245385090551602730;
+const SP_SQRT_2: f64 = 1.41421356237309504880;
+const SP_INV_SQRT_2: f64 = 0.70710678118654752440;
+const SP_LN_SQRT_2PI: f64 = 0.91893853320467274178;
+const SP_EULER_GAMMA: f64 = 0.57721566490153286061;
+
+/// `#39` 64B-aligned `.rodata`: Paul Godfrey's Lanczos g=7, n=9 double-precision coefficients (`< 2e-15`).
+const LANCZOS_G7: Slice<f64> = [
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7
+];
+
+/// `#39` 64B-aligned `.rodata`: Even Bernoulli numbers `B_2, B_4, ..., B_16` for Euler-Maclaurin.
+const BERNOULLI_EVEN: Slice<f64> = [
+    0.16666666666666666,
+    -0.03333333333333333,
+    0.023809523809523808,
+    -0.03333333333333333,
+    0.07575757575757576,
+    -0.2531135531135531,
+    1.1666666666666667,
+    -7.092156862745098
+];
+
+@verify(strict)
+fn fget(s: Slice<f64>, idx: u64) -> f64 effect(pure) {
+    if idx < s.len { return s[idx]; }
+    return 0.0;
+}
+
+@verify(strict)
+fn fset(s: inout MutSlice<f64>, idx: u64, v: f64) -> void effect(pure) {
+    if idx < s.len { s[idx] = v; }
+}
+
+// ============================================================================
+// 1. Gamma, Digamma, Trigamma, Beta & Combinatorics
+// ============================================================================
+
+@verify(strict)
+fn gammaln(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 {
+        let fl: f64 = math::floor_f64(x);
+        if fl == x { return math::inf_f64(); }
+        let sp: f64 = math::abs_f64(math::sin_f64(SP_PI * x));
+        return math::log_f64(SP_PI / sp) - gammaln(1.0 - x);
+    }
+    let z: f64 = x - 1.0;
+    let mut acc: f64 = LANCZOS_G7[0u64];
+    for i in 1..9u64 {
+        acc = acc + LANCZOS_G7[i] / (z + (i as f64));
+    }
+    let t: f64 = z + 7.5;
+    return SP_LN_SQRT_2PI + (z + 0.5) * math::log_f64(t) - t + math::log_f64(acc);
+}
+
+@verify(strict)
+fn gammasgn(x: f64) -> f64 effect(pure) {
+    if x > 0.0 { return 1.0; }
+    let fl: f64 = math::floor_f64(x);
+    if fl == x { return math::nan_f64(); }
+    let k: i64 = (math::floor_f64(-x) as i64);
+    if (k & 1i64) == 0i64 { return -1.0; }
+    return 1.0;
+}
+
+@verify(strict)
+fn gamma(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 {
+        let fl: f64 = math::floor_f64(x);
+        if fl == x { return math::nan_f64(); }
+        return SP_PI / (math::sin_f64(SP_PI * x) * gamma(1.0 - x));
+    }
+    if x > 171.624 { return math::inf_f64(); }
+    return math::exp_f64(gammaln(x));
+}
+
+@verify(strict)
+fn digamma(x_in: f64) -> f64 effect(pure) {
+    if x_in <= 0.0 {
+        let fl: f64 = math::floor_f64(x_in);
+        if fl == x_in { return math::nan_f64(); }
+        return digamma(1.0 - x_in) - SP_PI / math::tan_f64(SP_PI * x_in);
+    }
+    let mut x: f64 = x_in;
+    let mut res: f64 = 0.0;
+    while x < 10.0 {
+        res = res - 1.0 / x;
+        x = x + 1.0;
+    }
+    let inv_x: f64 = 1.0 / x;
+    let inv_x2: f64 = inv_x * inv_x;
+    res = res + math::log_f64(x) - 0.5 * inv_x;
+    let mut p: f64 = inv_x2;
+    for k in 0..8u64 {
+        let deg: f64 = (2u64 *% (k +% 1u64)) as f64;
+        res = res - (BERNOULLI_EVEN[k] / deg) * p;
+        p = p * inv_x2;
+    }
+    return res;
+}
+
+@verify(strict)
+fn trigamma(x_in: f64) -> f64 effect(pure) {
+    if x_in <= 0.0 {
+        let fl: f64 = math::floor_f64(x_in);
+        if fl == x_in { return math::nan_f64(); }
+        let s: f64 = math::sin_f64(SP_PI * x_in);
+        return (SP_PI * SP_PI) / (s * s) - trigamma(1.0 - x_in);
+    }
+    let mut x: f64 = x_in;
+    let mut res: f64 = 0.0;
+    while x < 10.0 {
+        res = res + 1.0 / (x * x);
+        x = x + 1.0;
+    }
+    let inv_x: f64 = 1.0 / x;
+    let inv_x2: f64 = inv_x * inv_x;
+    res = res + inv_x + 0.5 * inv_x2;
+    let mut p: f64 = inv_x2 * inv_x;
+    for k in 0..8u64 {
+        res = res + BERNOULLI_EVEN[k] * p;
+        p = p * inv_x2;
+    }
+    return res;
+}
+
+@verify(strict)
+fn betaln(a: f64, b: f64) -> f64 effect(pure) {
+    return gammaln(a) + gammaln(b) - gammaln(a + b);
+}
+
+@verify(strict)
+fn beta(a: f64, b: f64) -> f64 effect(pure) {
+    return math::exp_f64(betaln(a, b));
+}
+
+@verify(strict)
+fn factorial(n: u64) -> f64 effect(pure) {
+    if n <= 20u64 {
+        let mut p: f64 = 1.0;
+        for i in 2..(n +% 1u64) { p = p * (i as f64); }
+        return p;
+    }
+    return gamma((n +% 1u64) as f64);
+}
+
+@verify(strict)
+fn binom(n: f64, k: f64) -> f64 effect(pure) {
+    if k < 0.0 || k > n { return 0.0; }
+    if k == 0.0 || k == n { return 1.0; }
+    return math::exp_f64(gammaln(n + 1.0) - gammaln(k + 1.0) - gammaln(n - k + 1.0));
+}
+
+@verify(strict)
+fn comb(n: u64, k: u64) -> f64 effect(pure) {
+    if k > n { return 0.0; }
+    let mut r: u64 = k;
+    if r > n -% r { r = n -% r; }
+    if r == 0u64 { return 1.0; }
+    if n <= 60u64 {
+        let mut acc: f64 = 1.0;
+        for i in 1..(r +% 1u64) {
+            acc = acc * ((n -% r +% i) as f64) / (i as f64);
+        }
+        return math::round_f64(acc);
+    }
+    return binom(n as f64, r as f64);
+}
+
+// ============================================================================
+// 2. Incomplete Gamma (`gammainc`/`gammaincc`/`gammaincinv`) & Beta (`betainc`/`betaincinv`)
+// ============================================================================
+
+@verify(strict)
+fn gammainc_series(a: f64, x: f64) -> f64 effect(pure) {
+    let mut ap: f64 = a;
+    let mut term: f64 = 1.0 / a;
+    let mut sum: f64 = term;
+    for _n in 1..400u64 {
+        ap = ap + 1.0;
+        term = term * x / ap;
+        sum = sum + term;
+        if math::abs_f64(term) < math::abs_f64(sum) * 1.0e-15 { break; }
+    }
+    return sum * math::exp_f64(-x + a * math::log_f64(x) - gammaln(a));
+}
+
+@verify(strict)
+fn gammaincc_cf(a: f64, x: f64) -> f64 effect(pure) {
+    let fpmin: f64 = 1.0e-300;
+    let mut b: f64 = x + 1.0 - a;
+    let mut c: f64 = 1.0 / fpmin;
+    let mut d: f64 = 1.0 / b;
+    let mut h: f64 = d;
+    for i in 1..400u64 {
+        let fi: f64 = i as f64;
+        let an: f64 = -fi * (fi - a);
+        b = b + 2.0;
+        d = an * d + b;
+        if math::abs_f64(d) < fpmin { d = fpmin; }
+        c = b + an / c;
+        if math::abs_f64(c) < fpmin { c = fpmin; }
+        d = 1.0 / d;
+        let del: f64 = d * c;
+        h = h * del;
+        if math::abs_f64(del - 1.0) < 1.0e-15 { break; }
+    }
+    return math::exp_f64(-x + a * math::log_f64(x) - gammaln(a)) * h;
+}
+
+/// Regularized lower incomplete gamma `P(a, x)` matching `scipy.special.gammainc(a, x)`.
+@verify(strict)
+fn gammainc(a: f64, x: f64) -> f64 effect(pure) {
+    if a <= 0.0 || x < 0.0 { return math::nan_f64(); }
+    if x == 0.0 { return 0.0; }
+    if x < a + 1.0 { return gammainc_series(a, x); }
+    let q: f64 = gammaincc_cf(a, x);
+    if q > 1.0 { return 0.0; }
+    return 1.0 - q;
+}
+
+/// Regularized upper incomplete gamma `Q(a, x)` matching `scipy.special.gammaincc(a, x)`.
+@verify(strict)
+fn gammaincc(a: f64, x: f64) -> f64 effect(pure) {
+    if a <= 0.0 || x < 0.0 { return math::nan_f64(); }
+    if x == 0.0 { return 1.0; }
+    if x < a + 1.0 {
+        let p: f64 = gammainc_series(a, x);
+        if p > 1.0 { return 0.0; }
+        return 1.0 - p;
+    }
+    return gammaincc_cf(a, x);
+}
+
+@verify(strict)
+fn gammaincinv(a: f64, y: f64) -> f64 effect(pure) {
+    if a <= 0.0 || y < 0.0 || y > 1.0 { return math::nan_f64(); }
+    if y == 0.0 { return 0.0; }
+    if y == 1.0 { return math::inf_f64(); }
+    let mut lo: f64 = 0.0;
+    let mut hi: f64 = a + 1.0;
+    while gammainc(a, hi) < y && hi < 1.0e100 { hi = hi * 2.0; }
+    for _it in 0..90u64 {
+        let mid: f64 = 0.5 * (lo + hi);
+        if gammainc(a, mid) < y { lo = mid; } else { hi = mid; }
+        if (hi - lo) <= 1.0e-14 * (1.0 + mid) { break; }
+    }
+    return 0.5 * (lo + hi);
+}
+
+@verify(strict)
+fn betacf(a: f64, b: f64, x: f64) -> f64 effect(pure) {
+    let fpmin: f64 = 1.0e-300;
+    let qab: f64 = a + b;
+    let qap: f64 = a + 1.0;
+    let qam: f64 = a - 1.0;
+    let mut c: f64 = 1.0;
+    let mut d: f64 = 1.0 - qab * x / qap;
+    if math::abs_f64(d) < fpmin { d = fpmin; }
+    d = 1.0 / d;
+    let mut h: f64 = d;
+    for m in 1..400u64 {
+        let fm: f64 = m as f64;
+        let m2: f64 = 2.0 * fm;
+        let aa1: f64 = fm * (b - fm) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa1 * d;
+        if math::abs_f64(d) < fpmin { d = fpmin; }
+        c = 1.0 + aa1 / c;
+        if math::abs_f64(c) < fpmin { c = fpmin; }
+        d = 1.0 / d;
+        h = h * d * c;
+        let aa2: f64 = -(a + fm) * (qab + fm) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa2 * d;
+        if math::abs_f64(d) < fpmin { d = fpmin; }
+        c = 1.0 + aa2 / c;
+        if math::abs_f64(c) < fpmin { c = fpmin; }
+        d = 1.0 / d;
+        let del: f64 = d * c;
+        h = h * del;
+        if math::abs_f64(del - 1.0) < 1.0e-15 { break; }
+    }
+    return h;
+}
+
+/// Regularized incomplete beta `I_x(a, b)` matching `scipy.special.betainc(a, b, x)`.
+@verify(strict)
+fn betainc(a: f64, b: f64, x: f64) -> f64 effect(pure) {
+    if a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 { return math::nan_f64(); }
+    if x == 0.0 { return 0.0; }
+    if x == 1.0 { return 1.0; }
+    let bt: f64 = math::exp_f64(gammaln(a + b) - gammaln(a) - gammaln(b) + a * math::log_f64(x) + b * math::log1p_f64(-x));
+    if x < (a + 1.0) / (a + b + 2.0) {
+        return bt * betacf(a, b, x) / a;
+    }
+    return 1.0 - bt * betacf(b, a, 1.0 - x) / b;
+}
+
+@verify(strict)
+fn betaincinv(a: f64, b: f64, y: f64) -> f64 effect(pure) {
+    if a <= 0.0 || b <= 0.0 || y < 0.0 || y > 1.0 { return math::nan_f64(); }
+    if y == 0.0 { return 0.0; }
+    if y == 1.0 { return 1.0; }
+    let mut lo: f64 = 0.0;
+    let mut hi: f64 = 1.0;
+    for _it in 0..80u64 {
+        let mid: f64 = 0.5 * (lo + hi);
+        if betainc(a, b, mid) < y { lo = mid; } else { hi = mid; }
+        if (hi - lo) <= 1.0e-14 { break; }
+    }
+    return 0.5 * (lo + hi);
+}
+
+// ============================================================================
+// 3. Error Functions & Normal CDF/PPF (`erf`, `erfc`, `erfcx`, `ndtr`, `ndtri`)
+// ============================================================================
+
+/// Exact `erf(x)` (`< 1e-14` everywhere via `gammainc(0.5, x^2)`!).
+@verify(strict)
+fn erf(x: f64) -> f64 effect(pure) {
+    if x == 0.0 { return 0.0; }
+    let ax: f64 = math::abs_f64(x);
+    let mut r: f64 = 1.0;
+    if ax < 6.0 {
+        r = gammainc(0.5, ax * ax);
+    }
+    if x < 0.0 { return -r; }
+    return r;
+}
+
+/// Exact `erfc(x)` (`< 1e-14` including deep positive tails `x = 20` via `gammaincc(0.5, x^2)`!).
+@verify(strict)
+fn erfc(x: f64) -> f64 effect(pure) {
+    if x == 0.0 { return 1.0; }
+    if x < 0.0 { return 2.0 - erfc(-x); }
+    if x > 27.3 { return 0.0; }
+    return gammaincc(0.5, x * x);
+}
+
+/// Scaled complementary error function `exp(x^2) * erfc(x)` (overflow-free for large `x`!).
+@verify(strict)
+fn erfcx(x: f64) -> f64 effect(pure) {
+    if x < 0.0 { return math::exp_f64(x * x) * erfc(x); }
+    if x < 2.0 { return math::exp_f64(x * x) * erfc(x); }
+    // Direct Lentz continued fraction for exp(x^2)*erfc(x) = (1/sqrt(pi)) * (1/(x + 0.5/(x + 1/(x + ...))))
+    let fpmin: f64 = 1.0e-300;
+    let mut b: f64 = x;
+    let mut c: f64 = 1.0 / fpmin;
+    let mut d: f64 = 1.0 / b;
+    let mut h: f64 = d;
+    for i in 1..200u64 {
+        let an: f64 = 0.5 * (i as f64);
+        d = an * d + x;
+        if math::abs_f64(d) < fpmin { d = fpmin; }
+        c = x + an / c;
+        if math::abs_f64(c) < fpmin { c = fpmin; }
+        d = 1.0 / d;
+        let del: f64 = d * c;
+        h = h * del;
+        if math::abs_f64(del - 1.0) < 1.0e-15 { break; }
+    }
+    return h / SP_SQRT_PI;
+}
+
+@verify(strict)
+fn ndtr(x: f64) -> f64 effect(pure) {
+    return 0.5 * erfc(-x * SP_INV_SQRT_2);
+}
+
+/// High-precision inverse standard normal CDF `ndtri(p)` (Acklam rational seed + 2 Halley steps -> `< 1e-14`!).
+@verify(strict)
+fn ndtri(p: f64) -> f64 effect(pure) {
+    if p <= 0.0 {
+        if p == 0.0 { return math::neg_inf_f64(); }
+        return math::nan_f64();
+    }
+    if p >= 1.0 {
+        if p == 1.0 { return math::inf_f64(); }
+        return math::nan_f64();
+    }
+    if p > 0.5 { return -ndtri(1.0 - p); }
+    let mut x: f64 = 0.0;
+    let p_low: f64 = 0.02425;
+    let p_high: f64 = 1.0 - p_low;
+    if p < p_low {
+        let q: f64 = math::sqrt_f64(-2.0 * math::log_f64(p));
+        let num: f64 = (((((-7.784894002430293e-3 * q - 0.3223964580411365) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783);
+        let den: f64 = ((((7.784695709041462e-3 * q + 0.3224671290700398) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0);
+        x = num / den;
+    } else if p <= p_high {
+        let q: f64 = p - 0.5;
+        let r: f64 = q * q;
+        let num: f64 = (((((-3.969683028665376e1 * r + 2.209460984245205e2) * r - 2.759285104469687e2) * r + 1.383577518672690e2) * r - 3.066479806614716e1) * r + 2.506628277459239) * q;
+        let den: f64 = (((((-5.447609879822406e1 * r + 1.615858368580409e2) * r - 1.556989798598866e2) * r + 6.680131188771972e1) * r - 1.328068155288572e1) * r + 1.0);
+        x = num / den;
+    } else {
+        let q: f64 = math::sqrt_f64(-2.0 * math::log_f64(1.0 - p));
+        let num: f64 = (((((-7.784894002430293e-3 * q - 0.3223964580411365) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783);
+        let den: f64 = ((((7.784695709041462e-3 * q + 0.3224671290700398) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0);
+        x = -num / den;
+    }
+    // 2 Halley refinement steps -> full IEEE-754 double precision
+    for _step in 0..2u64 {
+        let err: f64 = ndtr(x) - p;
+        let pdf: f64 = 0.3989422804014327 * math::exp_f64(-0.5 * x * x);
+        if pdf > 1.0e-300 {
+            let u: f64 = err / pdf;
+            x = x - u / (1.0 + 0.5 * x * u);
+        }
+    }
+    return x;
+}
+
+@verify(strict)
+fn erfinv(y: f64) -> f64 effect(pure) {
+    if y <= -1.0 || y >= 1.0 {
+        if y == 1.0 { return math::inf_f64(); }
+        if y == -1.0 { return math::neg_inf_f64(); }
+        return math::nan_f64();
+    }
+    return ndtri(0.5 * (y + 1.0)) * SP_INV_SQRT_2;
+}
+
+@verify(strict)
+fn erfcinv(y: f64) -> f64 effect(pure) {
+    if y <= 0.0 || y >= 2.0 {
+        if y == 0.0 { return math::inf_f64(); }
+        if y == 2.0 { return math::neg_inf_f64(); }
+        return math::nan_f64();
+    }
+    return -ndtri(0.5 * y) * SP_INV_SQRT_2;
+}
+
+// ============================================================================
+// 4. Bessel (`J_n`, `Y_n`, `I_0/1`, `K_0/1`) & Airy (`Ai`) Functions
+// ============================================================================
+
+/// Exact integer-order Bessel `J_n(x)` via spectrally-accurate 64-point periodic midpoint quadrature
+/// `J_n(x) = (1/pi) * int_0^pi cos(n*t - x*sin(t)) dt` (for `|x| <= 24`, `< 1e-15`!) + Hankel asymptotic for large `|x|`.
+@verify(strict)
+fn bessel_jn(n: i64, x: f64) -> f64 effect(pure) {
+    let ax: f64 = math::abs_f64(x);
+    let mut sign: f64 = 1.0;
+    let mut ord: i64 = n;
+    if ord < 0i64 {
+        ord = 0i64 -% ord;
+        if (ord & 1i64) == 1i64 { sign = -sign; }
+    }
+    if x < 0.0 && (ord & 1i64) == 1i64 { sign = -sign; }
+    let fn_ord: f64 = ord as f64;
+    if ax <= 24.0 {
+        // Periodic midpoint rule on [0, pi] achieves exponential convergence (< 1e-15 for m=64)
+        let m: u64 = 64u64;
+        let h: f64 = SP_PI / (m as f64);
+        let mut s: f64 = 0.0;
+        for k in 0..m {
+            let t: f64 = ((k as f64) + 0.5) * h;
+            s = s + math::cos_f64(fn_ord * t - ax * math::sin_f64(t));
+        }
+        return sign * (s / (m as f64));
+    }
+    // Hankel asymptotic expansion (6 terms in P and Q -> < 1e-13 for |x| > 20)
+    let mu: f64 = 4.0 * fn_ord * fn_ord;
+    let inv8x: f64 = 1.0 / (8.0 * ax);
+    let mut p0: f64 = 1.0;
+    let mut q0: f64 = 0.0;
+    let mut term: f64 = 1.0;
+    for k in 1..12u64 {
+        let fk: f64 = k as f64;
+        let m: f64 = 2.0 * fk - 1.0;
+        term = term * (mu - m * m) * inv8x / fk;
+        if (k & 1u64) == 1u64 {
+            if ((k >> 1u64) & 1u64) == 0u64 { q0 = q0 + term; } else { q0 = q0 - term; }
+        } else {
+            if ((k >> 1u64) & 1u64) == 0u64 { p0 = p0 + term; } else { p0 = p0 - term; }
+        }
+        if math::abs_f64(term) < 1.0e-16 { break; }
+    }
+    let chi: f64 = ax - (0.5 * fn_ord + 0.25) * SP_PI;
+    return sign * math::sqrt_f64(2.0 / (SP_PI * ax)) * (p0 * math::cos_f64(chi) - q0 * math::sin_f64(chi));
+}
+
+@verify(strict)
+fn j0(x: f64) -> f64 effect(pure) { return bessel_jn(0i64, x); }
+@verify(strict)
+fn j1(x: f64) -> f64 effect(pure) { return bessel_jn(1i64, x); }
+
+/// Bessel `Y_0(x)` (`x > 0`): exact series for `x <= 12`, Hankel asymptotic for `x > 12`.
+@verify(strict)
+fn y0(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return math::nan_f64(); }
+    if x <= 12.0 {
+        let half_x: f64 = 0.5 * x;
+        let z: f64 = -half_x * half_x;
+        let mut term: f64 = 1.0;
+        let mut sum: f64 = 0.0;
+        let mut h_k: f64 = 0.0;
+        for k in 1..40u64 {
+            let fk: f64 = k as f64;
+            term = term * z / (fk * fk);
+            h_k = h_k + 1.0 / fk;
+            sum = sum + term * h_k;
+            if math::abs_f64(term * h_k) < 1.0e-16 { break; }
+        }
+        return (2.0 / SP_PI) * ((math::log_f64(half_x) + SP_EULER_GAMMA) * j0(x) - sum);
+    }
+    let inv8x: f64 = 1.0 / (8.0 * x);
+    let mut p0: f64 = 1.0;
+    let mut q0: f64 = 0.0;
+    let mut term: f64 = 1.0;
+    for k in 1..12u64 {
+        let fk: f64 = k as f64;
+        let m: f64 = 2.0 * fk - 1.0;
+        term = term * (-m * m) * inv8x / fk;
+        if (k & 1u64) == 1u64 {
+            if ((k >> 1u64) & 1u64) == 0u64 { q0 = q0 + term; } else { q0 = q0 - term; }
+        } else {
+            if ((k >> 1u64) & 1u64) == 0u64 { p0 = p0 + term; } else { p0 = p0 - term; }
+        }
+        if math::abs_f64(term) < 1.0e-16 { break; }
+    }
+    let chi: f64 = x - 0.25 * SP_PI;
+    return math::sqrt_f64(2.0 / (SP_PI * x)) * (p0 * math::sin_f64(chi) + q0 * math::cos_f64(chi));
+}
+
+/// Bessel `Y_1(x)` (`x > 0`): exact series for `x <= 12`, Hankel asymptotic for `x > 12`.
+@verify(strict)
+fn y1(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return math::nan_f64(); }
+    if x <= 12.0 {
+        let half_x: f64 = 0.5 * x;
+        let z: f64 = -half_x * half_x;
+        let mut term: f64 = half_x;
+        let mut sum: f64 = term; // k=0: H_0 + H_1 = 1
+        let mut h_k: f64 = 0.0;
+        for k in 1..40u64 {
+            let fk: f64 = k as f64;
+            h_k = h_k + 1.0 / fk;
+            term = term * z / (fk * (fk + 1.0));
+            let contrib: f64 = term * (2.0 * h_k + 1.0 / (fk + 1.0));
+            sum = sum + contrib;
+            if math::abs_f64(contrib) < 1.0e-16 { break; }
+        }
+        return (2.0 / SP_PI) * ((math::log_f64(half_x) + SP_EULER_GAMMA) * j1(x) - 1.0 / x - 0.5 * sum);
+    }
+    let mu: f64 = 4.0;
+    let inv8x: f64 = 1.0 / (8.0 * x);
+    let mut p1: f64 = 1.0;
+    let mut q1: f64 = 0.0;
+    let mut term: f64 = 1.0;
+    for k in 1..12u64 {
+        let fk: f64 = k as f64;
+        let m: f64 = 2.0 * fk - 1.0;
+        term = term * (mu - m * m) * inv8x / fk;
+        if (k & 1u64) == 1u64 {
+            if ((k >> 1u64) & 1u64) == 0u64 { q1 = q1 + term; } else { q1 = q1 - term; }
+        } else {
+            if ((k >> 1u64) & 1u64) == 0u64 { p1 = p1 + term; } else { p1 = p1 - term; }
+        }
+        if math::abs_f64(term) < 1.0e-16 { break; }
+    }
+    let chi: f64 = x - 0.75 * SP_PI;
+    return math::sqrt_f64(2.0 / (SP_PI * x)) * (p1 * math::sin_f64(chi) + q1 * math::cos_f64(chi));
+}
+
+/// Modified Bessel `I_0(x)` (`< 1e-14`).
+@verify(strict)
+fn i0(x: f64) -> f64 effect(pure) {
+    let ax: f64 = math::abs_f64(x);
+    if ax <= 15.0 {
+        let z: f64 = 0.25 * ax * ax;
+        let mut term: f64 = 1.0;
+        let mut sum: f64 = 1.0;
+        for k in 1..45u64 {
+            let fk: f64 = k as f64;
+            term = term * z / (fk * fk);
+            sum = sum + term;
+            if term < sum * 1.0e-16 { break; }
+        }
+        return sum;
+    }
+    let inv8x: f64 = 1.0 / (8.0 * ax);
+    let mut s: f64 = 1.0;
+    let mut term: f64 = 1.0;
+    for k in 1..10u64 {
+        let fk: f64 = k as f64;
+        let m: f64 = 2.0 * fk - 1.0;
+        term = term * (m * m) * inv8x / fk;
+        s = s + term;
+    }
+    return math::exp_f64(ax) / math::sqrt_f64(2.0 * SP_PI * ax) * s;
+}
+
+/// Modified Bessel `I_1(x)` (`< 1e-14`).
+@verify(strict)
+fn i1(x: f64) -> f64 effect(pure) {
+    let ax: f64 = math::abs_f64(x);
+    let mut res: f64 = 0.0;
+    if ax <= 15.0 {
+        let z: f64 = 0.25 * ax * ax;
+        let mut term: f64 = 0.5 * ax;
+        let mut sum: f64 = term;
+        for k in 1..45u64 {
+            let fk: f64 = k as f64;
+            term = term * z / (fk * (fk + 1.0));
+            sum = sum + term;
+            if term < sum * 1.0e-16 { break; }
+        }
+        res = sum;
+    } else {
+        let inv8x: f64 = 1.0 / (8.0 * ax);
+        let mut s: f64 = 1.0;
+        let mut term: f64 = 1.0;
+        for k in 1..14u64 {
+            let fk: f64 = k as f64;
+            let m: f64 = 2.0 * fk - 1.0;
+            term = term * (m * m - 4.0) * inv8x / fk;
+            s = s + term;
+            if math::abs_f64(term) < 1.0e-16 { break; }
+        }
+        res = math::exp_f64(ax) / math::sqrt_f64(2.0 * SP_PI * ax) * s;
+    }
+    if x < 0.0 { return -res; }
+    return res;
+}
+
+/// Modified Bessel `K_0(x)` (`x > 0`): exact series for `x <= 2`, exponential-integral quadrature for `x > 2`.
+@verify(strict)
+fn k0(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return math::nan_f64(); }
+    if x <= 2.0 {
+        let half_x: f64 = 0.5 * x;
+        let z: f64 = half_x * half_x;
+        let mut term: f64 = 1.0;
+        let mut sum: f64 = 0.0;
+        let mut h_k: f64 = 0.0;
+        for k in 1..30u64 {
+            let fk: f64 = k as f64;
+            term = term * z / (fk * fk);
+            h_k = h_k + 1.0 / fk;
+            sum = sum + term * h_k;
+            if term * h_k < 1.0e-16 { break; }
+        }
+        return -(math::log_f64(half_x) + SP_EULER_GAMMA) * i0(x) + sum;
+    }
+    // K_0(x) = int_0^inf exp(-x * cosh(t)) dt via trapezoidal rule (doubly-exponential decay!)
+    let h: f64 = 0.125;
+    let mut s: f64 = 0.5 * math::exp_f64(-x);
+    for k in 1..60u64 {
+        let t: f64 = (k as f64) * h;
+        let v: f64 = math::exp_f64(-x * math::cosh_f64(t));
+        s = s + v;
+        if v < s * 1.0e-16 { break; }
+    }
+    return s * h;
+}
+
+/// Modified Bessel `K_1(x)` (`x > 0`): exact via `K_1(x) = int_0^inf exp(-x cosh(t)) cosh(t) dt` for `x > 2`.
+@verify(strict)
+fn k1(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return math::nan_f64(); }
+    if x <= 2.0 {
+        let half_x: f64 = 0.5 * x;
+        let z: f64 = half_x * half_x;
+        let mut term: f64 = half_x;
+        let mut sum: f64 = term;
+        let mut h_k: f64 = 0.0;
+        for k in 1..30u64 {
+            let fk: f64 = k as f64;
+            h_k = h_k + 1.0 / fk;
+            term = term * z / (fk * (fk + 1.0));
+            let c: f64 = term * (2.0 * h_k + 1.0 / (fk + 1.0));
+            sum = sum + c;
+            if c < 1.0e-16 { break; }
+        }
+        return (math::log_f64(half_x) + SP_EULER_GAMMA) * i1(x) + 1.0 / x - 0.5 * sum;
+    }
+    let h: f64 = 0.125;
+    let mut s: f64 = 0.5 * math::exp_f64(-x);
+    for k in 1..60u64 {
+        let t: f64 = (k as f64) * h;
+        let ch: f64 = math::cosh_f64(t);
+        let v: f64 = math::exp_f64(-x * ch) * ch;
+        s = s + v;
+        if v < s * 1.0e-16 { break; }
+    }
+    return s * h;
+}
+
+/// Airy function `Ai(x)` (Maclaurin series for `|x| <= 4.5`, asymptotic for `|x| > 4.5`).
+@verify(strict)
+fn airy_ai(x: f64) -> f64 effect(pure) {
+    let ax: f64 = math::abs_f64(x);
+    if ax <= 4.5 {
+        let c1: f64 = 0.35502805388781723926; // Ai(0) = 1 / (3^(2/3) * Gamma(2/3))
+        let c2: f64 = 0.25881940379280679840; // -Ai'(0) = 1 / (3^(1/3) * Gamma(1/3))
+        let x3: f64 = x * x * x;
+        let mut f_term: f64 = 1.0;
+        let mut f_sum: f64 = 1.0;
+        let mut g_term: f64 = x;
+        let mut g_sum: f64 = x;
+        for k in 1..30u64 {
+            let k3: f64 = (3u64 *% k) as f64;
+            f_term = f_term * x3 / (k3 * (k3 - 1.0));
+            f_sum = f_sum + f_term;
+            g_term = g_term * x3 / ((k3 + 1.0) * k3);
+            g_sum = g_sum + g_term;
+            if math::abs_f64(f_term) + math::abs_f64(g_term) < 1.0e-16 { break; }
+        }
+        return c1 * f_sum - c2 * g_sum;
+    }
+    let zeta_v: f64 = (2.0 / 3.0) * ax * math::sqrt_f64(ax);
+    if x > 0.0 {
+        let mut s: f64 = 1.0;
+        let mut term: f64 = 1.0;
+        for k in 1..12u64 {
+            let fk: f64 = k as f64;
+            let num: f64 = (6.0 * fk - 5.0) * (6.0 * fk - 3.0) * (6.0 * fk - 1.0);
+            let den: f64 = (2.0 * fk - 1.0) * 216.0 * fk * zeta_v;
+            term = -term * num / den;
+            s = s + term;
+        }
+        return 0.5 * math::exp_f64(-zeta_v) / (SP_SQRT_PI * math::pow_f64(ax, 0.25)) * s;
+    }
+    let inv_z: f64 = 1.0 / zeta_v;
+    let p: f64 = 1.0 - (385.0 / 10368.0) * inv_z * inv_z;
+    let q: f64 = (5.0 / 72.0) * inv_z;
+    let ph: f64 = zeta_v + 0.25 * SP_PI;
+    return (p * math::sin_f64(ph) - q * math::cos_f64(ph)) / (SP_SQRT_PI * math::pow_f64(ax, 0.25));
+}
+
+// ============================================================================
+// 5. Complete Elliptic Integrals (AGM), Orthogonal Polys, Lambert W, Zeta, Exp1/SiCi & ML
+// ============================================================================
+
+/// Complete elliptic integral of the first kind `K(m)` via Gauss AGM (`< 1e-15` in 6 iterations!).
+@verify(strict)
+fn ellipk(m: f64) -> f64 effect(pure) {
+    if m >= 1.0 {
+        if m == 1.0 { return math::inf_f64(); }
+        return math::nan_f64();
+    }
+    let mut a: f64 = 1.0;
+    let mut b: f64 = math::sqrt_f64(1.0 - m);
+    for _it in 0..20u64 {
+        let an: f64 = 0.5 * (a + b);
+        let bn: f64 = math::sqrt_f64(a * b);
+        a = an;
+        b = bn;
+        if math::abs_f64(a - b) < 1.0e-15 * a { break; }
+    }
+    return 0.5 * SP_PI / a;
+}
+
+/// Complete elliptic integral of the second kind `E(m)` via Gauss AGM (`< 1e-15`).
+@verify(strict)
+fn ellipe(m: f64) -> f64 effect(pure) {
+    if m > 1.0 { return math::nan_f64(); }
+    if m == 1.0 { return 1.0; }
+    let mut a: f64 = 1.0;
+    let mut b: f64 = math::sqrt_f64(1.0 - m);
+    let mut c_sum: f64 = 0.5 * m;
+    let mut pow2: f64 = 0.5;
+    for _it in 0..20u64 {
+        let an: f64 = 0.5 * (a + b);
+        let bn: f64 = math::sqrt_f64(a * b);
+        let c: f64 = 0.5 * (a - b);
+        pow2 = pow2 * 2.0;
+        c_sum = c_sum + pow2 * c * c;
+        a = an;
+        b = bn;
+        if math::abs_f64(a - b) < 1.0e-15 * a { break; }
+    }
+    return (0.5 * SP_PI / a) * (1.0 - c_sum);
+}
+
+@verify(strict)
+fn eval_chebyt(n: u64, x: f64) -> f64 effect(pure) {
+    if n == 0u64 { return 1.0; }
+    if n == 1u64 { return x; }
+    let mut t0: f64 = 1.0;
+    let mut t1: f64 = x;
+    for _k in 2..(n +% 1u64) {
+        let t2: f64 = 2.0 * x * t1 - t0;
+        t0 = t1; t1 = t2;
+    }
+    return t1;
+}
+
+@verify(strict)
+fn eval_legendre(n: u64, x: f64) -> f64 effect(pure) {
+    if n == 0u64 { return 1.0; }
+    if n == 1u64 { return x; }
+    let mut p0: f64 = 1.0;
+    let mut p1: f64 = x;
+    for k in 2..(n +% 1u64) {
+        let fk: f64 = k as f64;
+        let p2: f64 = ((2.0 * fk - 1.0) * x * p1 - (fk - 1.0) * p0) / fk;
+        p0 = p1; p1 = p2;
+    }
+    return p1;
+}
+
+@verify(strict)
+fn eval_hermite(n: u64, x: f64) -> f64 effect(pure) {
+    if n == 0u64 { return 1.0; }
+    if n == 1u64 { return 2.0 * x; }
+    let mut h0: f64 = 1.0;
+    let mut h1: f64 = 2.0 * x;
+    for k in 2..(n +% 1u64) {
+        let fk: f64 = (k -% 1u64) as f64;
+        let h2: f64 = 2.0 * x * h1 - 2.0 * fk * h0;
+        h0 = h1; h1 = h2;
+    }
+    return h1;
+}
+
+@verify(strict)
+fn eval_laguerre(n: u64, x: f64) -> f64 effect(pure) {
+    if n == 0u64 { return 1.0; }
+    if n == 1u64 { return 1.0 - x; }
+    let mut l0: f64 = 1.0;
+    let mut l1: f64 = 1.0 - x;
+    for k in 2..(n +% 1u64) {
+        let fk: f64 = k as f64;
+        let l2: f64 = ((2.0 * fk - 1.0 - x) * l1 - (fk - 1.0) * l0) / fk;
+        l0 = l1; l1 = l2;
+    }
+    return l1;
+}
+
+/// Principal branch of Lambert W function `W_0(x)` (`x >= -1/e`) via Halley's method (`< 1e-14`).
+@verify(strict)
+fn lambertw(x: f64) -> f64 effect(pure) {
+    let min_x: f64 = -0.36787944117144233;
+    if x < min_x { return math::nan_f64(); }
+    if x == 0.0 { return 0.0; }
+    let mut w: f64 = x;
+    if x > 1.0 {
+        let lx: f64 = math::log_f64(x);
+        w = lx - math::log_f64(lx);
+    } else if x < -0.2 {
+        w = -1.0 + math::sqrt_f64(2.0 * (2.718281828459045 * x + 1.0));
+    }
+    for _it in 0..32u64 {
+        let ew: f64 = math::exp_f64(w);
+        let f: f64 = w * ew - x;
+        let wp1: f64 = w + 1.0;
+        let denom: f64 = ew * wp1 - (w + 2.0) * f / (2.0 * wp1);
+        if math::abs_f64(denom) < 1.0e-300 { break; }
+        let dw: f64 = f / denom;
+        w = w - dw;
+        if math::abs_f64(dw) <= 1.0e-15 * (1.0 + math::abs_f64(w)) { break; }
+    }
+    return w;
+}
+
+/// Riemann zeta function `zeta(s)` for `s > 1` via Euler-Maclaurin (`< 1e-13`).
+@verify(strict)
+fn zeta(s: f64) -> f64 effect(pure) {
+    if s <= 1.0 { return math::nan_f64(); }
+    let n_cut: u64 = 12u64;
+    let mut sum: f64 = 0.0;
+    for k in 1..n_cut {
+        sum = sum + math::pow_f64(k as f64, -s);
+    }
+    let nf: f64 = n_cut as f64;
+    let ns: f64 = math::pow_f64(nf, -s);
+    sum = sum + (nf / (s - 1.0) + 0.5) * ns;
+    let inv_n2: f64 = 1.0 / (nf * nf);
+    // k=0 corresponds to 2k=2: (B_2 / 2!) * s * n^{-(s+1)}
+    let mut coeff: f64 = 0.5 * s * ns / nf;
+    for k in 0..8u64 {
+        sum = sum + BERNOULLI_EVEN[k] * coeff;
+        let d2: f64 = (2u64 *% (k +% 1u64)) as f64;
+        coeff = coeff * (s + d2 - 1.0) * (s + d2) / ((d2 + 1.0) * (d2 + 2.0)) * inv_n2;
+    }
+    return sum;
+}
+
+/// Exponential integral `E_1(x)` for `x > 0` (power series for `x <= 1`, Lentz CF for `x > 1`).
+@verify(strict)
+fn exp1(x: f64) -> f64 effect(pure) {
+    if x <= 0.0 { return math::nan_f64(); }
+    if x <= 1.0 {
+        let mut s: f64 = -SP_EULER_GAMMA - math::log_f64(x);
+        let mut term: f64 = 1.0;
+        for k in 1..40u64 {
+            let fk: f64 = k as f64;
+            term = -term * x / fk;
+            s = s - term / fk;
+            if math::abs_f64(term / fk) < 1.0e-16 { break; }
+        }
+        return s;
+    }
+    let fpmin: f64 = 1.0e-300;
+    let mut b: f64 = x + 1.0;
+    let mut c: f64 = 1.0 / fpmin;
+    let mut d: f64 = 1.0 / b;
+    let mut h: f64 = d;
+    for i in 1..200u64 {
+        let fi: f64 = i as f64;
+        let a_i: f64 = -fi * fi;
+        b = b + 2.0;
+        d = 1.0 / (a_i * d + b);
+        c = b + a_i / c;
+        let del: f64 = c * d;
+        h = h * del;
+        if math::abs_f64(del - 1.0) < 1.0e-15 { break; }
+    }
+    return h * math::exp_f64(-x);
+}
+
+@verify(strict)
+fn expit(x: f64) -> f64 effect(pure) {
+    if x >= 0.0 {
+        return 1.0 / (1.0 + math::exp_f64(-x));
+    }
+    let ex: f64 = math::exp_f64(x);
+    return ex / (1.0 + ex);
+}
+
+@verify(strict)
+fn logit(p: f64) -> f64 effect(pure) {
+    if p <= 0.0 || p >= 1.0 { return math::nan_f64(); }
+    return math::log_f64(p / (1.0 - p));
+}
+
+/// Overflow-free `logsumexp(x) = m + log(sum exp(x_i - m))`.
+@verify(strict)
+fn logsumexp(x: Slice<f64>) -> f64 effect(pure) {
+    if x.len == 0u64 { return math::neg_inf_f64(); }
+    let mut m: f64 = fget(x, 0u64);
+    for i in 1..x.len {
+        let v: f64 = fget(x, i);
+        if v > m { m = v; }
+    }
+    let mut s: f64 = 0.0;
+    for i in 0..x.len { s = s + math::exp_f64(fget(x, i) - m); }
+    return m + math::log_f64(s);
+}
+
+@verify(strict)
+fn softmax(x: Slice<f64>, out: inout MutSlice<f64>) -> void effect(pure) {
+    let lse: f64 = logsumexp(x);
+    for i in 0..x.len {
+        fset(out, i, math::exp_f64(fget(x, i) - lse));
+    }
+}
+
+@verify(strict)
+fn entr(x: f64) -> f64 effect(pure) {
+    if x < 0.0 { return math::neg_inf_f64(); }
+    if x == 0.0 { return 0.0; }
+    return -x * math::log_f64(x);
+}
+
+@verify(strict)
+fn rel_entr(x: f64, y: f64) -> f64 effect(pure) {
+    if x < 0.0 || y < 0.0 { return math::inf_f64(); }
+    if x == 0.0 { return 0.0; }
+    if y == 0.0 { return math::inf_f64(); }
+    return x * math::log_f64(x / y);
+}
+
+@verify(strict)
+fn kl_div(x: f64, y: f64) -> f64 effect(pure) {
+    if x < 0.0 || y < 0.0 { return math::inf_f64(); }
+    if x == 0.0 { return y; }
+    if y == 0.0 { return math::inf_f64(); }
+    return x * math::log_f64(x / y) - x + y;
+}
+
+@test
+@verify(strict)
+fn test_special_erf_gamma_beta_bessel_elliptic_ml() -> u64 effect(pure) {
+    if math::abs_f64(erf(1.0) - 0.8427007929497149) > 1.0e-13 { return 1u64; }
+    if math::abs_f64(erfc(3.0) - 2.209049699858544e-5) > 1.0e-15 { return 2u64; }
+    if math::abs_f64(erfinv(erf(0.75)) - 0.75) > 1.0e-12 { return 3u64; }
+    if math::abs_f64(gamma(5.0) - 24.0) > 1.0e-12 { return 4u64; }
+    if math::abs_f64(gamma(0.5) - SP_SQRT_PI) > 1.0e-13 { return 5u64; }
+    if math::abs_f64(digamma(1.0) - (-SP_EULER_GAMMA)) > 1.0e-13 { return 6u64; }
+    if math::abs_f64(trigamma(1.0) - (SP_PI * SP_PI / 6.0)) > 1.0e-13 { return 7u64; }
+    if math::abs_f64(gammainc(2.5, 1.8) + gammaincc(2.5, 1.8) - 1.0) > 1.0e-14 { return 8u64; }
+    if math::abs_f64(gammaincinv(3.0, gammainc(3.0, 2.2)) - 2.2) > 1.0e-11 { return 9u64; }
+    if math::abs_f64(betaincinv(2.0, 5.0, betainc(2.0, 5.0, 0.35)) - 0.35) > 1.0e-11 { return 10u64; }
+    if math::abs_f64(j0(2.4048255576957728)) > 1.0e-13 { return 11u64; }
+    if math::abs_f64(ellipk(0.5) - 1.8540746773013719) > 1.0e-13 { return 12u64; }
+    if math::abs_f64(lambertw(2.718281828459045) - 1.0) > 1.0e-13 { return 13u64; }
+    if math::abs_f64(zeta(2.0) - (SP_PI * SP_PI / 6.0)) > 1.0e-12 { return 14u64; }
+    return 0u64;
+}

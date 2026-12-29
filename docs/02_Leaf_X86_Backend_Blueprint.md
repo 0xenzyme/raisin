@@ -188,3 +188,14 @@ budget_enforcement: empirical
   - est_loc: 180
   - estimate_basis: X86-018.sh 4-mode FFT/Sparse/Random cross-compile & ISA audit (~180 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-019] Raisin `v0.17` x86-64 Backend — `stdlib::special` & `stdlib::stats` 4-Mode Cross-Compilation, `#39` `.rodata` Table Audit & ISA Hygiene (`targets/x86_backend/raisin_x86/`): Verify `stdlib/{special,stats}.rsn` compile cleanly across `scalar`, `avx2`, `avx512`, `dispatch` (`ET_EXEC` + `--debug-info` + `ET_REL`) with 64B-aligned `.rodata` Lanczos/Bernoulli tables, strict ISA hygiene (`0` YMM/ZMM in `scalar`, `0` ZMM in `avx2`), and full differential corpus execution + `X86-019.sh`
+  - layer: L46
+  - depends_on: [X86-018, plt#PLT-019]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-019.sh
+  - oracle: verify/gates/X86-019.sh
+  - tier: T3
+  - budget: loc<1200
+  - est_loc: 180
+  - estimate_basis: X86-019.sh 4-mode Special/Stats cross-compile & ISA audit (~180 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

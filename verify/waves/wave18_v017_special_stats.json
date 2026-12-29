@@ -1,0 +1,52 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.17",
+  "wave": "wave18_v017_special_stats",
+  "status": "PASS",
+  "blueprint": "docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md",
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V17Soundness.lean",
+    "v017_public_theorems": 28,
+    "lean_public_theorem_count": 800,
+    "lean_total_theorem_count": 934,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 204,
+    "regression_total": 204,
+    "disk_twins_passed": 97,
+    "disk_twins_total": 97,
+    "live_pass_mutants_killed": 128,
+    "live_pass_mutants_total": 128,
+    "mutation_kill": 332,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "scientific_stdlib_and_parity": {
+    "new_modules": [
+      "stdlib/special.rsn",
+      "stdlib/stats.rsn"
+    ],
+    "total_stdlib_modules": 44,
+    "scipy_1131_parity": {
+      "total_differential_checks": 126,
+      "special_erf_gamma_beta_bessel_airy_ellip_lambertw_zeta_max_err": "< 1e-10",
+      "stats_18_distributions_ranks_corr_linregress_tests_max_err": "< 1e-10"
+    },
+    "reference_oracle_versions": {
+      "numpy": "2.0.2",
+      "scipy": "1.13.1"
+    },
+    "parity_failures": 0
+  },
+  "local_cross_compile_medians_macos_arm64": {
+    "runs_per_profile": 5,
+    "profiles": {
+      "dispatch": { "compile_ms": 27.56, "dwarf_compile_ms": 42.38, "obj_compile_ms": 22.03, "elf_kib": 40.0, "obj_kib": 34.5 },
+      "avx512":   { "compile_ms": 23.83, "dwarf_compile_ms": 35.61, "obj_compile_ms": 23.34, "elf_kib": 40.0, "obj_kib": 34.5 },
+      "avx2":     { "compile_ms": 25.78, "dwarf_compile_ms": 29.14, "obj_compile_ms": 38.59, "elf_kib": 40.0, "obj_kib": 34.5 },
+      "scalar":   { "compile_ms": 23.34, "dwarf_compile_ms": 28.77, "obj_compile_ms": 42.41, "elf_kib": 40.0, "obj_kib": 34.5 }
+    }
+  }
+}

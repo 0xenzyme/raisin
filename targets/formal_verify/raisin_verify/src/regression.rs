@@ -3312,6 +3312,78 @@ fn run() -> u64 effect(pure) {
     MutationResult { id: 198, name: "v016_sparse_coo_dedup_and_double_transpose_strict", killed, detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
 }
 
+fn m199() -> MutationResult { eval_stdlib_strict_o0_o3(199, "v017_stdlib_special_erf_gamma_bessel_ellip_o0_o3", "../../../stdlib/special.rsn", "test_special_erf_gamma_beta_bessel_elliptic_ml") }
+fn m200() -> MutationResult { eval_stdlib_strict_o0_o3(200, "v017_stdlib_stats_dists_ranks_tests_o0_o3", "../../../stdlib/stats.rsn", "test_stats_distributions_ranks_and_hypothesis_tests") }
+fn m201() -> MutationResult { eval_stdlib_strict_o0_o3(201, "v017_pos_special_stats_e2e_pipeline_o0_o3", "../../../tests/v017/pos_v017_special_stats.rsn", "test_v017_special_and_stats_e2e_pipeline") }
+fn m202() -> MutationResult {
+    // Verify LANCZOS_G7 (9 f64) & BERNOULLI_EVEN (8 f64) lower into 64B-aligned .rodata
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/special.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let has_lanczos = m.rodata.iter().any(|r| r.len() == 9 * 8);
+    let has_bern = m.rodata.iter().any(|r| r.len() == 8 * 8);
+    MutationResult { id: 202, name: "v017_special_lanczos_bernoulli_rodata_strict", killed: ps.unproven_ops == 0 && has_lanczos && has_bern, detail: format!("unp={} lanczos={} bern={}", ps.unproven_ops, has_lanczos, has_bern) }
+}
+fn m203() -> MutationResult {
+    // Verify rankdata_avg exact tie averaging & rank-sum conservation
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m203_ranks;
+import stdlib::stats;
+import stdlib::math;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    arena a(8192u64) {
+        let mut x: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        let mut r: MutSlice<f64> = a.alloc_slice::<f64>(5u64);
+        x[0u64]=30.0; x[1u64]=10.0; x[2u64]=20.0; x[3u64]=20.0; x[4u64]=10.0;
+        disjoint_check(x, r);
+        stats::rankdata_avg(x, r);
+        // Ranks: 10->1.5, 20->3.5, 30->5.0; sum = 15.0
+        if math::abs_f64(r[0u64] - 5.0) < 1.0e-12 && math::abs_f64(r[1u64] - 1.5) < 1.0e-12 && math::abs_f64(r[2u64] - 3.5) < 1.0e-12 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m203", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 203, name: "v017_stats_rankdata_tie_averaging_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+fn m204() -> MutationResult {
+    // Verify CDF + SF == 1 across norm, student_t, chi2, f
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let src = r#"
+module m204_cdf_sf;
+import stdlib::stats;
+import stdlib::math;
+@verify(strict)
+fn run() -> u64 effect(pure) {
+    if math::abs_f64(stats::norm_cdf(1.3, 0.5, 2.0) + stats::norm_sf(1.3, 0.5, 2.0) - 1.0) > 1.0e-14 { return 1u64; }
+    if math::abs_f64(stats::t_cdf(1.7, 9.0) + stats::t_sf(1.7, 9.0) - 1.0) > 1.0e-14 { return 2u64; }
+    if math::abs_f64(stats::chi2_cdf(6.4, 5.0) + stats::chi2_sf(6.4, 5.0) - 1.0) > 1.0e-14 { return 3u64; }
+    if math::abs_f64(stats::f_cdf(2.5, 4.0, 11.0) + stats::f_sf(2.5, 4.0, 11.0) - 1.0) > 1.0e-13 { return 4u64; }
+    return 0u64;
+}
+"#;
+    let tmp = write_unique_tmp_rsn("m204", src);
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&tmp, Some(&std_dir)).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let ps = prove_module(&mut m).unwrap();
+    let mut h = EvalHeap::default();
+    let r = eval_fn(&m, "run", &[], &mut h);
+    MutationResult { id: 204, name: "v017_stats_cdf_plus_sf_identity_strict", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3511,6 +3583,12 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 196, name: "v016_pos_fft_sparse_gmres_random_e2e_o0_o3", run: m196 },
     RegressionCase { id: 197, name: "v016_fftshift_odd_len_roundtrip_strict", run: m197 },
     RegressionCase { id: 198, name: "v016_sparse_coo_dedup_and_double_transpose_strict", run: m198 },
+    RegressionCase { id: 199, name: "v017_stdlib_special_erf_gamma_bessel_ellip_o0_o3", run: m199 },
+    RegressionCase { id: 200, name: "v017_stdlib_stats_dists_ranks_tests_o0_o3", run: m200 },
+    RegressionCase { id: 201, name: "v017_pos_special_stats_e2e_pipeline_o0_o3", run: m201 },
+    RegressionCase { id: 202, name: "v017_special_lanczos_bernoulli_rodata_strict", run: m202 },
+    RegressionCase { id: 203, name: "v017_stats_rankdata_tie_averaging_strict", run: m203 },
+    RegressionCase { id: 204, name: "v017_stats_cdf_plus_sf_identity_strict", run: m204 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v017::pos_v017_special_stats;
+
+import stdlib::math;
+import stdlib::special;
+import stdlib::stats;
+
+@test
+@verify(strict)
+fn test_v017_special_and_stats_e2e_pipeline() -> u64 effect(pure) {
+    arena a(65536u64) {
+        // 1. Overflow-free logsumexp + softmax sum == 1
+        let mut logits: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        let mut probs: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        logits[0u64] = 1000.0; logits[1u64] = 1001.0; logits[2u64] = 1002.0; logits[3u64] = 999.0;
+        let lse: f64 = special::logsumexp(logits);
+        if math::abs_f64(lse - 1002.4401896985612) > 1.0e-10 { return 1u64; }
+        disjoint_check(logits, probs);
+        special::softmax(logits, probs);
+        let s: f64 = probs[0u64] + probs[1u64] + probs[2u64] + probs[3u64];
+        if math::abs_f64(s - 1.0) > 1.0e-13 { return 2u64; }
+
+        // 2. Welch two-sample t-test & 1-way ANOVA
+        let mut g1: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        let mut g2: MutSlice<f64> = a.alloc_slice::<f64>(4u64);
+        g1[0u64]=10.0; g1[1u64]=12.0; g1[2u64]=11.0; g1[3u64]=13.0;
+        g2[0u64]=20.0; g2[1u64]=24.0; g2[2u64]=22.0; g2[3u64]=26.0;
+        let wt: stats::StatTestResult = stats::ttest_ind(g1, g2, false);
+        if wt.statistic >= -5.0 || wt.pvalue >= 0.01 { return 3u64; }
+        let mut vals: MutSlice<f64> = a.alloc_slice::<f64>(8u64);
+        let mut sz: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        for i in 0..4u64 { vals[i] = g1[i]; vals[4u64 +% i] = g2[i]; }
+        sz[0u64] = 4u64; sz[1u64] = 4u64;
+        let av: stats::StatTestResult = stats::f_oneway(vals, sz);
+        if av.statistic < 25.0 || av.pvalue >= 0.01 { return 4u64; }
+    }
+    return 0u64;
+}

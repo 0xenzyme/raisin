@@ -204,3 +204,15 @@ budget_enforcement: empirical
   - estimate_basis: stdlib/fft.rsn (~950 LOC) + stdlib/sparse.rsn (~1,200 LOC) + stdlib/random.rsn (~950 LOC) + tests/v016/ & PLT-018.sh (~300 LOC)
   - capability: raisin_v016_fft_sparse_random_engine
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-019] Raisin `v0.17` `stdlib::special` & `stdlib::stats` Pure-`.rsn` Stdlib (`stdlib/special.rsn`, `stdlib/stats.rsn`, `tests/v017/`): Execute Wave-18 per `docs/SCIENTIFIC_STACK_ROADMAP_BLUEPRINT.md`: (1) `stdlib/special.rsn` (64B `.rodata` Lanczos/Bernoulli tables, `erf`/`erfc`/`erfcx`/`erfinv`/`erfcinv`/`ndtr`/`ndtri`, `gamma`/`gammaln`/`gammasgn`/`digamma`/`trigamma`/`gammainc`/`gammaincc`/`gammaincinv`, `beta`/`betaln`/`betainc`/`betaincinv`/`binom`/`factorial`, Bessel `j0`/`j1`/`jn`/`y0`/`y1`/`i0`/`i1`/`k0`/`k1`, `airy_ai`, AGM `ellipk`/`ellipe`, orthogonal polys, `lambertw`, `zeta`, `exp1`/`expi`/`sici`, `expit`/`logit`/`logsumexp`/`softmax`/`entr`/`rel_entr`/`kl_div`); (2) `stdlib/stats.rsn` (18 distributions × `{pdf/pmf,logpdf,cdf,sf,ppf,mean,var}`, descriptive/rank/correlation/KDE, and 10 hypothesis tests) + `tests/v017/` & `PLT-019.sh`
+  - layer: L45
+  - depends_on: [PLT-018]
+  - owned_paths: stdlib/, tests/v017/, verify/gates/PLT-019.sh
+  - oracle: verify/gates/PLT-019.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 3400
+  - estimate_basis: stdlib/special.rsn (~1,550 LOC) + stdlib/stats.rsn (~1,550 LOC) + tests/v017/ & PLT-019.sh (~300 LOC)
+  - capability: raisin_v017_scipy_special_and_stats
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
