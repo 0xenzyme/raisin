@@ -32,15 +32,15 @@ OBJDUMP="$(command -v llvm-objdump || command -v objdump)"
 
 # 2. On Apple Silicon macOS host: link with Apple cc/ld and execute BOTH SlabABI v1 AND full HW + Baseline crypto/SIMD/atomic suites LIVE!
 if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
-  cc -arch arm64 -O2 "$ROOT/tests/v130/macho/test_slab_ffi_arm64.c" "$ROOT/verify/artifacts/raisin_slab_kernel_arm64.o" -o "$TMP_DIR/test_slab_ffi_arm64"
+  cc -arch arm64 -O2 -Wl,-dead_strip "$ROOT/tests/v130/macho/test_slab_ffi_arm64.c" "$ROOT/verify/artifacts/raisin_slab_kernel_arm64.o" -o "$TMP_DIR/test_slab_ffi_arm64"
   "$TMP_DIR/test_slab_ffi_arm64" "$ROOT/verify/conformance/slab_abi_v1.tsv"
 
   "$ARM64" build "$ROOT/tests/v130/macho/crypto_probe_arm64.rsn" --stdlib "$ROOT/stdlib" --cpu apple-silicon --emit macho-obj -o "$TMP_DIR/crypto_apple.o"
-  cc -arch arm64 -O2 "$ROOT/tests/v130/macho/test_crypto_ffi_arm64.c" "$TMP_DIR/crypto_apple.o" -lm -o "$TMP_DIR/test_crypto_apple"
+  cc -arch arm64 -O2 -Wl,-dead_strip "$ROOT/tests/v130/macho/test_crypto_ffi_arm64.c" "$TMP_DIR/crypto_apple.o" -lm -o "$TMP_DIR/test_crypto_apple"
   "$TMP_DIR/test_crypto_apple"
 
   "$ARM64" build "$ROOT/tests/v130/macho/crypto_probe_arm64.rsn" --stdlib "$ROOT/stdlib" --cpu baseline --emit macho-obj -o "$TMP_DIR/crypto_base.o"
-  cc -arch arm64 -O2 "$ROOT/tests/v130/macho/test_crypto_ffi_arm64.c" "$TMP_DIR/crypto_base.o" -lm -o "$TMP_DIR/test_crypto_base"
+  cc -arch arm64 -O2 -Wl,-dead_strip "$ROOT/tests/v130/macho/test_crypto_ffi_arm64.c" "$TMP_DIR/crypto_base.o" -lm -o "$TMP_DIR/test_crypto_base"
   "$TMP_DIR/test_crypto_base"
 fi
 

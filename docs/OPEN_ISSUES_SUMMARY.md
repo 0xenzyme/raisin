@@ -71,7 +71,7 @@ This document tracks all **13 GitHub issues** on `weiyangzen/raisin` following t
 
 ---
 
-### Group C — Wave-23 Resolved on Branch `zenpi` (`v1.2-pi`) & Wave-24 Native AArch64 (`#7` Closed; `#24` Open)
+### Group C — Wave-23 Resolved on Branch `zenpi` (`v1.2-pi`) & Wave-24 Native AArch64 (`#7` & `#24` Closed)
 
 12. **`#7` [P2 — Resolved on branch `zenpi` (Wave-23)] Hardware AES-NI / 4-Block VAES + PCLMULQDQ/VPCLMULQDQ AES-GCM (`TLS_AES_128_GCM_SHA256`)**
     - **Resolution**: Added 5 checked MIR crypto intrinsics (`AesEnc`, `AesEncLast`, `AesKeyGen`, `VaesEnc4`, `GhashMul`) with bit-exact `RefEval` & prover `E_ARENA_WRITE_FROZEN` enforcement on all dst slices; extended `CpuFeatures` & `_start` runtime `CPUID` dispatch probe to 11 bits (`aes` bit 9 = `CPUID.1:ECX[25]`, `vaes` bit 10 = `CPUID.7.0:ECX[9]`); implemented hardware `AESENC`/`AESENCLAST`/`AESKEYGENASSIST`, 512-bit 4-block `VAESENC`/`VAESENCLAST`, `PCLMULQDQ`/`VPCLMULQDQ` GHASH, and constant-time baseline scalar fallback (`0-SIGILL` on `--cpu scalar` and non-VAES EPYC `--cpu dispatch`); shipped `stdlib/crypto_aes.rsn` (NIST SP 800-38D TC1–4 KATs) and upgraded `stdlib/crypto_tls13.rsn` with `16B`-key `0x1301` (`TLS_AES_128_GCM_SHA256`), RSA-2048 (`e=65537`) PKCS#1 v1.5 / RSASSA-PSS, fail-closed `.roslab` SPKI SHA-256 pins, post-handshake `NewSessionTicket` (`0x04`) skip, and `tls13_seal_gather` streaming AEAD splicer alongside `stdlib/dns.rsn`, `stdlib/http1.rsn`, and freestanding static `tools/raisin_pi/`. Verified on live AMD Zen 4 (`aes+vaes+vpclmulqdq`, `4/4` profiles + 200-proc Zygote bench) & AMD EPYC (`aes+pclmulqdq`, NO `vaes`, `3/3` profiles `0-SIGILL`), Lean 4.29 `Proofs.V22AesAndZygote.v22_all_sound`, `M237..M244`, and `MUT-159..MUT-164`.

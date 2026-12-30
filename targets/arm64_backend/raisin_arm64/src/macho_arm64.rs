@@ -22,7 +22,12 @@ const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
 const MH_OBJECT: u32 = 1;
-const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000;
+/// Do NOT set `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`): internal `bl` calls inside
+/// `__TEXT,__text` (and runtime helper stubs) use pre-resolved PC-relative offsets
+/// without per-call `ARM64_RELOC_BRANCH26` relocations. Keeping `flags = 0` guarantees
+/// Apple `ld64 -dead_strip` (enabled by default by `rustc` on macOS) preserves the
+/// entire `__TEXT,__text` section as one indivisible atom.
+const MH_FLAGS_OBJECT: u32 = 0;
 
 const LC_SYMTAB: u32 = 0x02;
 const LC_SEGMENT_64: u32 = 0x19;
@@ -256,7 +261,7 @@ pub fn emit_arm64_macho_obj(compiled: &CompiledArm64Module) -> Result<Vec<u8>, S
     put_u32(&mut out, 12, MH_OBJECT);
     put_u32(&mut out, 16, 3); // ncmds = LC_SEGMENT_64 + LC_BUILD_VERSION + LC_SYMTAB
     put_u32(&mut out, 20, sizeofcmds);
-    put_u32(&mut out, 24, MH_SUBSECTIONS_VIA_SYMBOLS);
+    put_u32(&mut out, 24, MH_FLAGS_OBJECT);
     put_u32(&mut out, 28, 0);
 
     // ---- Write LC_SEGMENT_64 ----

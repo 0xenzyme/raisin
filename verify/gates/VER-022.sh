@@ -12,7 +12,7 @@ if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then export RUST
 PY_FILES="$(find "$ROOT" -name '*.py' -not -path '*/.lake/*' -not -path '*/target/*' -not -path '*/.git/*')"
 [[ -z "$PY_FILES" ]] || { echo "FAIL: Python files: $PY_FILES" >&2; exit 1; }
 ! grep -rn 'registry+' "$ROOT" --include='Cargo.lock' >/dev/null 2>&1 || { echo "FAIL: crates.io dep" >&2; exit 1; }
-if git -C "$ROOT" status --porcelain -- formal/Specs/Contracts/V20_22Contracts.lean | grep -q '^ M'; then
+if ! git -C "$ROOT" diff --quiet -- formal/Specs/Contracts/V20_22Contracts.lean || ! git -C "$ROOT" diff --cached --quiet -- formal/Specs/Contracts/V20_22Contracts.lean; then
   echo "FAIL: frozen formal/Specs/Contracts/V20_22Contracts.lean was modified!" >&2
   exit 1
 fi

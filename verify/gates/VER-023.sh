@@ -14,7 +14,7 @@ PY_FILES="$(find "$ROOT" -name '*.py' -not -path '*/.lake/*' -not -path '*/targe
 [[ -z "$PY_FILES" ]] || { echo "FAIL: Python files: $PY_FILES" >&2; exit 1; }
 ! grep -rn 'registry+' "$ROOT" --include='Cargo.lock' >/dev/null 2>&1 || { echo "FAIL: crates.io dep" >&2; exit 1; }
 for frozen in formal/Specs/Contracts/V20_22Contracts.lean verify/conformance/slab_abi_v1.tsv; do
-  if git -C "$ROOT" status --porcelain -- "$frozen" | grep -q '^ M'; then
+  if ! git -C "$ROOT" diff --quiet -- "$frozen" || ! git -C "$ROOT" diff --cached --quiet -- "$frozen"; then
     echo "FAIL: frozen $frozen was modified!" >&2
     exit 1
   fi

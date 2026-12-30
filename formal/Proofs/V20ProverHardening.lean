@@ -145,9 +145,20 @@ theorem guard_diff_two_hop_lower_sound (x y z zLo d1 d2 : Int)
   unfold tightenLowerFromDiff
   omega
 
+/-- Executable upper-bound tightening counterpart to `tightenLowerFromDiff` (`#50`). -/
+def tightenUpperFromDiff (vHi d : Int) : Int :=
+  vHi + d
+
 theorem guard_diff_tighten_upper_sound (x v vHi d : Int)
     (hhi : v ≤ vHi) (hdiff : x - v ≤ d) :
-    x ≤ vHi + d := by
+    x ≤ tightenUpperFromDiff vHi d := by
+  unfold tightenUpperFromDiff
+  omega
+
+theorem guard_diff_two_hop_upper_sound (x y z zHi d1 d2 : Int)
+    (hhi : z ≤ zHi) (h1 : y - z ≤ d1) (h2 : x - y ≤ d2) :
+    x ≤ tightenUpperFromDiff (tightenUpperFromDiff zHi d1) d2 := by
+  unfold tightenUpperFromDiff
   omega
 
 -- ============================================================================
@@ -227,12 +238,46 @@ theorem bv64_x86_shift_mask64_counterexample :
   decide
 
 -- ============================================================================
--- 5. (#53) Variable-to-Variable `Ne` Refines `<=` into `<`
+-- 5. (#53) Executable Variable-to-Variable `Ne` Edge Refinement Machine
 -- ============================================================================
 
-theorem var_ne_refines_le_to_lt (a b : Int) (hle : a - b ≤ 0) (hne : a ≠ b) :
+/-- Executable DBM edge refinement on a `src != dst` branch (`prover.rs` `#53`):
+    only when an existing edge witnesses `src - dst <= 0` (`src <= dst`) may
+    `src != dst` tighten the edge bound to `<= -1` (`src < dst`). -/
+def refineEdgeGuardNe (edge : DbmEdge) : Option DbmEdge :=
+  if edge.bound ≤ 0 then
+    some { edge with bound := min edge.bound (-1) }
+  else
+    none
+
+theorem refineEdgeGuardNe_sound (env : Nat → Int) (edge refined : DbmEdge)
+    (hhold : edgeSatisfied env edge) (hne : env edge.src ≠ env edge.dst)
+    (href : refineEdgeGuardNe edge = some refined) :
+    edgeSatisfied env refined ∧ refined.bound ≤ -1 := by
+  unfold refineEdgeGuardNe at href
+  split at href
+  · injection href with hEq
+    subst hEq
+    unfold edgeSatisfied at *
+    dsimp at *
+    refine ⟨?_, ?_⟩ <;> omega
+  · cases href
+
+/-- Negative witness (`#53`): a positive bound (`bound = 1`) cannot be tightened
+    by `src != dst` because `src = dst + 1` satisfies both `src - dst <= 1` and `src != dst`. -/
+theorem refineEdgeGuardNe_pos_bound_none :
+    refineEdgeGuardNe { src := 0, dst := 1, bound := 1 } = none := by
+  decide
+
+private theorem var_ne_refines_le_to_lt (a b : Int) (hle : a - b ≤ 0) (hne : a ≠ b) :
     a - b ≤ -1 := by
-  omega
+  let env : Nat → Int := fun n => if n = 0 then a else b
+  let e : DbmEdge := { src := 0, dst := 1, bound := 0 }
+  have hsat : edgeSatisfied env e := hle
+  have hne' : env e.src ≠ env e.dst := hne
+  have href : refineEdgeGuardNe e = some { src := 0, dst := 1, bound := -1 } := rfl
+  have hres := refineEdgeGuardNe_sound env e { src := 0, dst := 1, bound := -1 } hsat hne' href
+  exact hres.1
 
 -- ============================================================================
 -- 6. (#56) Contract Ingestion Interval Intersection Permutation Invariance

@@ -315,6 +315,8 @@ fn arm64_crc_test(buf: Slice<u8>, off: u64, len: u64) -> u32 effect(pure) {
         let cm = compile_module_arm64(&mir, ArmCpuFeatures::apple_silicon(), OptLevel::O2).unwrap();
         let macho = emit_arm64_macho_obj(&cm).unwrap();
         assert_eq!(u32::from_le_bytes(macho[0..4].try_into().unwrap()), 0xFEED_FACF);
+        // Must NOT set MH_SUBSECTIONS_VIA_SYMBOLS (0x2000) while intra-section bl calls are pre-resolved.
+        assert_eq!(u32::from_le_bytes(macho[24..28].try_into().unwrap()), 0);
         let dis = disasm_obj(&macho, "macho_crc").to_ascii_lowercase();
         assert!(dis.contains("crc32cx"), "apple silicon macho missing crc32cx:\n{}", dis);
         assert!(!dis.contains("svc"), "macho FFI must have 0 Linux svc:\n{}", dis);

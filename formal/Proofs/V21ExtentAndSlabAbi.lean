@@ -108,13 +108,66 @@ theorem extent_aliased_unmap_counterexample :
   decide
 
 -- ============================================================================
--- 2. Non-Shrinking WORM Inode Law (`P0-TRAP-02`, 0-SIGBUS)
+-- 2. Executable Non-Shrinking WORM Inode Machine (`P0-TRAP-02`, 0-SIGBUS)
 -- ============================================================================
 
-theorem non_shrinking_worm_inode_zero_sigbus (stSize1 stSize2 mappedEnd : Nat)
+structure WormInodeState where
+  stSize : Nat
+  mappedEnd : Nat
+  deriving DecidableEq, Repr
+
+inductive WormReadOutcome where
+  | ok
+  | errSigbus
+  deriving DecidableEq, Repr
+
+def stepWormAppend (st : WormInodeState) (newSize : Nat) : Option WormInodeState :=
+  if st.stSize ≤ newSize then some { st with stSize := newSize } else none
+
+def stepWormTruncate (st : WormInodeState) (newSize : Nat) : WormInodeState :=
+  { st with stSize := newSize }
+
+def stepMappedRead (st : WormInodeState) : WormReadOutcome :=
+  if st.mappedEnd ≤ st.stSize then .ok else .errSigbus
+
+theorem worm_append_preserves_mapped_read (st st' : WormInodeState) (newSize : Nat)
+    (hSafe : stepMappedRead st = .ok)
+    (hStep : stepWormAppend st newSize = some st') :
+    stepMappedRead st' = .ok := by
+  unfold stepMappedRead at *
+  unfold stepWormAppend at hStep
+  split at hStep
+  · injection hStep with hEq
+    subst hEq
+    split at hSafe
+    · dsimp
+      have hle : st.mappedEnd ≤ newSize := Nat.le_trans ‹st.mappedEnd ≤ st.stSize› ‹st.stSize ≤ newSize›
+      simp [hle]
+    · cases hSafe
+  · cases hStep
+
+/-- Negative counterexample (`P0-TRAP-02`): shrinking a live mmap inode via `ftruncate`
+    causes an active reader (`mappedEnd = 4096`) to hit `SIGBUS` (`errSigbus`). -/
+theorem worm_ftruncate_sigbus_counterexample :
+    let st : WormInodeState := { stSize := 8192, mappedEnd := 4096 }
+    stepMappedRead st = .ok ∧ stepMappedRead (stepWormTruncate st 2048) = .errSigbus := by
+  decide
+
+private theorem non_shrinking_worm_inode_zero_sigbus (stSize1 stSize2 mappedEnd : Nat)
     (hMono : stSize1 ≤ stSize2) (hMapped : mappedEnd ≤ stSize1) :
-    mappedEnd ≤ stSize2 :=
-  Nat.le_trans hMapped hMono
+    mappedEnd ≤ stSize2 := by
+  let st : WormInodeState := { stSize := stSize1, mappedEnd := mappedEnd }
+  let st' : WormInodeState := { stSize := stSize2, mappedEnd := mappedEnd }
+  have hSafe : stepMappedRead st = .ok := by
+    unfold stepMappedRead; simp [st, hMapped]
+  have hStep : stepWormAppend st stSize2 = some st' := by
+    unfold stepWormAppend; simp [st, st', hMono]
+  have hOk := worm_append_preserves_mapped_read st st' stSize2 hSafe hStep
+  unfold stepMappedRead at hOk
+  dsimp [st'] at hOk
+  split at hOk
+  · assumption
+  · cases hOk
 
 -- ============================================================================
 -- 3. Byte-Exact Little-Endian `SlabABI v1` & `SpineEntryV1` Round-Trip Injectivity
@@ -344,10 +397,35 @@ theorem torn_tail_spine_prefix_recovery (validPrefix tornTail : List UInt8)
   exact countValidSpineEntries_go_torn chk (validPrefix.length / 32)
     ((validPrefix ++ tornTail).length / 32 + 1) validPrefix tornTail hlen htorn hfuel hvalid
 
-theorem rel_span_overflow_free_containment (spanOff spanLen frameBytes : Nat)
-    (hOff : spanOff ≤ frameBytes) (hLen : spanLen ≤ frameBytes - spanOff) :
-    spanOff + spanLen ≤ frameBytes := by
+/-- Executable overflow-free `RelSpan32` bounds check & zero-copy frame slice extractor. -/
+def checkRelSpan32 (spanOff spanLen frameBytes : Nat) : Bool :=
+  decide (spanOff ≤ frameBytes ∧ spanLen ≤ frameBytes - spanOff)
+
+def sliceRelSpan (frame : List UInt8) (spanOff spanLen : Nat) : Option (List UInt8) :=
+  if checkRelSpan32 spanOff spanLen frame.length then
+    some ((frame.drop spanOff).take spanLen)
+  else
+    none
+
+theorem rel_span_slice_exact_length (frame : List UInt8) (spanOff spanLen : Nat)
+    (hchk : checkRelSpan32 spanOff spanLen frame.length = true) :
+    ∃ s, sliceRelSpan frame spanOff spanLen = some s ∧
+      s.length = spanLen ∧ spanOff + spanLen ≤ frame.length := by
+  unfold sliceRelSpan
+  rw [hchk]
+  simp only [↓reduceIte]
+  unfold checkRelSpan32 at hchk
+  simp only [decide_eq_true_eq] at hchk
+  rcases hchk with ⟨hOff, hLen⟩
+  refine ⟨(frame.drop spanOff).take spanLen, rfl, ?_, by omega⟩
+  simp only [List.length_take, List.length_drop]
   omega
+
+/-- Negative witness: an out-of-bounds `RelSpan32` (`spanOff + spanLen > frame.length`)
+    is rejected (`none`) by `sliceRelSpan`. -/
+theorem rel_span_oob_rejected_none :
+    sliceRelSpan [1, 2, 3, 4] 3 2 = none := by
+  decide
 
 -- ============================================================================
 -- 5. `ProfileCascadeV1`, `LineageGcV1` Hard-Link GC & `#8` `[T; N]` Bounds
@@ -389,13 +467,37 @@ theorem lineage_hardlink_gc_preserves_live_prefixes (extents : List (Nat × Nat)
   unfold gcSweepPreserves
   simp [hmem, hlive]
 
-theorem strided_table_array_offset_in_bounds (row idx nRows arrLen : Nat)
-    (hr : row < nRows) (hi : idx < arrLen) :
-    row * arrLen + idx < nRows * arrLen := by
+/-- Executable strided `Table<T>` `[T; N]` column slot reader (`#8`). -/
+def readTableArraySlot (col : List Nat) (nRows arrLen row idx : Nat) : Option Nat :=
+  if row < nRows ∧ idx < arrLen then col[row * arrLen + idx]? else none
+
+theorem table_array_slot_in_bounds_some (col : List Nat) (nRows arrLen row idx : Nat)
+    (hcol : col.length = nRows * arrLen) (hr : row < nRows) (hi : idx < arrLen) :
+    ∃ v, readTableArraySlot col nRows arrLen row idx = some v ∧
+      row * arrLen + idx < col.length := by
   have hstep : (row + 1) * arrLen ≤ nRows * arrLen :=
     Nat.mul_le_mul_right arrLen (Nat.succ_le_of_lt hr)
   have hdist : (row + 1) * arrLen = row * arrLen + arrLen := Nat.succ_mul row arrLen
-  omega
+  have hlt : row * arrLen + idx < col.length := by omega
+  unfold readTableArraySlot
+  simp only [hr, hi, and_self, ↓reduceIte, List.getElem?_eq_getElem hlt]
+  exact ⟨col[row * arrLen + idx], rfl, hlt⟩
+
+/-- Negative witness (`#8`): indexing at `idx == arrLen` is rejected (`none`),
+    preventing silent bleed into row `row + 1`. -/
+theorem table_array_slot_oob_none :
+    readTableArraySlot [10, 20, 30, 40] 2 2 0 2 = none := by
+  decide
+
+private theorem strided_table_array_offset_in_bounds (row idx nRows arrLen : Nat)
+    (hr : row < nRows) (hi : idx < arrLen) :
+    row * arrLen + idx < nRows * arrLen := by
+  let col := List.replicate (nRows * arrLen) 0
+  have hlen : col.length = nRows * arrLen := List.length_replicate
+  have hres := table_array_slot_in_bounds_some col nRows arrLen row idx hlen hr hi
+  rcases hres with ⟨_, _, hlt⟩
+  rw [hlen] at hlt
+  exact hlt
 
 theorem strided_table_array_offset_injective (r1 i1 r2 i2 arrLen : Nat)
     (h1 : i1 < arrLen) (h2 : i2 < arrLen)
@@ -412,9 +514,24 @@ theorem strided_table_array_offset_injective (r1 i1 r2 i2 arrLen : Nat)
   rw [Nat.mul_add_mod, Nat.mul_add_mod, Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2] at hi
   exact ⟨hr, hi⟩
 
-theorem packed_array_align_up_8_sufficient (raw : Nat) :
-    raw ≤ ((raw + 7) / 8) * 8 ∧ (((raw + 7) / 8) * 8) % 8 = 0 := by
-  omega
+/-- Executable 8-byte struct/array field padder matching `align_up_8` in `raisin_core` (`#8`). -/
+def alignUp8 (raw : Nat) : Nat :=
+  ((raw + 7) / 8) * 8
+
+def padTo8 (bytes : List UInt8) : List UInt8 :=
+  bytes ++ List.replicate (alignUp8 bytes.length - bytes.length) 0
+
+theorem padTo8_preserves_prefix_and_aligns (bytes : List UInt8) :
+    (padTo8 bytes).length = alignUp8 bytes.length ∧
+    (padTo8 bytes).length % 8 = 0 ∧
+    (padTo8 bytes).take bytes.length = bytes := by
+  unfold padTo8 alignUp8
+  refine ⟨?_, ?_, ?_⟩
+  · simp only [List.length_append, List.length_replicate]
+    omega
+  · simp only [List.length_append, List.length_replicate]
+    omega
+  · simp
 
 -- ============================================================================
 -- 6. Master Wave-22 Frozen Contract Theorem (`W22ContractProp`)
