@@ -1362,8 +1362,25 @@ fn tls13_server_build_hrr_x25519(
     let need_out: u64 = 5u64 +% 4u64 +% 34u64 +% 1u64 +% sid_len +% 3u64 +% 14u64 +% 6u64;
     if out_off > out.len || out.len -% out_off < need_out { return -43i64; }
     let sid_off: u64 = ch1_off +% 39u64;
+    let cs_pos: u64 = sid_off +% sid_len;
+    if cs_pos +% 2u64 > ch1_off +% ch1_len { return -44i64; }
+    let cs_len: u64 = mem::load_u16_be(ch1_hs, cs_pos) as u64;
+    if cs_len < 2u64 || (cs_len & 1u64) != 0u64 || cs_pos +% 2u64 +% cs_len > ch1_off +% ch1_len { return -44i64; }
+    let mut has_aes128: bool = false;
+    let mut has_chacha: bool = false;
+    let mut ci: u64 = 0u64;
+    while ci < cs_len {
+        let cs_v: u32 = mem::load_u16_be(ch1_hs, cs_pos +% 2u64 +% ci);
+        if cs_v == TLS13_CIPHER_AES_128_GCM { has_aes128 = true; }
+        if cs_v == TLS13_CIPHER_CHACHA20 { has_chacha = true; }
+        ci = ci +% 2u64;
+    }
+    if !has_aes128 && !has_chacha { return -45i64; }
+    let mut chosen_cipher: u32 = TLS13_CIPHER_CHACHA20;
+    if has_aes128 { chosen_cipher = TLS13_CIPHER_AES_128_GCM; }
 
     tls13_init(st, true);
+    tls13_set_cipher_suite(st, chosen_cipher);
     st[506u64] = sid_len as u8;
     if sid_len > 0u64 {
         let _csid: i64 = mem::copy(st, 472u64, ch1_hs, sid_off, sid_len);
@@ -1388,7 +1405,7 @@ fn tls13_server_build_hrr_x25519(
     if sid_len > 0u64 {
         let _cs: i64 = mem::copy(out, wp, ch1_hs, sid_off, sid_len); wp = wp +% sid_len;
     }
-    mem::store_u16_be(out, wp, 0x1303u32); wp = wp +% 2u64;
+    mem::store_u16_be(out, wp, chosen_cipher); wp = wp +% 2u64;
     out[wp] = 0u8; wp = wp +% 1u64;
     // Extensions (12B): supported_versions(00 2b 00 02 03 04) + key_share(00 33 00 02 00 1d)
     mem::store_u16_be(out, wp, 12u32); wp = wp +% 2u64;
