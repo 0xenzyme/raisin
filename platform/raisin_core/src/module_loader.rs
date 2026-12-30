@@ -416,6 +416,16 @@ impl ModResolveEnv {
     }
 
     fn rewrite_type_expr(&self, te: &TypeExpr) -> TypeExpr {
+        if te.name == "__array" && te.args.len() == 2 {
+            let elem = self.rewrite_type_expr(&te.args[0]);
+            let len_name = if te.args[1].name.contains("::") {
+                self.qual_const.get(&te.args[1].name).cloned().unwrap_or_else(|| te.args[1].name.clone())
+            } else {
+                self.bare_const.get(&te.args[1].name).cloned().unwrap_or_else(|| te.args[1].name.clone())
+            };
+            let len_arg = TypeExpr { name: len_name, args: vec![], region: None, span: te.args[1].span };
+            return TypeExpr { name: te.name.clone(), args: vec![elem, len_arg], region: te.region.clone(), span: te.span };
+        }
         let name = self.resolve_type_name(&te.name);
         let args = te.args.iter().map(|a| self.rewrite_type_expr(a)).collect();
         TypeExpr { name, args, region: te.region.clone(), span: te.span }
@@ -712,8 +722,12 @@ fn collect_fn_locals(ast: &AstArena, f: &FnDef) -> HashSet<String> {
                 StmtKind::While { body, .. } | StmtKind::Lease { body, .. } => {
                     walk_stmts(ast, body, out);
                 }
-                StmtKind::ArenaScope { name, body, .. } => {
+                StmtKind::ArenaScope { name, body, .. } | StmtKind::ExtentPoolScope { name, body, .. } => {
                     out.insert(name.clone());
+                    walk_stmts(ast, body, out);
+                }
+                StmtKind::WithExtent { bind, body, .. } => {
+                    out.insert(bind.clone());
                     walk_stmts(ast, body, out);
                 }
                 StmtKind::Match { arms, .. } => {
@@ -764,6 +778,13 @@ fn mark_expr_tree_locals(
         ExprKind::StructLit { fields, .. } => {
             for &(_, fv) in fields { mark_expr_tree_locals(ast, fv, locals, slots); }
         }
+        ExprKind::ArrayLit(elems) => {
+            for &e in elems { mark_expr_tree_locals(ast, e, locals, slots); }
+        }
+        ExprKind::ArrayRepeat { value, count } => {
+            mark_expr_tree_locals(ast, *value, locals, slots);
+            mark_expr_tree_locals(ast, *count, locals, slots);
+        }
         _ => {}
     }
 }
@@ -808,6 +829,16 @@ fn mark_fn_expr_locals(
                 StmtKind::Lease { body, .. } => walk(ast, body, locals, slots),
                 StmtKind::ArenaScope { cap_bytes, body, .. } => {
                     mark_expr_tree_locals(ast, *cap_bytes, locals, slots);
+                    walk(ast, body, locals, slots);
+                }
+                StmtKind::ExtentPoolScope { max_slots, body, .. } => {
+                    mark_expr_tree_locals(ast, *max_slots, locals, slots);
+                    walk(ast, body, locals, slots);
+                }
+                StmtKind::WithExtent { slot, off, len, body, .. } => {
+                    mark_expr_tree_locals(ast, *slot, locals, slots);
+                    mark_expr_tree_locals(ast, *off, locals, slots);
+                    mark_expr_tree_locals(ast, *len, locals, slots);
                     walk(ast, body, locals, slots);
                 }
                 StmtKind::Return { value } => {
@@ -888,6 +919,37 @@ fn is_builtin_callee(name: &str) -> bool {
             | "os::splice"
             | "os::kill"
             | "os::pin_cpu"
+            | "os::futex_wait"
+            | "os::futex_wake"
+            | "os::thread_spawn_raw"
+            | "os::thread_exit"
+            | "os::rt_sigprocmask"
+            | "os::signalfd"
+            | "os::eventfd"
+            | "os::timerfd_create"
+            | "os::timerfd_settime"
+            | "os::setsockopt"
+            | "os::getsockopt"
+            | "os::udp_set_gso"
+            | "os::udp_set_gro"
+            | "os::unix_listen"
+            | "os::unix_accept"
+            | "os::unix_connect"
+            | "os::sendmsg_scm_rights"
+            | "os::recvmsg_scm_rights"
+            | "os::mmap_ro_fd"
+            | "os::munmap"
+            | "os::mprotect"
+            | "os::madvise"
+            | "os::mseal_permanent"
+            | "os::memfd_create"
+            | "os::ftruncate"
+            | "os::fallocate"
+            | "os::fd_read"
+            | "os::fd_write"
+            | "os::pwrite"
+            | "os::open_fd"
+            | "os::fd_add_seals"
             | "crc::crc32c_slice"
             | "crc::crc32_ieee"
             | "crypto::aead_chacha20_poly1305_seal"
@@ -919,6 +981,7 @@ fn rebase_expr(
         ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
         ExprKind::ByteStrLit(v) => ExprKind::ByteStrLit(v.clone()),
         ExprKind::ArrayLit(elems) => ExprKind::ArrayLit(elems.iter().map(|e| e + e_off).collect()),
+        ExprKind::ArrayRepeat { value, count } => ExprKind::ArrayRepeat { value: value + e_off, count: count + e_off },
         ExprKind::Ident(s) => {
             if s.contains("::") {
                 if let Some(target) = env.qual_const.get(s) {
@@ -1044,6 +1107,19 @@ fn rebase_stmt(node: &StmtNode, e_off: u32, s_off: u32, env: &ModResolveEnv) -> 
         StmtKind::ArenaScope { name, cap_bytes, body } => StmtKind::ArenaScope {
             name: name.clone(),
             cap_bytes: cap_bytes + e_off,
+            body: body.iter().map(|s| s + s_off).collect(),
+        },
+        StmtKind::ExtentPoolScope { name, max_slots, body } => StmtKind::ExtentPoolScope {
+            name: name.clone(),
+            max_slots: max_slots + e_off,
+            body: body.iter().map(|s| s + s_off).collect(),
+        },
+        StmtKind::WithExtent { pool, slot, off, len, bind, body } => StmtKind::WithExtent {
+            pool: pool.clone(),
+            slot: slot + e_off,
+            off: off + e_off,
+            len: len + e_off,
+            bind: bind.clone(),
             body: body.iter().map(|s| s + s_off).collect(),
         },
         StmtKind::Return { value } => StmtKind::Return { value: value.map(|v| v + e_off) },

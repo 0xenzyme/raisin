@@ -18,8 +18,8 @@ use raisin_core::{
     SourceMap, Val,
 };
 use raisin_prove_opt::{
-    optimize_module, optimize_module_with_config, prove_module, DbmVerdict, Interval, OptLevel,
-    PassConfig, ProofEnv,
+    compute_frozen_arena_exclusions, optimize_module, optimize_module_with_config, prove_module,
+    DbmVerdict, Interval, OptLevel, PassConfig, ProofEnv,
 };
 use raisin_tt::{
     check_batch_parallel, check_dbm_goal, obligations_from_mir, verify_dbm_goal, Arena, BvOp,
@@ -3572,6 +3572,981 @@ fn run() -> u64 effect(pure) {
     MutationResult { id: 220, name: "v100_io_table_arrow_ipc_fail_closed_corrupt", killed: ps.unproven_ops == 0 && r == Ok(Val::Int(0)), detail: format!("unp={} r={:?}", ps.unproven_ops, r) }
 }
 
+// ============================================================================
+// Wave-21 v1.0.1 Prover Hardening (#52, #49-#51, #53, #56), TLS ALPN (#55) & JSON (#54) (M221..M228)
+// ============================================================================
+
+fn m221() -> MutationResult {
+    // #52: 36 four-field struct bindings stay far under 128-node DBM cap + 1-pivot FM splice preserves 0->2
+    let mut env = raisin_prove_opt::prover::ProofEnv::default();
+    env.set_diff(0, 1, 2);
+    env.set_diff(1, 2, -5);
+    let elim_ok = env.eliminate_dead_dbm_node(1)
+        && !env.diffs.keys().any(|&(a, b)| a == 1 || b == 1)
+        && env.proves_diff_fast(0, 2, -3);
+    let mut pos = String::from(r#"
+module m221_ok;
+struct M4 { a: u64, b: u64, c: u64, d: u64 }
+fn mk(buf: Slice<u8>, len: u64) -> M4 effect(pure) requires(buf.len >= len) ensures(result.a <= len) {
+    return M4 { a: len, b: 1u64, c: 2u64, d: 3u64 };
+}
+fn chk(buf: Slice<u8>, len: u64) -> u64 effect(pure) requires(buf.len >= len) { return len; }
+fn run(buf: Slice<u8>, len: u64) -> u64 effect(pure) requires(buf.len >= len) {
+    let mut s: u64 = 0u64;
+"#);
+    for i in 0..36 {
+        pos.push_str(&format!("    let m{}: M4 = mk(buf, len); s = s +% m{}.a +% m{}.b +% m{}.c +% m{}.d;\n", i, i, i, i, i));
+    }
+    pos.push_str("    return s +% chk(buf, len);\n}\n");
+    let neg = r#"
+module m221_err;
+struct M4 { a: u64, b: u64, c: u64, d: u64 }
+fn mk(buf: Slice<u8>, len: u64) -> M4 effect(pure) requires(buf.len >= len) ensures(result.a <= len) {
+    return M4 { a: len, b: 1u64, c: 2u64, d: 3u64 };
+}
+fn chk(buf: Slice<u8>, len: u64) -> u64 effect(pure) requires(buf.len >= len) { return len; }
+fn bad(buf: Slice<u8>, len: u64, big: u64) -> u64 effect(pure) requires(buf.len >= len) {
+    let m0: M4 = mk(buf, len);
+    return m0.a +% chk(buf, big);
+}
+"#;
+    let r = check_twin_rejects(221, "v101_issue52_dbm_36_structs_and_fm_pivot", &pos, neg, "E_PRECONDITION_UNPROVEN");
+    MutationResult { id: 221, name: r.name, killed: elim_ok && r.killed, detail: format!("fm={} {}", elim_ok, r.detail) }
+}
+
+fn m222() -> MutationResult {
+    // #49: Conditional nested inout struct call preserves `sa.keys.len >= 16` + unproven emits E_POSTCONDITION_UNPROVEN (not E_CONTRACT_UNSUPPORTED!)
+    let pos = r#"
+module m222_ok;
+struct Ctx { keys: MutSlice<u8>, seq: u64 }
+fn seal(sa: inout Ctx) -> void effect(pure) requires(sa.keys.len >= 16u64) ensures(sa.keys.len >= 16u64) {
+    sa.keys = sa.keys[0u64..16u64];
+    sa.seq = sa.seq +% 1u64;
+}
+fn take(sa: inout Ctx, f: bool) -> void effect(pure) requires(sa.keys.len >= 16u64) ensures(sa.keys.len >= 16u64) {
+    if f { seal(sa); }
+}
+fn caller_a(sa: inout Ctx, f: bool) -> u8 effect(pure) requires(sa.keys.len >= 16u64) ensures(sa.keys.len >= 16u64) {
+    take(sa, f);
+    return sa.keys[15u64];
+}
+"#;
+    let neg = r#"
+module m222_err;
+struct Ctx { keys: MutSlice<u8>, seq: u64 }
+fn shrink(sa: inout Ctx) -> void effect(pure) requires(sa.keys.len >= 16u64) ensures(sa.keys.len >= 8u64) {
+    sa.keys = sa.keys[0u64..8u64];
+}
+fn take_bad(sa: inout Ctx, f: bool) -> void effect(pure) requires(sa.keys.len >= 16u64) ensures(sa.keys.len >= 16u64) {
+    if f { shrink(sa); }
+}
+"#;
+    check_twin_rejects(222, "v101_issue49_inout_cond_slice_len_meet", pos, neg, "E_POSTCONDITION_UNPROVEN")
+}
+
+fn m223() -> MutationResult {
+    // #50: Guard lower bounds propagate along `requires(wire.len >= len)` diffs
+    let pos = r#"
+module m223_ok;
+fn need_end(doc: Slice<u8>, end: u64, len: u64) -> u8 effect(pure)
+    requires(doc.len >= len) requires(end <= len) requires(end > 0u64) { return doc[end - 1u64]; }
+fn ok(wire: Slice<u8>, len: u64) -> u8 effect(pure) requires(wire.len >= len) {
+    if len == 0u64 { return 0u8; }
+    let a: u8 = wire[0u64];
+    if len < 12u64 { return a; }
+    return a ^ wire[7u64] ^ need_end(wire, 7u64, len);
+}
+"#;
+    let neg = r#"
+module m223_err;
+fn bad(wire: Slice<u8>, len: u64) -> u8 effect(pure) requires(wire.len >= len) {
+    if len < 7u64 { return 0u8; }
+    return wire[7u64];
+}
+"#;
+    check_twin_rejects(223, "v101_issue50_guard_lower_bound_diff_prop", pos, neg, "E_BOUNDS_UNPROVEN")
+}
+
+fn m224() -> MutationResult {
+    // #51: Unsigned Shr/Shl transfer + negative k=64 & signed negative shift stay conservative
+    let pos = r#"
+module m224_ok;
+fn ok(lut: Slice<u8>, v: u64, w: u64) -> u8 effect(pure)
+    requires(lut.len >= 64u64) requires(v < 256u64) requires(w < 16u64) {
+    return lut[v >> 4u64] ^ lut[w << 2u64];
+}
+"#;
+    let neg_k64 = r#"
+module m224_err64;
+fn bad(lut: Slice<u8>, v: u64) -> u8 effect(pure) requires(lut.len >= 16u64) requires(v < 256u64) {
+    return lut[v >> 64u64];
+}
+"#;
+    let neg_signed = r#"
+module m224_errs;
+fn bad_s(x: i64) -> i64 effect(pure) requires(x < 256i64) ensures(result >= 0i64) {
+    return x >> 4i64;
+}
+"#;
+    let r1 = check_twin_rejects(224, "v101_issue51_shift_k64", pos, neg_k64, "E_BOUNDS_UNPROVEN");
+    let r2 = check_twin_rejects(224, "v101_issue51_shift_signed", pos, neg_signed, "E_POSTCONDITION_UNPROVEN");
+    MutationResult {
+        id: 224,
+        name: "v101_issue51_unsigned_shift_and_neg_guards",
+        killed: r1.killed && r2.killed,
+        detail: format!("k64=({}) signed=({})", r1.detail, r2.detail),
+    }
+}
+
+fn m225() -> MutationResult {
+    // #53: Variable-to-variable `Ne` refines `at <= doc.len` into `at < doc.len`
+    let pos = r#"
+module m225_ok;
+fn f1(doc: Slice<u8>, at: u64) -> u8 effect(pure) requires(at <= doc.len) {
+    if at == doc.len { return 0u8; }
+    return doc[at];
+}
+fn f2(doc: Slice<u8>, at: u64) -> u8 effect(pure) requires(at <= doc.len) {
+    if at != doc.len { return doc[at]; }
+    return 0u8;
+}
+"#;
+    let neg = r#"
+module m225_err;
+fn bad(doc: Slice<u8>, at: u64) -> u8 effect(pure) requires(at <= doc.len) {
+    return doc[at];
+}
+"#;
+    check_twin_rejects(225, "v101_issue53_var_ne_refines_le_to_lt", pos, neg, "E_BOUNDS_UNPROVEN")
+}
+
+fn m226() -> MutationResult {
+    // #56: All 6 permutations of 3-clause requires prove identically
+    let clauses = ["requires(doc.len >= len)", "requires(at <= end)", "requires(end <= len)"];
+    let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let mut all_ok = true;
+    for (pi, p) in perms.iter().enumerate() {
+        let src = format!(
+            "module m226_p{}; fn f(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure) {} {} {} {{ let mut s: u64 = 0u64; let n: u64 = end - at; for i in 0..n {{ let idx: u64 = at + i; if idx < end {{ s = s +% (doc[idx] as u64); }} }} return s; }}",
+            pi, clauses[p[0]], clauses[p[1]], clauses[p[2]]
+        );
+        if compile_to_mir(&src).and_then(|mut m| prove_module(&mut m).map(|_| ())).is_err() {
+            all_ok = false;
+        }
+    }
+    let neg = "module m226_err; fn f(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure) requires(end <= len) requires(at <= end) { let mut s: u64 = 0u64; let n: u64 = end - at; for i in 0..n { let idx: u64 = at + i; s = s +% idx; } return s; }";
+    let neg_ok = matches!(
+        compile_to_mir(neg).and_then(|mut m| prove_module(&mut m)),
+        Err(ref es) if es.iter().any(|d| d.code == "E_ARITH_OVERFLOW")
+    );
+    MutationResult {
+        id: 226,
+        name: "v101_issue56_all_6_requires_permutations_invariant",
+        killed: all_ok && neg_ok,
+        detail: format!("all_6_ok={} neg_overflow={}", all_ok, neg_ok),
+    }
+}
+
+fn m227() -> MutationResult {
+    // #55: TLS 1.3 validated ALPN + EncryptedExtensions check + O0/O2/O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/v101/pos_v101_wave21_all_8_issues.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_wave21_issue55_tls13_alpn_and_ee_validation", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_wave21_issue55_tls13_alpn_and_ee_validation", &[], &mut h3);
+    MutationResult {
+        id: 227,
+        name: "v101_issue55_tls13_alpn_and_ee_validation_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m228() -> MutationResult {
+    // #54: Full zero-alloc stdlib::json 6 readers + 4 RFC-8259 writers + surrogate pairs at O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/v101/pos_v101_wave21_all_8_issues.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_wave21_issue54_json_roundtrip_and_surrogates", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_wave21_issue54_json_roundtrip_and_surrogates", &[], &mut h3);
+    MutationResult {
+        id: 228,
+        name: "v101_issue54_json_readers_writers_roundtrip_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+// ============================================================================
+// Wave-22 v1.1-mem (#8 [T; N], #25 Complete OS, ExtentPool, ArenaFreeze F02,
+//                  SlabABI v1 28 Vectors) Regressions (M229..M236)
+// ============================================================================
+
+fn m229() -> MutationResult {
+    // #8: Packed inline [T; N] runtime-indexed DBM bounds check (ok vs E_BOUNDS_UNPROVEN)
+    let pos = r#"
+module m229_ok;
+fn get_ok(idx: u64) -> u32 effect(pure) requires(idx < 8u64) {
+    let a: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
+    return a[idx];
+}
+"#;
+    let neg = r#"
+module m229_err;
+fn get_bad(idx: u64) -> u32 effect(pure) requires(idx <= 8u64) {
+    let a: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32];
+    return a[idx];
+}
+"#;
+    check_twin_rejects(229, "v110_issue8_inline_array_bounds", pos, neg, "E_BOUNDS_UNPROVEN")
+}
+
+fn m230() -> MutationResult {
+    // #8: Strided Table<T> [T; N] column (row * len + idx) O0/O3 RefEval parity + OOB twin
+    let pos = r#"
+module m230_ok;
+struct Row { tag: u64, lanes: [u32; 8] }
+fn get_ok(t: Table<Row>, r: u64, k: u64) -> u32 effect(pure)
+    requires(r < t.len) requires(k < 8u64)
+{
+    return t[r].lanes[k];
+}
+"#;
+    let neg = r#"
+module m230_err;
+struct Row { tag: u64, lanes: [u32; 8] }
+fn get_bad(t: Table<Row>, r: u64, k: u64) -> u32 effect(pure)
+    requires(r < t.len) requires(k <= 8u64)
+{
+    return t[r].lanes[k];
+}
+"#;
+    let twin = check_twin_rejects(230, "v110_issue8_table_array_stride", pos, neg, "E_BOUNDS_UNPROVEN");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/v110/compiler/pos_v110_compiler_core.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_issue8_inline_arrays_local_struct_and_table", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_issue8_inline_arrays_local_struct_and_table", &[], &mut h3);
+    MutationResult {
+        id: 230,
+        name: "v110_issue8_table_array_stride_and_o0_o3",
+        killed: twin.killed && ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("twin=({}) r0={:?} r3={:?}", twin.detail, r0, r3),
+    }
+}
+
+fn m231() -> MutationResult {
+    // ExtentPool + with_extent direct & aliased unmap rejected with E_LEASE_RESET + break unwind OK
+    let pos = r#"
+module m231_ok;
+fn kill_slot(p: inout ExtentPool) -> void effect(io) { let _u: i64 = p.unmap(0u64); }
+fn ok(fd: i64) -> u64 effect(io) {
+    let mut v: u64 = 0u64;
+    extent_pool pool(8u64) {
+        let _r: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            if view.len >= 1u64 { v = view[0] as u64; }
+        }
+        kill_slot(pool);
+    }
+    return v;
+}
+"#;
+    let neg_dir = r#"
+module m231_err1;
+fn bad(fd: i64) -> u64 effect(io) {
+    extent_pool pool(8u64) {
+        let _r: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            let _u: i64 = pool.unmap(0u64);
+            if view.len >= 1u64 { return view[0] as u64; }
+        }
+    }
+    return 0u64;
+}
+"#;
+    let neg_alias = r#"
+module m231_err2;
+fn kill_slot(p: inout ExtentPool) -> void effect(io) { let _u: i64 = p.unmap(0u64); }
+fn bad(fd: i64) -> u64 effect(io) {
+    extent_pool pool(8u64) {
+        let _r: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            kill_slot(pool);
+            if view.len >= 1u64 { return view[0] as u64; }
+        }
+    }
+    return 0u64;
+}
+"#;
+    let r1 = check_twin_rejects(231, "v110_extent_direct", pos, neg_dir, "E_LEASE_RESET");
+    let r2 = check_twin_rejects(231, "v110_extent_alias", pos, neg_alias, "E_LEASE_RESET");
+    MutationResult {
+        id: 231,
+        name: "v110_extent_pool_direct_and_aliased_unmap_lease",
+        killed: r1.killed && r2.killed,
+        detail: format!("dir=({}) alias=({})", r1.detail, r2.detail),
+    }
+}
+
+fn m232() -> MutationResult {
+    // ArenaFreeze direct post-freeze write / reset rejected with E_ARENA_WRITE_FROZEN & lease freeze E_LEASE_FREEZE
+    let pos = r#"
+module m232_ok;
+fn ok() -> u8 effect(pure) {
+    let mut ans: u8 = 0u8;
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        s[0] = 7u8;
+        a.freeze();
+        let ro: Slice<u8> = s[0..16];
+        ans = ro[0];
+    }
+    return ans;
+}
+"#;
+    let neg_wr = r#"
+module m232_err_wr;
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        s[0] = 7u8;
+    }
+}
+"#;
+    let neg_lfrz = r#"
+module m232_err_lf;
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        lease(a) {
+            a.freeze();
+            s[0] = 1u8;
+        }
+    }
+}
+"#;
+    let r1 = check_twin_rejects(232, "v110_freeze_write", pos, neg_wr, "E_ARENA_WRITE_FROZEN");
+    let r2 = check_twin_rejects(232, "v110_lease_freeze", pos, neg_lfrz, "E_LEASE_FREEZE");
+    MutationResult {
+        id: 232,
+        name: "v110_arena_freeze_write_and_lease_rejection",
+        killed: r1.killed && r2.killed,
+        detail: format!("wr=({}) lf=({})", r1.detail, r2.detail),
+    }
+}
+
+fn m233() -> MutationResult {
+    // P0-TRAP-05 (`F02`): interproc sneak(a, s) MutSlice alias rejected while immutable Slice stays legal
+    let pos = r#"
+module m233_ok;
+fn freeze_ro(a: inout Arena, ro: Slice<u8>) -> u8 effect(pure) requires(ro.len >= 1u64) {
+    a.freeze();
+    return ro[0];
+}
+fn ok() -> u8 effect(pure) {
+    let mut ans: u8 = 0u8;
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        s[0] = 9u8;
+        let ro: Slice<u8> = s[0..16];
+        ans = freeze_ro(a, ro);
+    }
+    return ans;
+}
+"#;
+    let neg = r#"
+module m233_err;
+fn sneak(a: inout Arena, s: inout MutSlice<u8>) -> void effect(pure) requires(s.len >= 1u64) {
+    a.freeze();
+    s[0] = 9u8;
+}
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        sneak(a, s);
+    }
+}
+"#;
+    check_twin_rejects(233, "v110_f02_freeze_sibling_mutslice_sneak", pos, neg, "E_ARENA_WRITE_FROZEN")
+}
+
+fn m234() -> MutationResult {
+    // ArenaFreeze blocks MemCopy/OsCall + P0-TRAP-04 compute_frozen_arena_exclusions flags <=2048B interproc frozen arena
+    let pos = r#"
+module m234_ok;
+fn freeze_it(a: inout Arena) -> void effect(pure) { a.freeze(); }
+fn ok(src: Slice<u8>) -> u8 effect(pure) requires(src.len >= 8u64) {
+    let mut ans: u8 = 0u8;
+    arena a(512u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let _n: i64 = mem::copy(dst, 0u64, src, 0u64, 8u64);
+        freeze_it(a);
+        let ro: Slice<u8> = dst[0..16];
+        ans = ro[0];
+    }
+    return ans;
+}
+"#;
+    let neg_mc = r#"
+module m234_err_mc;
+fn bad(src: Slice<u8>) -> void effect(pure) requires(src.len >= 8u64) {
+    arena a(4096u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        let _n: i64 = mem::copy(dst, 0u64, src, 0u64, 8u64);
+    }
+}
+"#;
+    let neg_os = r#"
+module m234_err_os;
+fn bad() -> void effect(io) {
+    arena a(4096u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        let _n: i64 = os::getrandom(dst, 8u64);
+    }
+}
+"#;
+    let r1 = check_twin_rejects(234, "v110_freeze_mc", pos, neg_mc, "E_ARENA_WRITE_FROZEN");
+    let r2 = check_twin_rejects(234, "v110_freeze_os", pos, neg_os, "E_ARENA_WRITE_FROZEN");
+    let mut mir = compile_to_mir(pos).unwrap();
+    prove_module(&mut mir).unwrap();
+    let excl = compute_frozen_arena_exclusions(&mir);
+    let ok_idx = mir.funcs.iter().position(|f| f.name == "ok").unwrap();
+    let p04_ok = !excl[ok_idx].is_empty();
+    MutationResult {
+        id: 234,
+        name: "v110_freeze_memcopy_oscall_and_p0_trap04_excl",
+        killed: r1.killed && r2.killed && p04_ok,
+        detail: format!("mc=({}) os=({}) p04_excl={}", r1.detail, r2.detail, p04_ok),
+    }
+}
+
+fn m235() -> MutationResult {
+    // #25: Complete Linux daemon/GSO/GRO/AF_UNIX/SCM_RIGHTS/VM stdlib::os wrappers O0/O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../stdlib/os.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_os_v110_issue25_daemon_gso_gro_uds_and_vm_wrappers", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_os_v110_issue25_daemon_gso_gro_uds_and_vm_wrappers", &[], &mut h3);
+    MutationResult {
+        id: 235,
+        name: "v110_issue25_daemon_gso_gro_uds_scm_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m236() -> MutationResult {
+    // Shared SlabABI v1 (stdlib/extent.rsn + stdlib/slab_kernel.rsn) 28/28 TSV golden vectors O0/O3 parity
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../../tests/v110/stdlib/pos_v110_slab_abi_28_vectors.rsn");
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_all_28_slab_abi_v1_tsv_vectors", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_all_28_slab_abi_v1_tsv_vectors", &[], &mut h3);
+    MutationResult {
+        id: 236,
+        name: "v110_slab_abi_v1_all_28_golden_vectors_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+// ============================================================================
+// Wave-23 v1.2-pi (#7 AES-NI/VAES/PCLMUL AES-128-GCM, 16B-Key 0x1301 TLS 1.3,
+//                  RSA-2048/SPKI-Pin/NST-Skip/tls13_seal_gather, DNS/HTTP1,
+//                  Freestanding Zygote tools/raisin_pi) Regressions (M237..M244)
+// ============================================================================
+
+fn m237() -> MutationResult {
+    // #7: NIST SP 800-38D AES-128-GCM TC1-4 + 4-block VAES parity at O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let aes_path = std_dir.join("crypto_aes.rsn");
+    let net_path = manifest_dir.join("../../../tests/v120/net/pos_v120_aes_tls13_dns_http1.rsn");
+    let (mut m1, _) = compile_file_to_mir_with_stdlib(&aes_path, Some(&std_dir)).unwrap();
+    let ps1 = prove_module(&mut m1).unwrap();
+    let mut h10 = EvalHeap::default();
+    let r10 = eval_fn(&m1, "test_fips197_and_nist_sp800_38d_tc1_to_tc4", &[], &mut h10);
+    let mut m13 = m1.clone();
+    optimize_module(&mut m13, OptLevel::O3);
+    let mut h13 = EvalHeap::default();
+    let r13 = eval_fn(&m13, "test_fips197_and_nist_sp800_38d_tc1_to_tc4", &[], &mut h13);
+
+    let (mut m2, _) = compile_file_to_mir_with_stdlib(&net_path, Some(&std_dir)).unwrap();
+    let ps2 = prove_module(&mut m2).unwrap();
+    let mut h20 = EvalHeap::default();
+    let r20 = eval_fn(&m2, "test_v120_aes128_gcm_vaes4_parity_and_256b_stream", &[], &mut h20);
+    let mut m23 = m2.clone();
+    optimize_module(&mut m23, OptLevel::O3);
+    let mut h23 = EvalHeap::default();
+    let r23 = eval_fn(&m23, "test_v120_aes128_gcm_vaes4_parity_and_256b_stream", &[], &mut h23);
+
+    MutationResult {
+        id: 237,
+        name: "v120_issue7_aes128_gcm_nist_kat_and_vaes4_o0_o3",
+        killed: ps1.unproven_ops == 0
+            && ps2.unproven_ops == 0
+            && r10 == Ok(Val::Int(0))
+            && r13 == Ok(Val::Int(0))
+            && r20 == Ok(Val::Int(0))
+            && r23 == Ok(Val::Int(0)),
+        detail: format!("unp=({},{}) kat=({:?},{:?}) vaes4=({:?},{:?})", ps1.unproven_ops, ps2.unproven_ops, r10, r13, r20, r23),
+    }
+}
+
+fn m238() -> MutationResult {
+    // #7: Prover E_ARENA_WRITE_FROZEN checks on crypto::aes_enc, crypto::vaes_enc4, crypto::ghash_mul dst slices
+    let pos = r#"
+module m238_ok;
+fn ok(rk: Slice<u8>) -> u8 effect(pure) requires(rk.len >= 16u64) {
+    let mut out: u8 = 0u8;
+    arena a(4096u64) {
+        let mut st: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let _r1: i64 = crypto::aes_enc(st, 0u64, rk, 0u64);
+        let _r2: i64 = crypto::vaes_enc4(st, 0u64, rk, 0u64);
+        let _r3: i64 = crypto::ghash_mul(st, 0u64, rk, 0u64);
+        a.freeze();
+        let ro: Slice<u8> = st[0..64];
+        out = ro[0];
+    }
+    return out;
+}
+"#;
+    let neg_aes = r#"
+module m238_err_aes;
+fn bad(rk: Slice<u8>) -> i64 effect(pure) requires(rk.len >= 16u64) {
+    arena a(4096u64) {
+        let mut st: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        return crypto::aes_enc(st, 0u64, rk, 0u64);
+    }
+}
+"#;
+    let neg_vaes = r#"
+module m238_err_vaes;
+fn bad(rk: Slice<u8>) -> i64 effect(pure) requires(rk.len >= 16u64) {
+    arena a(4096u64) {
+        let mut blks: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        a.freeze();
+        return crypto::vaes_enc4(blks, 0u64, rk, 0u64);
+    }
+}
+"#;
+    let neg_ghash = r#"
+module m238_err_ghash;
+fn bad(h: Slice<u8>) -> i64 effect(pure) requires(h.len >= 16u64) {
+    arena a(4096u64) {
+        let mut acc: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        return crypto::ghash_mul(acc, 0u64, h, 0u64);
+    }
+}
+"#;
+    let r1 = check_twin_rejects(238, "v120_aes_freeze", pos, neg_aes, "E_ARENA_WRITE_FROZEN");
+    let r2 = check_twin_rejects(238, "v120_vaes_freeze", pos, neg_vaes, "E_ARENA_WRITE_FROZEN");
+    let r3 = check_twin_rejects(238, "v120_ghash_freeze", pos, neg_ghash, "E_ARENA_WRITE_FROZEN");
+    MutationResult {
+        id: 238,
+        name: "v120_issue7_crypto_dst_arena_write_frozen_rejected",
+        killed: r1.killed && r2.killed && r3.killed,
+        detail: format!("aes=({}) vaes=({}) ghash=({})", r1.detail, r2.detail, r3.detail),
+    }
+}
+
+fn m239() -> MutationResult {
+    // TLS 1.3 16B-key 0x1301 + 32B-key 0x1303 + fail-closed .roslab SPKI pins + NST skip + tls13_seal_gather
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let net_path = manifest_dir.join("../../../tests/v120/net/pos_v120_aes_tls13_dns_http1.rsn");
+    let tls_path = std_dir.join("crypto_tls13.rsn");
+    let (mut m1, _) = compile_file_to_mir_with_stdlib(&net_path, Some(&std_dir)).unwrap();
+    let ps1 = prove_module(&mut m1).unwrap();
+    let mut h10 = EvalHeap::default();
+    let r10 = eval_fn(&m1, "test_v120_tls13_16b_0x1301_spki_pin_nst_skip_and_seal_gather", &[], &mut h10);
+    let mut m13 = m1.clone();
+    optimize_module(&mut m13, OptLevel::O3);
+    let mut h13 = EvalHeap::default();
+    let r13 = eval_fn(&m13, "test_v120_tls13_16b_0x1301_spki_pin_nst_skip_and_seal_gather", &[], &mut h13);
+
+    let (mut m2, _) = compile_file_to_mir_with_stdlib(&tls_path, Some(&std_dir)).unwrap();
+    let ps2 = prove_module(&mut m2).unwrap();
+    let mut h20 = EvalHeap::default();
+    let r20 = eval_fn(&m2, "test_tls13_full_client_server_handshake_and_exporter", &[], &mut h20);
+
+    MutationResult {
+        id: 239,
+        name: "v120_tls13_16b_0x1301_spki_pin_nst_skip_and_seal_gather",
+        killed: ps1.unproven_ops == 0
+            && ps2.unproven_ops == 0
+            && r10 == Ok(Val::Int(0))
+            && r13 == Ok(Val::Int(0))
+            && r20 == Ok(Val::Int(0)),
+        detail: format!("unp=({},{}) g0={:?} g3={:?} hs={:?}", ps1.unproven_ops, ps2.unproven_ops, r10, r13, r20),
+    }
+}
+
+fn m240() -> MutationResult {
+    // Pure-.rsn RSA-2048 (e=65537) PKCS#1 v1.5 & RSASSA-PSS OpenSSL vectors + 1-bit tamper reject at O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let net_path = manifest_dir.join("../../../tests/v120/net/pos_v120_aes_tls13_dns_http1.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&net_path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_v120_rsa2048_pkcs1_and_pss_openssl_vectors", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_v120_rsa2048_pkcs1_and_pss_openssl_vectors", &[], &mut h3);
+    MutationResult {
+        id: 240,
+        name: "v120_rsa2048_pkcs1_and_pss_openssl_vectors_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m241() -> MutationResult {
+    // Zero-alloc stdlib::dns (/etc/resolv.conf + RFC-1035 A/AAAA + compression loop guard) at O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let path = std_dir.join("dns.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_dns_resolv_conf_and_rfc1035_roundtrip", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_dns_resolv_conf_and_rfc1035_roundtrip", &[], &mut h3);
+    MutationResult {
+        id: 241,
+        name: "v120_dns_resolv_conf_rfc1035_and_loop_reject_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m242() -> MutationResult {
+    // Zero-alloc stdlib::http1 (request framing + response head + chunked + SSE parser) at O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let path = std_dir.join("http1.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_http1_headers_chunked_and_sse_parser", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_http1_headers_chunked_and_sse_parser", &[], &mut h3);
+    MutationResult {
+        id: 242,
+        name: "v120_http1_response_chunked_and_sse_parser_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m243() -> MutationResult {
+    // Freestanding tools/raisin_pi/main.rsn (CatalogROSlab freeze + 20-/btw epoll + 0x1301 gather + WORM + fork) O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let path = manifest_dir.join("../../../tools/raisin_pi/main.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "pi_verify_self", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "pi_verify_self", &[], &mut h3);
+    MutationResult {
+        id: 243,
+        name: "v120_raisin_pi_main_verify_self_o0_o3",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m244() -> MutationResult {
+    // Freestanding tools/raisin_pi/attach.rsn + tests/v120/raisin_pi/pos_v120_raisin_pi_e2e.rsn O0/O3
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let att_path = manifest_dir.join("../../../tools/raisin_pi/attach.rsn");
+    let e2e_path = manifest_dir.join("../../../tests/v120/raisin_pi/pos_v120_raisin_pi_e2e.rsn");
+    let (mut m1, _) = compile_file_to_mir_with_stdlib(&att_path, Some(&std_dir)).unwrap();
+    let ps1 = prove_module(&mut m1).unwrap();
+    let mut h10 = EvalHeap::default();
+    let r10 = eval_fn(&m1, "attach_self_test", &[], &mut h10);
+    let mut m13 = m1.clone();
+    optimize_module(&mut m13, OptLevel::O3);
+    let mut h13 = EvalHeap::default();
+    let r13 = eval_fn(&m13, "attach_self_test", &[], &mut h13);
+
+    let (mut m2, _) = compile_file_to_mir_with_stdlib(&e2e_path, Some(&std_dir)).unwrap();
+    let ps2 = prove_module(&mut m2).unwrap();
+    let mut h20 = EvalHeap::default();
+    let r20 = eval_fn(&m2, "test_v120_raisin_pi_frozen_catalog_extent_and_epoll_btw", &[], &mut h20);
+    let mut m23 = m2.clone();
+    optimize_module(&mut m23, OptLevel::O3);
+    let mut h23 = EvalHeap::default();
+    let r23 = eval_fn(&m23, "test_v120_raisin_pi_frozen_catalog_extent_and_epoll_btw", &[], &mut h23);
+
+    MutationResult {
+        id: 244,
+        name: "v120_raisin_pi_attach_and_e2e_fork_isolation_o0_o3",
+        killed: ps1.unproven_ops == 0
+            && ps2.unproven_ops == 0
+            && r10 == Ok(Val::Int(0))
+            && r13 == Ok(Val::Int(0))
+            && r20 == Ok(Val::Int(0))
+            && r23 == Ok(Val::Int(0)),
+        detail: format!("unp=({},{}) att=({:?},{:?}) e2e=({:?},{:?})", ps1.unproven_ops, ps2.unproven_ops, r10, r13, r20, r23),
+    }
+}
+
+// ============================================================================
+// Wave-24 v1.3-arm64 (`PLT-027` codegen_common, ARM64 contracts, SlabABI v1 FFI
+//                     & Pure Crypto/SIMD/Atomic Mach-O Probe) Regressions (M245..M252)
+// ============================================================================
+
+fn m245() -> MutationResult {
+    use raisin_core::codegen_common::{
+        emit_elf64_reloc_obj, ArmCpuFeatures, ObjFuncSym, TargetArch, EM_AARCH64,
+    };
+    let base = ArmCpuFeatures::baseline_v80();
+    let dp = ArmCpuFeatures::dispatch();
+    let ap = ArmCpuFeatures::apple_silicon();
+    let parsed_ok = ArmCpuFeatures::from_cpu_flag("baseline") == Ok(base)
+        && ArmCpuFeatures::from_cpu_flag("dispatch") == Ok(dp)
+        && ArmCpuFeatures::from_cpu_flag("apple-silicon") == Ok(ap)
+        && ArmCpuFeatures::from_cpu_flag("bogus-cpu").is_err();
+    let no_lse_base = !base.lse_atomics && !base.aes && !base.pmull && !base.sha2 && !base.crc32 && !base.dispatch;
+    let arch_ok = TargetArch::Arm64Linux.elf_machine() == EM_AARCH64
+        && TargetArch::Arm64Linux.elf_p_align() == 65536
+        && TargetArch::Arm64MacOS.is_macho();
+    let obj = emit_elf64_reloc_obj(
+        EM_AARCH64,
+        &[0xC0, 0x03, 0x5F, 0xD6], // A64 RET
+        &[],
+        0,
+        &[ObjFuncSym { name: "arm64_ret".into(), offset: 0, size: 4, is_global: true }],
+        &[],
+        &[],
+        &[],
+        false,
+        257, // R_AARCH64_ABS64
+        4,
+    );
+    let obj_ok = obj.len() >= 64 && &obj[0..4] == b"\x7fELF" && u16::from_le_bytes([obj[18], obj[19]]) == EM_AARCH64;
+    MutationResult {
+        id: 245,
+        name: "v130_plt027_codegen_common_arm64_features_and_elf64_palign",
+        killed: parsed_ok && no_lse_base && arch_ok && obj_ok,
+        detail: format!("parsed={} no_lse_base={} arch={} obj={}", parsed_ok, no_lse_base, arch_ok, obj_ok),
+    }
+}
+
+fn m246() -> MutationResult {
+    use raisin_core::codegen_common::compute_frozen_arena_exclusions;
+    let src = r#"
+module m246_freeze_excl;
+fn helper_freeze(a: inout Arena) -> void effect(io) {
+    a.freeze();
+}
+fn main() -> u64 effect(io) {
+    let mut sum: u64 = 0u64;
+    arena a_direct(4096u64) {
+        let s: MutSlice<u8> = a_direct.alloc_slice::<u8>(16u64);
+        a_direct.freeze();
+        sum = sum +% s.len;
+    }
+    arena a_alias(4096u64) {
+        let s2: MutSlice<u8> = a_alias.alloc_slice::<u8>(16u64);
+        helper_freeze(a_alias);
+        sum = sum +% s2.len;
+    }
+    arena a_plain(256u64) {
+        let s3: MutSlice<u8> = a_plain.alloc_slice::<u8>(16u64);
+        sum = sum +% s3.len;
+    }
+    return sum;
+}
+"#;
+    let mir = compile_to_mir(src).unwrap();
+    let excl = compute_frozen_arena_exclusions(&mir);
+    let main_idx = mir.funcs.iter().position(|f| f.name == "main").unwrap();
+    let killed = excl[main_idx].len() >= 2;
+    MutationResult {
+        id: 246,
+        name: "v130_plt027_compute_frozen_arena_exclusions_soundness",
+        killed,
+        detail: format!("excluded_arenas_in_main={}", excl[main_idx].len()),
+    }
+}
+
+fn m247() -> MutationResult {
+    use raisin_core::codegen_common::emit_c_header;
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let slab_path = std_dir.join("slab_kernel.rsn");
+    let (mut mir, _) = compile_file_to_mir_with_stdlib(&slab_path, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut mir).unwrap();
+    let hdr = emit_c_header(&mir).unwrap();
+    let has_all = hdr.contains("raisin_slab_verify_frame")
+        && hdr.contains("raisin_slab_scan_spine")
+        && hdr.contains("raisin_slab_crc32c")
+        && hdr.contains("raisin_slab_scatter_plan");
+    MutationResult {
+        id: 247,
+        name: "v130_plt027_emit_c_header_aapcs64_6gpr_contract",
+        killed: ps.unproven_ops == 0 && has_all,
+        detail: format!("unp={} has_all_4_exports={}", ps.unproven_ops, has_all),
+    }
+}
+
+fn m248() -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let p = manifest_dir.join("../../../tests/v130/codegen_common/pos_v130_codegen_common.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&p, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let tests: Vec<String> = m.funcs.iter().filter(|f| f.is_test).map(|f| f.name.clone()).collect();
+    let mut all_ok = !tests.is_empty();
+    for tn in &tests {
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        let r0 = eval_fn(&m, tn, &[], &mut h0);
+        let r3 = eval_fn(&m3, tn, &[], &mut h3);
+        if r0 != Ok(Val::Int(0)) || r3 != Ok(Val::Int(0)) {
+            all_ok = false;
+        }
+    }
+    MutationResult {
+        id: 248,
+        name: "v130_codegen_common_test_corpus_o0_o3_parity",
+        killed: ps.unproven_ops == 0 && all_ok,
+        detail: format!("unp={} tests={} all_ok={}", ps.unproven_ops, tests.len(), all_ok),
+    }
+}
+
+fn m249() -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let p = std_dir.join("slab_kernel.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&p, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut h0 = EvalHeap::default();
+    let r0 = eval_fn(&m, "test_slab_kernel_exports_refeval", &[], &mut h0);
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h3 = EvalHeap::default();
+    let r3 = eval_fn(&m3, "test_slab_kernel_exports_refeval", &[], &mut h3);
+    MutationResult {
+        id: 249,
+        name: "v130_arm64_slab_kernel_refeval_o0_o3_parity",
+        killed: ps.unproven_ops == 0 && r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0)),
+        detail: format!("unp={} r0={:?} r3={:?}", ps.unproven_ops, r0, r3),
+    }
+}
+
+fn m250() -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let p = manifest_dir.join("../../../tests/v130/macho/crypto_probe_arm64.rsn");
+    let (mut m, _) = compile_file_to_mir_with_stdlib(&p, Some(&std_dir)).unwrap();
+    let ps = prove_module(&mut m).unwrap();
+    let mut m3 = m.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let exports: Vec<&str> = m3.funcs.iter().filter_map(|f| f.export_sym.as_deref()).collect();
+    let all_pure = m3.funcs.iter().filter(|f| f.export_sym.is_some()).all(|f| f.effect == raisin_core::ast::EffectKind::Pure);
+    MutationResult {
+        id: 250,
+        name: "v130_arm64_crypto_probe_prover_and_pure_exports",
+        killed: ps.unproven_ops == 0 && exports.len() == 7 && all_pure,
+        detail: format!("unp={} exports={} all_pure={}", ps.unproven_ops, exports.len(), all_pure),
+    }
+}
+
+fn m251() -> MutationResult {
+    use raisin_core::codegen_common::{build_dwarf_v4_debug_line, ELF_PAGE_ARM64};
+    let div_ok = ELF_PAGE_ARM64 == 65536
+        && ELF_PAGE_ARM64 % 4096 == 0
+        && ELF_PAGE_ARM64 % 16384 == 0
+        && ELF_PAGE_ARM64 % 65536 == 0;
+    let (dl, set_addr_off) = build_dwarf_v4_debug_line(32, &["test.rsn".into()], &[(0, 1, 10), (16, 1, 14)], 0, 4);
+    let dwarf_ok = dl.len() > 24 && set_addr_off > 0 && set_addr_off + 8 <= dl.len();
+    MutationResult {
+        id: 251,
+        name: "v130_arm64_dwarf_v4_debug_line_and_64k_page_divisibility",
+        killed: div_ok && dwarf_ok,
+        detail: format!("div_ok={} dwarf_len={} set_addr_off={}", div_ok, dl.len(), set_addr_off),
+    }
+}
+
+fn m252() -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let proof_path = manifest_dir.join("../../../formal/Proofs/V24Arm64Refinement.lean");
+    let src = fs::read_to_string(&proof_path).unwrap_or_default();
+    let has_master = src.contains("theorem v24_all_sound : W24Arm64ContractProp");
+    let pub_thms = src.lines().filter(|l| l.trim_start().starts_with("theorem ")).count();
+    let mut in_block = false;
+    let mut clean = true;
+    for raw in src.lines() {
+        let t = raw.trim();
+        if t.starts_with("/-") { in_block = true; }
+        if !in_block && !t.starts_with("--") {
+            let code_part = t.split("--").next().unwrap_or("");
+            if code_part.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| w == "sorry" || w == "axiom") {
+                clean = false;
+            }
+        }
+        if t.contains("-/") { in_block = false; }
+    }
+    MutationResult {
+        id: 252,
+        name: "v130_arm64_v24_lean_contract_and_proof_integrity",
+        killed: has_master && pub_thms >= 18 && clean,
+        detail: format!("has_master={} pub_thms={} clean={}", has_master, pub_thms, clean),
+    }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -3793,6 +4768,38 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 218, name: "v100_dataframe_v2_join_asof_nearest_tol_strict", run: m218 },
     RegressionCase { id: 219, name: "v100_io_table_simd_eq_mask_u8_and_ctz64_lowering", run: m219 },
     RegressionCase { id: 220, name: "v100_io_table_arrow_ipc_fail_closed_corrupt", run: m220 },
+    RegressionCase { id: 221, name: "v101_issue52_dbm_36_structs_and_fm_pivot", run: m221 },
+    RegressionCase { id: 222, name: "v101_issue49_inout_cond_slice_len_meet", run: m222 },
+    RegressionCase { id: 223, name: "v101_issue50_guard_lower_bound_diff_prop", run: m223 },
+    RegressionCase { id: 224, name: "v101_issue51_unsigned_shift_and_neg_guards", run: m224 },
+    RegressionCase { id: 225, name: "v101_issue53_var_ne_refines_le_to_lt", run: m225 },
+    RegressionCase { id: 226, name: "v101_issue56_all_6_requires_permutations_invariant", run: m226 },
+    RegressionCase { id: 227, name: "v101_issue55_tls13_alpn_and_ee_validation_o0_o3", run: m227 },
+    RegressionCase { id: 228, name: "v101_issue54_json_readers_writers_roundtrip_o0_o3", run: m228 },
+    RegressionCase { id: 229, name: "v110_issue8_inline_array_bounds", run: m229 },
+    RegressionCase { id: 230, name: "v110_issue8_table_array_stride_and_o0_o3", run: m230 },
+    RegressionCase { id: 231, name: "v110_extent_pool_direct_and_aliased_unmap_lease", run: m231 },
+    RegressionCase { id: 232, name: "v110_arena_freeze_write_and_lease_rejection", run: m232 },
+    RegressionCase { id: 233, name: "v110_f02_freeze_sibling_mutslice_sneak", run: m233 },
+    RegressionCase { id: 234, name: "v110_freeze_memcopy_oscall_and_p0_trap04_excl", run: m234 },
+    RegressionCase { id: 235, name: "v110_issue25_daemon_gso_gro_uds_scm_o0_o3", run: m235 },
+    RegressionCase { id: 236, name: "v110_slab_abi_v1_all_28_golden_vectors_o0_o3", run: m236 },
+    RegressionCase { id: 237, name: "v120_issue7_aes128_gcm_nist_kat_and_vaes4_o0_o3", run: m237 },
+    RegressionCase { id: 238, name: "v120_issue7_crypto_dst_arena_write_frozen_rejected", run: m238 },
+    RegressionCase { id: 239, name: "v120_tls13_16b_0x1301_spki_pin_nst_skip_and_seal_gather", run: m239 },
+    RegressionCase { id: 240, name: "v120_rsa2048_pkcs1_and_pss_openssl_vectors_o0_o3", run: m240 },
+    RegressionCase { id: 241, name: "v120_dns_resolv_conf_rfc1035_and_loop_reject_o0_o3", run: m241 },
+    RegressionCase { id: 242, name: "v120_http1_response_chunked_and_sse_parser_o0_o3", run: m242 },
+    RegressionCase { id: 243, name: "v120_raisin_pi_main_verify_self_o0_o3", run: m243 },
+    RegressionCase { id: 244, name: "v120_raisin_pi_attach_and_e2e_fork_isolation_o0_o3", run: m244 },
+    RegressionCase { id: 245, name: "v130_plt027_codegen_common_arm64_features_and_elf64_palign", run: m245 },
+    RegressionCase { id: 246, name: "v130_plt027_compute_frozen_arena_exclusions_soundness", run: m246 },
+    RegressionCase { id: 247, name: "v130_plt027_emit_c_header_aapcs64_6gpr_contract", run: m247 },
+    RegressionCase { id: 248, name: "v130_codegen_common_test_corpus_o0_o3_parity", run: m248 },
+    RegressionCase { id: 249, name: "v130_arm64_slab_kernel_refeval_o0_o3_parity", run: m249 },
+    RegressionCase { id: 250, name: "v130_arm64_crypto_probe_prover_and_pure_exports", run: m250 },
+    RegressionCase { id: 251, name: "v130_arm64_dwarf_v4_debug_line_and_64k_page_divisibility", run: m251 },
+    RegressionCase { id: 252, name: "v130_arm64_v24_lean_contract_and_proof_integrity", run: m252 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::stdlib::pos_v110_slab_abi_28_vectors;
+
+import stdlib::extent;
+import stdlib::slab_kernel;
+import stdlib::os;
+
+fn hex_nibble(c: u8) -> u8 effect(pure) {
+    if c >= b'0' && c <= b'9' {
+        return c - b'0';
+    }
+    if c >= b'a' && c <= b'f' {
+        return (c - b'a') +% 10u8;
+    }
+    if c >= b'A' && c <= b'F' {
+        return (c - b'A') +% 10u8;
+    }
+    return 0u8;
+}
+
+fn decode_hex(hex: Slice<u8>, out: inout MutSlice<u8>) -> u64 effect(pure) {
+    let n: u64 = hex.len / 2u64;
+    if n > out.len {
+        return 0u64;
+    }
+    let mut i: u64 = 0u64;
+    while i < n {
+        let hi_idx: u64 = i *% 2u64;
+        let lo_idx: u64 = hi_idx +% 1u64;
+        if lo_idx < hex.len && i < out.len {
+            let hi: u8 = hex_nibble(hex[hi_idx]);
+            let lo: u8 = hex_nibble(hex[lo_idx]);
+            out[i] = ((hi & 15u8) << 4u8) | (lo & 15u8);
+        }
+        i = i +% 1u64;
+    }
+    return n;
+}
+
+@test
+fn test_all_28_slab_abi_v1_tsv_vectors() -> u64 effect(pure) {
+    arena a(16384u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let mut ext_empty: MutSlice<u64> = a.alloc_slice::<u64>(0u64);
+        let ext_empty_ro: Slice<u64> = ext_empty[0..0];
+
+        // 1-2: CRC-001, CRC-002
+        let n_crc1: u64 = decode_hex("313233343536373839", buf);
+        if n_crc1 != 9u64 { return 1u64; }
+        let s_crc1: Slice<u8> = buf[0..9];
+        if slab_kernel::raisin_slab_crc32c(0u32, s_crc1) != 0xE3069283u32 { return 2u64; }
+        if slab_kernel::raisin_slab_crc32c(0u32, "") != 0x00000000u32 { return 3u64; }
+
+        // 3-6: SLABH-001..004
+        let n_sh1: u64 = decode_hex("5a50534c41423031010000000c00000011111111111111111111111111111111000000000000000000000000000000000050251394010000000000005f34195b", buf);
+        if n_sh1 != 64u64 || extent::slab_header_verify(buf[0..64], 0u64) != extent::SLAB_OK { return 4u64; }
+
+        let n_sh2: u64 = decode_hex("5a50534c41423031010000000e0000002222222222222222222222222222222211111111111111111111111111111111e853251394010000001000004ed2511b", buf);
+        if n_sh2 != 64u64 || extent::slab_header_verify(buf[0..64], 0u64) != extent::SLAB_OK { return 5u64; }
+
+        let n_sh3: u64 = decode_hex("5a50534c41423031010000000c0000003333333333333333333333333333333300000000000000000000000000000000d0572513940100000000000014f4c9e0", buf);
+        if n_sh3 != 64u64 || extent::slab_header_verify(buf[0..64], 0u64) != extent::SLAB_ERR_CRC { return 6u64; }
+
+        let n_sh4: u64 = decode_hex("4241444d41474943010000000c00000011111111111111111111111111111111000000000000000000000000000000000050251394010000000000005f34195b", buf);
+        if n_sh4 != 64u64 || extent::slab_header_verify(buf[0..64], 0u64) != extent::SLAB_ERR_MAGIC { return 7u64; }
+
+        // 7-17: SPINE-001..011
+        if decode_hex("01502513940110050100000001000000ffffffff40000000800000009969f851", buf) != 32u64 { return 8u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 9u64; }
+
+        if decode_hex("025025139401210502000000020000000100000080000000800000001e6b051f", buf) != 32u64 { return 10u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 11u64; }
+
+        if decode_hex("0350251394013205030000000300000002000000c000000080000000a2d8f006", buf) != 32u64 { return 12u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 13u64; }
+
+        if decode_hex("04502513940143050400000004000000030000000001000080000000a58d2d2e", buf) != 32u64 { return 14u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 15u64; }
+
+        if decode_hex("05502513940154050500000005000000040000004001000080000000f8a2a487", buf) != 32u64 { return 16u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 17u64; }
+
+        if decode_hex("06502513940165050600000006000000050000008001000080000000ddeac61d", buf) != 32u64 { return 18u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 19u64; }
+
+        if decode_hex("0750251394017605070000000700000006000000c00100008000000061593304", buf) != 32u64 { return 20u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 21u64; }
+
+        if decode_hex("08502513940187050800000008000000070000000002000080000000d3407c4c", buf) != 32u64 { return 22u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_OK { return 23u64; }
+
+        if decode_hex("63502513940110000a0000000a0000000900000040000000800000004d20f222", buf) != 32u64 { return 24u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_ERR_CRC { return 25u64; }
+
+        if decode_hex("63502513940119000b0000000b0000000a0000004000000080000000a9d04d03", buf) != 32u64 { return 26u64; }
+        if extent::spine_entry_verify(buf[0..32], 0u64) != extent::SLAB_ERR_EXT_ID { return 27u64; }
+
+        // SPINE-011: 2 valid entries + 17B torn tail -> recovers count=2
+        let n_sp11: u64 = decode_hex("01502513940110000100000001000000ffffffff4000000080000000c0e3db680250251394012000020000000200000001000000c00000004000000019523599aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", buf);
+        if n_sp11 != 81u64 { return 28u64; }
+        if slab_kernel::raisin_slab_scan_spine(buf[0..81], ext_empty_ro) != 2u64 { return 29u64; }
+
+        // 18-21: FRAME-001..004
+        if decode_hex("3146505a01001100c000000060000000010000005000000008000000000000000000000058000000200000007800000028000000000000007856341268cf5fec", buf) != 64u64 { return 30u64; }
+        if slab_kernel::raisin_slab_verify_frame(buf[0..64], 0u32, 64u32) != extent::SLAB_OK { return 31u64; }
+        // Scatter plan on header-only FRAME-001 emits content_utf8_span (0x58, 0x20)
+        let mut out_sp: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        if slab_kernel::raisin_slab_scatter_plan(buf[0..64], 0u32, out_sp) != 1u64 { return 32u64; }
+        if out_sp[0] != ((0x58u64 << 32u64) | 0x20u64) { return 33u64; }
+
+        if decode_hex("3146505a01001100c0000000600000000100000050000000080000000000000000000000b40000002000000078000000280000000000000078563412e2ebbce7", buf) != 64u64 { return 34u64; }
+        if slab_kernel::raisin_slab_verify_frame(buf[0..64], 0u32, 64u32) != extent::SLAB_ERR_SPAN_OOB { return 35u64; }
+
+        if decode_hex("3146505a01001100820000003c000000000000004000000008000000000000000000000048000000100000005800000010000000000000007856341274f90c6b", buf) != 64u64 { return 36u64; }
+        if slab_kernel::raisin_slab_verify_frame(buf[0..64], 0u32, 64u32) != extent::SLAB_ERR_ALIGN { return 37u64; }
+
+        if decode_hex("3146505a01001100c000000060000000010000005000000008000000000000000000000058000000200000007800000028000000000000007856341269cf5fec", buf) != 64u64 { return 38u64; }
+        if slab_kernel::raisin_slab_verify_frame(buf[0..64], 0u32, 64u32) != extent::SLAB_ERR_CRC { return 39u64; }
+
+        // 22-24: BRANCH-001..003
+        if decode_hex("5a5042524348303101000000010000001111111111111111111111111111111100100000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a05726e9", buf) != 256u64 { return 40u64; }
+        if extent::branch_manifest_verify(buf[0..256], 0u64) != extent::SLAB_OK { return 41u64; }
+
+        if decode_hex("5a50425243483031010000000800000010101010101010101010101010101010400000000100000011111111111111111111111111111111800000000100000012121212121212121212121212121212c00000000100000013131313131313131313131313131313000100000100000014141414141414141414141414141414400100000100000015151515151515151515151515151515800100000100000016161616161616161616161616161616c0010000010000001717171717171717171717171717171700020000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000baa5f013", buf) != 256u64 { return 42u64; }
+        if extent::branch_manifest_verify(buf[0..256], 0u64) != extent::SLAB_OK { return 43u64; }
+
+        if decode_hex("5a5042524348303101000000010000001111111111111111111111111111111100100000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a15726e9", buf) != 256u64 { return 44u64; }
+        if extent::branch_manifest_verify(buf[0..256], 0u64) != extent::SLAB_ERR_CRC { return 45u64; }
+
+        // 25-28: PROF-001..004
+        if extent::profile_resolve_effective(extent::APPROVAL_WORKSPACE_WRITE, true, extent::APPROVAL_READ_ONLY, true, extent::APPROVAL_FULL_ACCESS, false) != extent::APPROVAL_READ_ONLY { return 46u64; }
+        if extent::profile_resolve_effective(extent::APPROVAL_FULL_ACCESS, true, extent::APPROVAL_WORKSPACE_WRITE, true, extent::APPROVAL_READ_ONLY, false) != extent::APPROVAL_READ_ONLY { return 47u64; }
+        if extent::profile_resolve_effective(extent::APPROVAL_WORKSPACE_WRITE, true, extent::APPROVAL_READ_ONLY, true, extent::APPROVAL_FULL_ACCESS, true) != extent::APPROVAL_FULL_ACCESS { return 48u64; }
+        if extent::profile_resolve_effective(extent::APPROVAL_WORKSPACE_WRITE, false, 0u32, true, extent::APPROVAL_FULL_ACCESS, false) != extent::APPROVAL_WORKSPACE_WRITE { return 49u64; }
+
+        // Bonus: CatalogROSlab v1 verification
+        let mut ros: MutSlice<u8> = a.alloc_slice::<u8>(192u64);
+        mem::store_u64_le(ros, 0u64, extent::ROSLAB_MAGIC_U64);
+        mem::store_u32_le(ros, 8u64, extent::SLAB_ABI_VERSION);
+        mem::store_u32_le(ros, 24u64, 64u32);
+        mem::store_u32_le(ros, 28u64, 2u32);  // "{}"
+        mem::store_u32_le(ros, 32u64, 66u32);
+        mem::store_u32_le(ros, 36u64, 2u32);  // "[]"
+        mem::store_u32_le(ros, 40u64, 68u32);
+        mem::store_u32_le(ros, 44u64, 96u32); // 1 SPKI pin record
+        mem::store_u32_le(ros, 48u64, 1u32);
+        mem::store_u32_le(ros, 52u64, 100u32); // payload_len = 2 + 2 + 96
+        ros[64] = b'{'; ros[65] = b'}';
+        ros[66] = b'['; ros[67] = b']';
+        ros[68] = b'a'; ros[69] = b'p'; ros[70] = b'i';
+        let pcrc: u32 = extent::slab_crc32c(0u32, ros[0..164], 64u64, 100u64);
+        mem::store_u32_le(ros, 56u64, pcrc);
+        let hcrc: u32 = extent::slab_crc32c(0u32, ros[0..164], 0u64, 60u64);
+        mem::store_u32_le(ros, 60u64, hcrc);
+        if extent::catalog_roslab_verify(ros[0..164]) != extent::SLAB_OK { return 50u64; }
+    }
+    return 0u64;
+}

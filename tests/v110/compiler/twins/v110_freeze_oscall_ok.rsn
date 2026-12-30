@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::compiler::twins::v110_freeze_oscall_ok;
+
+fn ok() -> i64 effect(io) {
+    let mut n: i64 = 0i64;
+    arena a(4096u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        n = os::getrandom(dst, 8u64);
+        a.freeze();
+    }
+    return n;
+}

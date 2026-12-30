@@ -164,6 +164,8 @@ fn intersect_host(base: CpuFeatures, host: CpuFeatures) -> CpuFeatures {
         pclmul: base.pclmul && host.pclmul,
         vpclmul: base.vpclmul && host.vpclmul,
         crc32: base.crc32 && host.crc32,
+        aes: base.aes && host.aes,
+        vaes: base.vaes && host.vaes,
         dispatch: base.dispatch,
     }
 }

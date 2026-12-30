@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v101::twins::v101_issue50_guard_diff_err;
+
+fn bad(doc: Slice<u8>, len: u64) -> u8 effect(pure)
+    requires(doc.len >= len)
+{
+    if len < 7u64 { return 0u8; }
+    return doc[7u64];
+}

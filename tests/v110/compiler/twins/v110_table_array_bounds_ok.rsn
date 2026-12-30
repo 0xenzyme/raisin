@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::compiler::twins::v110_table_array_bounds_ok;
+
+struct Row { lanes: [u32; 8] }
+
+fn get_ok(t: Table<Row>, r: u64, k: u64) -> u32 effect(pure)
+    requires(r < t.len) requires(k < 8u64)
+{
+    return t[r].lanes[k];
+}

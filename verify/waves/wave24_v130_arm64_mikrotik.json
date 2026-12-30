@@ -1,0 +1,107 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v1.3-arm64",
+  "branch": "zenpi",
+  "wave": "wave24_v130_arm64_mikrotik",
+  "status": "PASS",
+  "blueprint": "docs/04_Leaf_Arm64_Backend_Blueprint.md",
+  "grand_table": "verify/GRAND_TABLE_V130_ARM64.md",
+  "gates_passed": [
+    "verify/gates/PLT-027.sh",
+    "verify/gates/ARM-001.sh",
+    "verify/gates/ARM-002.sh",
+    "verify/gates/ARM-003.sh",
+    "verify/gates/VER-025.sh",
+    "verify/gates/M-027.sh"
+  ],
+  "ring0_invariants": {
+    "python_files_in_repo": 0,
+    "external_crates_in_cargo_lock": 0,
+    "io_uring_references": 0,
+    "x86_arm_sibling_imports": 0,
+    "ver_arm_sibling_imports": 0,
+    "frozen_v20_22_contracts_diff_empty": true,
+    "frozen_v24_arm64_contracts_diff_empty": true,
+    "frozen_slab_abi_v1_tsv_diff_empty": true,
+    "lean_sorry_count": 0,
+    "lean_custom_axiom_count": 0,
+    "grand_table_lint_passed": true
+  },
+  "issues_closed_cumulative": {
+    "closed_count": 12,
+    "total_tracked": 13,
+    "closed_wave21": ["#52", "#49", "#50", "#51", "#53", "#56", "#55", "#54"],
+    "closed_wave22": ["#8", "#25"],
+    "closed_wave23": ["#7"],
+    "closed_wave24": ["#24"],
+    "remaining_open": ["#9"]
+  },
+  "arm64_backend_and_mikrotik": {
+    "crate": "targets/arm64_backend/raisin_arm64",
+    "stdlib_modules_compiled_aarch64": 56,
+    "elf_machine": 183,
+    "elf_p_align_bytes": 65536,
+    "supported_page_sizes": [4096, 16384, 65536],
+    "darwin_x18_clobbers": 0,
+    "baseline_armv80_lse_opcodes": 0,
+    "macho_linux_svc_opcodes": 0,
+    "raisin_pi_arm64_bytes": 241408,
+    "raisin_pi_arm64_budget_bytes": 262144,
+    "raisin_pi_attach_arm64_bytes": 7232,
+    "raisin_pi_attach_budget_bytes": 65536,
+    "mikrotik_from_scratch_tar_bytes": 253440,
+    "mikrotik_tar_budget_bytes": 524288,
+    "mikrotik_128mb_flash_percent": 0.19,
+    "raisin_slab_kernel_arm64_macho_bytes": 8980
+  },
+  "apple_silicon_live_ffi": {
+    "host": "aarch64-apple-darwin (Apple Silicon native cc/ld)",
+    "slab_abi_v1_tsv_vectors_checked": 17,
+    "full_192b_turn_frame_and_scatter_plan": "PASS",
+    "crypto_probe_apple_silicon_hw": "PASS (SHA-256 FIPS 180-4, AES-128-GCM NIST TC2, ChaCha20-Poly1305, CRC32-IEEE 0xCBF43926, NEON eq_mask_u8, LSE atomics + [u64; 4], fsqrt)",
+    "crypto_probe_baseline_armv80_scalar_llsc": "PASS (100% bit-exact parity with HW)"
+  },
+  "x86_64_true_dispatch_cut1": {
+    "zen4_host": "sansha@192.168.50.228 (caps=2047, AVX-512+VAES+VPCLMUL+SHA-NI, 0-SIGILL)",
+    "epyc_host": "sansha@192.168.50.55 (caps=621, AVX2+AES-NI+PCLMUL+SHA-NI, NO AVX-512/VAES, 0-SIGILL)",
+    "epyc_dispatch_vs_scalar": {
+      "sha256_speedup": "18.1x (23871 -> 1316 us)",
+      "chacha_aead_speedup": "4.1x (7972 -> 1955 us)",
+      "aes128_gcm_speedup": "4.5x (70931 -> 15778 us)",
+      "crc32c_speedup": "223.5x (42691 -> 191 us)",
+      "crc32_ieee_speedup": "18.0x (10263 -> 569 us)",
+      "eq_mask_speedup": "17.1x (3099 -> 181 us)"
+    },
+    "zen4_dispatch_vs_scalar": {
+      "sha256_speedup": "8.2x (6986 -> 852 us)",
+      "chacha_aead_speedup": "7.9x (4076 -> 516 us)",
+      "aes128_gcm_speedup": "4.2x (39125 -> 9423 us)",
+      "crc32c_speedup": "517.3x (26901 -> 52 us)",
+      "crc32_ieee_speedup": "19.1x (6325 -> 331 us)",
+      "eq_mask_speedup": "29.4x (1619 -> 55 us)"
+    }
+  },
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "frozen_contract": "formal/Specs/Contracts/V24Arm64Contracts.lean",
+    "new_proof_module": "formal/Proofs/V24Arm64Refinement.lean",
+    "master_theorem": "Proofs.V24Arm64Refinement.v24_all_sound",
+    "v24_public_theorems": 25,
+    "lean_public_theorem_count": 968,
+    "lean_total_theorem_count": 1113,
+    "external_leanchecker_passed": true,
+    "skip_lean_used": false,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 252,
+    "regression_total": 252,
+    "disk_twins_passed": 117,
+    "disk_twins_total": 117,
+    "live_pass_mutants_killed": 170,
+    "live_pass_mutants_total": 170,
+    "mutation_kill": 422,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  }
+}

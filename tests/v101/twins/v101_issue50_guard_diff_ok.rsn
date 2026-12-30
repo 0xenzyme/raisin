@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue50_guard_diff_ok;
+
+fn ok(doc: Slice<u8>, len: u64) -> u8 effect(pure)
+    requires(doc.len >= len)
+{
+    if len < 12u64 { return 0u8; }
+    return doc[7u64];
+}

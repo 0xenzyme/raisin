@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue53_var_ne_ok;
+
+fn ok(doc: Slice<u8>, at: u64) -> u8 effect(pure)
+    requires(at <= doc.len)
+{
+    if at == doc.len { return 0u8; }
+    return doc[at];
+}

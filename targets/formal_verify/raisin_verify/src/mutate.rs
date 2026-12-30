@@ -1774,6 +1774,142 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
             Some("v1.0-sci Arrow IPC RIPC v1 rejects truncated/corrupt frames fail-closed".into())
         } else { None });
 
+    // ========================================================================
+    // Wave-21 v1.0.1 Prover Hardening, TLS ALPN & JSON Mutants (MUT-145..MUT-150)
+    // ========================================================================
+    push(&mut results, "MUT-145", "v101_issue52_fm", "v101_dbm_naive_drop_without_fm_splice_mutant",
+        if crate::regression::run_regression(Some("M221"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0.1 1-pivot FM splice preserves 0->2 and proves 36 four-field structs under 128-node DBM cap".into())
+        } else { None });
+    push(&mut results, "MUT-146", "v101_issue49_sli", "v101_drop_slice_len_intervals_meet_mutant",
+        if crate::regression::run_regression(Some("M222"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0.1 finite-height slice_len_intervals preserves inout struct len across conditional call + E_POSTCONDITION_UNPROVEN".into())
+        } else { None });
+    push(&mut results, "MUT-147", "v101_issue50_53", "v101_drop_guard_diff_prop_and_var_ne_mutant",
+        if crate::regression::run_regression(Some("M223"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+            && crate::regression::run_regression(Some("M225"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+        {
+            Some("v1.0.1 guard-to-diff propagation (#50) and Ne refining <= to < (#53) both enforced".into())
+        } else { None });
+    push(&mut results, "MUT-148", "v101_issue51_shift", "v101_unsound_signed_or_k64_shift_mutant",
+        if crate::regression::run_regression(Some("M224"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0.1 unsigned Shr/Shl proved while k=64 and signed negative shifts remain conservatively rejected".into())
+        } else { None });
+    push(&mut results, "MUT-149", "v101_issue56_perm", "v101_non_fixpoint_requires_order_mutant",
+        if crate::regression::run_regression(Some("M226"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.0.1 bounded fixpoint ingest_contract invariant under all 6 permutations of 3-clause requires".into())
+        } else { None });
+    push(&mut results, "MUT-150", "v101_issue55_54", "v101_tls_alpn_ee_and_json_roundtrip_mutant",
+        if crate::regression::run_regression(Some("M227"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+            && crate::regression::run_regression(Some("M228"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+        {
+            Some("v1.0.1 TLS 1.3 validated ALPN/EE (#55) and full RFC-8259 JSON readers/writers (#54) verified at O0..O3".into())
+        } else { None });
+
+    // ========================================================================
+    // Wave-22 v1.1-mem (#8 [T; N], #25 Complete OS, ExtentPool, ArenaFreeze F02,
+    //                   SlabABI v1 28 Vectors) Mutants (MUT-151..MUT-158)
+    // ========================================================================
+    push(&mut results, "MUT-151", "v110_issue8_arr", "v110_skip_inline_array_bounds_check_mutant",
+        if crate::regression::run_regression(Some("M229"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem #8 inline [T; N] runtime-indexed DBM bounds check enforced".into())
+        } else { None });
+    push(&mut results, "MUT-152", "v110_issue8_tbl", "v110_drop_table_array_stride_bounds_mutant",
+        if crate::regression::run_regression(Some("M230"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem #8 strided Table<T> [T; N] column bounds and O0/O3 RefEval parity verified".into())
+        } else { None });
+    push(&mut results, "MUT-153", "v110_extent_lease", "v110_allow_extent_unmap_inside_with_extent_mutant",
+        if crate::regression::run_regression(Some("M231"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem ExtentPool direct and aliased unmap inside with_extent blocked with E_LEASE_RESET".into())
+        } else { None });
+    push(&mut results, "MUT-154", "v110_freeze_wr", "v110_allow_post_freeze_write_or_lease_freeze_mutant",
+        if crate::regression::run_regression(Some("M232"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem ArenaFreeze blocks post-freeze writes (E_ARENA_WRITE_FROZEN) and lease freezes (E_LEASE_FREEZE)".into())
+        } else { None });
+    push(&mut results, "MUT-155", "v110_f02_sneak", "v110_skip_f02_freeze_sibling_mutslice_alias_mutant",
+        if crate::regression::run_regression(Some("M233"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem F02 sneak(a, s) MutSlice alias rejected with E_ARENA_WRITE_FROZEN while Slice stays legal".into())
+        } else { None });
+    push(&mut results, "MUT-156", "v110_freeze_p04", "v110_allow_frozen_memcopy_oscall_or_stack_promo_mutant",
+        if crate::regression::run_regression(Some("M234"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem ArenaFreeze blocks MemCopy/OsCall writes and P0-TRAP-04 excludes frozen <=2048B arena from stack_buf".into())
+        } else { None });
+    push(&mut results, "MUT-157", "v110_issue25_os", "v110_drop_issue25_gso_gro_uds_scm_wrappers_mutant",
+        if crate::regression::run_regression(Some("M235"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem #25 rt_sigprocmask/signalfd/eventfd/timerfd/UDP GSO+GRO/AF_UNIX SCM_RIGHTS verified at O0..O3".into())
+        } else { None });
+    push(&mut results, "MUT-158", "v110_slab_abi", "v110_corrupt_slab_abi_v1_tsv_conformance_mutant",
+        if crate::regression::run_regression(Some("M236"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.1-mem shared SlabABI v1 stdlib/extent.rsn & slab_kernel.rsn pass 28/28 slab_abi_v1.tsv vectors at O0..O3".into())
+        } else { None });
+
+    // ========================================================================
+    // Wave-23 v1.2-pi (#7 AES-NI/VAES/PCLMUL AES-128-GCM, 16B-Key 0x1301 TLS 1.3,
+    //                  RSA-2048/SPKI-Pin/NST-Skip/tls13_seal_gather, DNS/HTTP1,
+    //                  Freestanding Zygote tools/raisin_pi) Mutants (MUT-159..MUT-164)
+    // ========================================================================
+    push(&mut results, "MUT-159", "v120_issue7_aes", "v120_corrupt_aes128_gcm_kat_or_vaes4_parity_mutant",
+        if crate::regression::run_regression(Some("M237"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.2-pi #7 AES-128-GCM NIST SP 800-38D TC1-4 + 4-block VAES parity enforced at O0..O3".into())
+        } else { None });
+    push(&mut results, "MUT-160", "v120_aes_freeze", "v120_skip_crypto_dst_frozen_arena_check_mutant",
+        if crate::regression::run_regression(Some("M238"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.2-pi prover blocks crypto::aes_enc/vaes_enc4/ghash_mul writes into Arena.freeze() with E_ARENA_WRITE_FROZEN".into())
+        } else { None });
+    push(&mut results, "MUT-161", "v120_tls13_0x1301", "v120_corrupt_16b_key_spki_pin_nst_or_gather_mutant",
+        if crate::regression::run_regression(Some("M239"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.2-pi TLS 1.3 16B-key 0x1301, fail-closed .roslab SPKI pins, NST 0x04 skip & multi-record tls13_seal_gather verified".into())
+        } else { None });
+    push(&mut results, "MUT-162", "v120_rsa2048", "v120_accept_tampered_rsa2048_pkcs1_or_pss_mutant",
+        if crate::regression::run_regression(Some("M240"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.2-pi pure-.rsn RSA-2048 (e=65537) PKCS#1 v1.5 & RSASSA-PSS accept OpenSSL vectors and reject 1-bit tampers".into())
+        } else { None });
+    push(&mut results, "MUT-163", "v120_dns_http1", "v120_allow_dns_ptr_loop_or_break_http1_sse_mutant",
+        if crate::regression::run_regression(Some("M241"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+            && crate::regression::run_regression(Some("M242"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+        {
+            Some("v1.2-pi zero-alloc stdlib::dns (resolv.conf + RFC-1035 + loop guard) and stdlib::http1 (chunked + SSE) verified at O0..O3".into())
+        } else { None });
+    push(&mut results, "MUT-164", "v120_raisin_pi", "v120_break_raisin_pi_zygote_fork_or_attach_mutant",
+        if crate::regression::run_regression(Some("M243"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+            && crate::regression::run_regression(Some("M244"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+        {
+            Some("v1.2-pi freestanding tools/raisin_pi (frozen CatalogROSlab, 20-/btw epoll, post-fork FD/entropy isolation & UDS attach) verified".into())
+        } else { None });
+
+    // ========================================================================
+    // Wave-24 v1.3-arm64 (PLT-027 codegen_common, ARMv8.0-A Baseline No-LSE,
+    //                     64 KiB Multi-Page ELF, AAPCS64 FFI & Lean V24 Proofs) Mutants (MUT-165..MUT-170)
+    // ========================================================================
+    push(&mut results, "MUT-165", "v130_arm64_baseline", "v130_leak_lse_on_armv80_baseline_or_wrong_elf_machine_mutant",
+        if crate::regression::run_regression(Some("M245"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.3-arm64 ARMv8.0-A baseline forbids LSE/crypto and enforces EM_AARCH64=183 + p_align=65536".into())
+        } else { None });
+    push(&mut results, "MUT-166", "v130_arm64_freeze_excl", "v130_promote_frozen_arena_onto_stack_mutant",
+        if crate::regression::run_regression(Some("M246"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.3-arm64 compute_frozen_arena_exclusions blocks stack promotion on direct and aliased Arena.freeze()".into())
+        } else { None });
+    push(&mut results, "MUT-167", "v130_arm64_c_header", "v130_corrupt_aapcs64_slab_kernel_header_exports_mutant",
+        if crate::regression::run_regression(Some("M247"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.3-arm64 canonical emit_c_header preserves all 4 <=6-GPR SlabABI v1 exports".into())
+        } else { None });
+    push(&mut results, "MUT-168", "v130_arm64_refeval_parity", "v130_break_codegen_common_or_slab_kernel_o0_o3_parity_mutant",
+        if crate::regression::run_regression(Some("M248"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+            && crate::regression::run_regression(Some("M249"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+        {
+            Some("v1.3-arm64 codegen_common & slab_kernel RefEval O0/O3 parity enforced".into())
+        } else { None });
+    push(&mut results, "MUT-169", "v130_arm64_pure_ffi", "v130_allow_io_effect_in_macho_crypto_probe_or_bad_64k_align_mutant",
+        if crate::regression::run_regression(Some("M250"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+            && crate::regression::run_regression(Some("M251"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false)
+        {
+            Some("v1.3-arm64 Mach-O crypto probe exports verified pure + 64 KiB page divisibility across 4K/16K/64K".into())
+        } else { None });
+    push(&mut results, "MUT-170", "v130_arm64_lean_v24", "v130_weaken_v24_arm64_refinement_lean_proof_mutant",
+        if crate::regression::run_regression(Some("M252"), None).map(|r| r.results.iter().all(|x| x.killed)).unwrap_or(false) {
+            Some("v1.3-arm64 Proofs.V24Arm64Refinement.v24_all_sound proves frozen W24Arm64ContractProp with 0 sorry / 0 axiom".into())
+        } else { None });
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1826,6 +1962,12 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         .map_err(|e| format!("read {}: {}", manifest_path.display(), e))?;
     let manifest_val = parse_json(&raw)?;
     let cov = run_coverage_check(&formal_dir, &manifest_val, !skip_lean, false)?;
+    if !skip_lean {
+        let conf = crate::conformance::run_conformance(&formal_dir)?;
+        if !conf.mismatches.is_empty() {
+            return Err(format!("live ConformanceRunner.lean mismatches: {:?}", conf.mismatches));
+        }
+    }
 
     let reg = run_regression(None, Some(&tests_dir))?;
     let reg_passed = reg.results.iter().filter(|r| r.killed).count();
@@ -1835,8 +1977,10 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
 
     let mut_rep = run_pass_mutation_suite(repo_root)?;
 
-    // Scan formal/Specs/*.lean (excluding generated CoverageOracle.lean) for theorem counts & markers.
+    // Scan BOTH formal/Specs/*.lean AND formal/Proofs/*.lean (excluding generated CoverageOracle.lean)
+    // for theorem counts & markers!
     let specs_dir = formal_dir.join("Specs");
+    let proofs_dir = formal_dir.join("Proofs");
     let mut lean_files: Vec<PathBuf> = fs::read_dir(&specs_dir)
         .map_err(|e| format!("read_dir {}: {}", specs_dir.display(), e))?
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -1845,6 +1989,16 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
                 && p.file_stem().and_then(|s| s.to_str()) != Some("CoverageOracle")
         })
         .collect();
+    if proofs_dir.is_dir() {
+        for p in fs::read_dir(&proofs_dir)
+            .map_err(|e| format!("read_dir {}: {}", proofs_dir.display(), e))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+        {
+            if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                lean_files.push(p);
+            }
+        }
+    }
     lean_files.sort();
     let mut lean_text = String::new();
     let mut pub_thm_total = 0usize;

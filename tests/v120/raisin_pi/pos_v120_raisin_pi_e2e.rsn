@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v120::raisin_pi::pos_v120_raisin_pi_e2e;
+import stdlib::os;
+import stdlib::extent;
+import stdlib::crypto_aes;
+import stdlib::crypto_sha256;
+import stdlib::crypto_tls13;
+
+@test
+@verify(checked)
+fn test_v120_raisin_pi_frozen_catalog_extent_and_epoll_btw() -> u64 effect(io) {
+    // 1. Frozen CatalogROSlab v1 via Arena.freeze() + fail-closed SPKI pin verification
+    arena cat_arena(65536u64) {
+        let mut cat: MutSlice<u8> = cat_arena.alloc_slice::<u8>(16384u64);
+        let mut pin0: MutSlice<u8> = cat_arena.alloc_slice::<u8>(32u64);
+        for i in 0..16384u64 { cat[i] = 0u8; }
+        for i in 0..32u64 { pin0[i] = (0x33u64 +% i) as u8; }
+
+        let payload_len: u64 = 16384u64 -% 64u64;
+        mem::store_u64_le(cat, 0u64, extent::ROSLAB_MAGIC_U64);
+        mem::store_u32_le(cat, 8u64, extent::SLAB_ABI_VERSION);
+        mem::store_u32_le(cat, 24u64, 64u32);
+        mem::store_u32_le(cat, 28u64, 0u32);
+        mem::store_u32_le(cat, 32u64, 64u32);
+        mem::store_u32_le(cat, 36u64, 0u32);
+        mem::store_u32_le(cat, 40u64, 64u32);
+        mem::store_u32_le(cat, 44u64, 96u32);
+        mem::store_u32_le(cat, 48u64, 1u32);
+        mem::store_u32_le(cat, 52u64, payload_len as u32);
+        let h0: Slice<u8> = "api.anthropic.com";
+        let _ch: i64 = mem::copy(cat, 64u64, h0, 0u64, h0.len);
+        let _cp: i64 = mem::copy(cat, 128u64, pin0, 0u64, 32u64);
+        mem::store_u32_le(cat, 56u64, extent::slab_crc32c(0u32, cat, 64u64, payload_len));
+        mem::store_u32_le(cat, 60u64, extent::slab_crc32c(0u32, cat, 0u64, 60u64));
+
+        cat_arena.freeze();
+        let cat_ro: Slice<u8> = cat[0..16384u64];
+        if extent::catalog_roslab_verify(cat_ro) != extent::SLAB_OK { return 1u64; }
+        if !crypto_tls13::tls13_verify_spki_pin(cat_ro, "api.anthropic.com", pin0) { return 2u64; }
+        if crypto_tls13::tls13_verify_spki_pin(cat_ro, "bad.host", pin0) { return 3u64; }
+
+        // 2. Single-process epoll /btw fiber loop + post-fork entropy/FD isolation check
+        let epfd: i64 = os::os_epoll_create();
+        let sigfd: i64 = os::os_signalfd(-1i64, os::SIGPIPE_MASK, os::SFD_NONBLOCK | os::SFD_CLOEXEC);
+        let efd: i64 = os::os_eventfd(0u32, os::EFD_NONBLOCK | os::EFD_CLOEXEC);
+        if epfd < 0i64 || sigfd < 0i64 || efd < 0i64 { return 4u64; }
+
+        arena ws(8192u64) {
+            let mut ev8: MutSlice<u8> = ws.alloc_slice::<u8>(8u64);
+            let mut ev_out: MutSlice<u32> = ws.alloc_slice::<u32>(4u64);
+            let mut data_out: MutSlice<u64> = ws.alloc_slice::<u64>(4u64);
+            let _a: i64 = os::os_epoll_ctl(epfd, os::EPOLL_CTL_ADD, efd, os::EPOLLIN, 7u64);
+            mem::store_u64_le(ev8, 0u64, 1u64);
+            if os::os_fd_write(efd, ev8, 0u64, 8u64) != 8i64 { return 5u64; }
+            if os::os_epoll_wait(epfd, ev_out, data_out, 4u64, 10i64) != 1i64 || data_out[0u64] != 7u64 {
+                return 6u64;
+            }
+            let mut pseed: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+            let mut cseed: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+            if os::os_getrandom(pseed, 32u64) != 32i64 { return 7u64; }
+            let pid: i64 = os::os_fork();
+            if pid == 0i64 {
+                // Child immediately tears down parent FDs, creates fresh epoll, and re-seeds via getrandom!
+                let _c0: i64 = os::os_fd_close(epfd);
+                let _c1: i64 = os::os_fd_close(sigfd);
+                let _c2: i64 = os::os_fd_close(efd);
+                let child_ep: i64 = os::os_epoll_create();
+                if child_ep < 0i64 { return 8u64; }
+                if os::os_getrandom(cseed, 32u64) != 32i64 { return 9u64; }
+                if crypto_sha256::ct_eq(pseed, 0u64, cseed, 0u64, 32u64) { return 10u64; }
+                let _ce: i64 = os::os_fd_close(child_ep);
+                return 0u64;
+            }
+            if pid > 0i64 {
+                if os::os_waitpid(pid) != 0i64 { return 11u64; }
+            }
+        }
+        let _c1: i64 = os::os_fd_close(efd);
+        let _c2: i64 = os::os_fd_close(sigfd);
+        let _c3: i64 = os::os_fd_close(epfd);
+    }
+    return 0u64;
+}

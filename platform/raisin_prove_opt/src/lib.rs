@@ -11,7 +11,10 @@ pub use opt::{
     prune_unreachable_funcs_mode, run_const_fold, run_copy_coalesce, run_copy_prop, run_dce,
     run_strength_reduce, OptLevel, OptStats, PassConfig,
 };
-pub use prover::{decide_dbm_edges, prove_module, DbmVerdict, Interval, ProofEnv, ProofSummary};
+pub use prover::{
+    compute_frozen_arena_exclusions, decide_dbm_edges, prove_module, DbmVerdict, Interval,
+    ProofEnv, ProofSummary,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1166,5 +1169,249 @@ fn run() -> u64 effect(pure) {
         }
         s46.push_str("    }\n    return 0u64;\n}\n");
         check_ok("i46_80_calls", &s46);
+    }
+
+    #[test]
+    fn wave22_arrays_extent_pool_freeze_f02_and_opt_tests() {
+        let check_ok = |tag: &str, src: &str| {
+            let mut mir = compile_to_mir(src).unwrap_or_else(|e| panic!("{} compile err: {:?}", tag, e));
+            prove_module(&mut mir).unwrap_or_else(|e| panic!("{} prove err: {:?}", tag, e));
+            let mut post = mir.clone();
+            optimize_module(&mut post, OptLevel::O3);
+            (mir, post)
+        };
+        let check_err = |tag: &str, src: &str, expected: &str| {
+            let mut mir = compile_to_mir(src).unwrap_or_else(|e| panic!("{} compile err: {:?}", tag, e));
+            let errs = prove_module(&mut mir).unwrap_err();
+            assert!(
+                errs.iter().any(|d| d.code == expected),
+                "{}: expected {}, got {:?}", tag, expected, errs
+            );
+        };
+
+        // 1. #8 Inline Arrays [T; N] in local, struct, and Table<T> with runtime loop indexing + RefEval parity pre/post O3!
+        let (arr_pre, arr_post) = check_ok("w22_arrays", r#"
+module w22_arr;
+struct Entry {
+    tag: u64,
+    lanes: [u32; 8],
+}
+fn sum_arrays(n: u64) -> u64 effect(pure) requires(n <= 4u64) {
+    let mut local_a: [u32; 8] = [0u32; 8];
+    for i in 0..8u64 {
+        local_a[i] = (i as u32) *% 3u32 +% 1u32;
+    }
+    let mut s: Entry = Entry { tag: 10u64, lanes: local_a };
+    s.lanes[3u64] = 99u32;
+    let mut total: u64 = s.tag;
+    for i in 0..8u64 {
+        total = total +% (s.lanes[i] as u64);
+    }
+    arena mem(8192u64) {
+        let mut tbl: Table<Entry> = mem.alloc_table::<Entry>(4u64);
+        for r in 0..n {
+            tbl[r].tag = r +% 1u64;
+            for k in 0..8u64 {
+                tbl[r].lanes[k] = ((r *% 10u64 +% k) as u32);
+            }
+        }
+        for r in 0..n {
+            total = total +% tbl[r].tag;
+            for k in 0..8u64 {
+                total = total +% (tbl[r].lanes[k] as u64);
+            }
+        }
+    }
+    return total;
+}
+"#);
+        let mut h1 = EvalHeap::default();
+        let mut h2 = EvalHeap::default();
+        let v1 = eval_fn(&arr_pre, "sum_arrays", &[Val::Int(4)], &mut h1).unwrap();
+        let v2 = eval_fn(&arr_post, "sum_arrays", &[Val::Int(4)], &mut h2).unwrap();
+        assert_eq!(v1, v2);
+        // local_a = [1,4,7,99,13,16,19,22] sum=181 + tag 10 = 191;
+        // tbl tags: 1+2+3+4=10; tbl lanes: sum_{r=0..4} sum_{k=0..8} (10r+k) = 4*28 + 8*(0+10+20+30) = 112 + 480 = 592; total = 793
+        assert_eq!(v1, Val::Int(793));
+
+        // 2. #8 Array out-of-bounds rejected by DBM prover in @verify(strict)!
+        check_err("w22_arr_oob", r#"
+module w22_arr_oob;
+fn bad(idx: u64) -> u32 effect(pure) requires(idx <= 8u64) {
+    let a: [u32; 8] = [0u32; 8];
+    return a[idx];
+}
+"#, "E_BOUNDS_UNPROVEN");
+
+        // 3. ExtentPool + with_extent positive + direct & transitive aliased unmap E_LEASE_RESET!
+        let (ext_pre, _) = check_ok("w22_extent_ok", r#"
+module w22_ext_ok;
+fn run() -> u64 effect(io) {
+    let fd: i64 = os::memfd_create("slab", 3u32);
+    if fd < 0i64 { return 1u64; }
+    let mut out: u64 = 0u64;
+    arena a(4096u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        buf[0] = 42u8;
+        buf[63] = 7u8;
+        let _w: i64 = os::fd_write(fd, buf, 0u64, 64u64);
+        let _s: i64 = os::fd_add_seals(fd, 10u32);
+    }
+    extent_pool pool(8u64) {
+        let rc: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        if rc != 0i64 { return 2u64; }
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            if view.len >= 64u64 {
+                out = (view[0] as u64) +% (view[63] as u64);
+            }
+        }
+        let _u: i64 = pool.unmap(0u64);
+    }
+    return out;
+}
+"#);
+        let mut he = EvalHeap::default();
+        assert_eq!(eval_fn(&ext_pre, "run", &[], &mut he).unwrap(), Val::Int(49));
+
+        check_err("w22_extent_direct_unmap", r#"
+module w22_ext_bad1;
+fn bad(fd: i64) -> u64 effect(io) {
+    extent_pool pool(8u64) {
+        let _r: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            let _u: i64 = pool.unmap(0u64);
+            if view.len >= 1u64 { return view[0] as u64; }
+        }
+    }
+    return 0u64;
+}
+"#, "E_LEASE_RESET");
+
+        check_err("w22_extent_aliased_unmap", r#"
+module w22_ext_bad2;
+fn kill_slot(p: inout ExtentPool) -> void effect(io) {
+    let _u: i64 = p.unmap(0u64);
+}
+fn bad(fd: i64) -> u64 effect(io) {
+    extent_pool pool(8u64) {
+        let _r: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            kill_slot(pool);
+            if view.len >= 1u64 { return view[0] as u64; }
+        }
+    }
+    return 0u64;
+}
+"#, "E_LEASE_RESET");
+
+        // 4. ArenaFreeze: post-freeze read OK + direct write / F02 sneak(a,s) / MemCopy / OsCall / alloc / reset / lease freeze REJECTED!
+        let (frz_pre, _) = check_ok("w22_freeze_ok", r#"
+module w22_frz_ok;
+fn freeze_it(a: inout Arena) -> void effect(pure) {
+    a.freeze();
+}
+fn read_ro(s: Slice<u8>) -> u8 effect(pure) requires(s.len >= 1u64) {
+    return s[0];
+}
+fn run() -> u64 effect(pure) {
+    let mut ans: u64 = 0u64;
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        s[0] = 77u8;
+        freeze_it(a);
+        let ro: Slice<u8> = s[0..64];
+        ans = read_ro(ro) as u64;
+    }
+    return ans;
+}
+"#);
+        let mut hf = EvalHeap::default();
+        assert_eq!(eval_fn(&frz_pre, "run", &[], &mut hf).unwrap(), Val::Int(77));
+        // P0-TRAP-04: compute_frozen_arena_exclusions MUST flag `a` in `run` (interprocedurally via `freeze_it`)!
+        let excl = compute_frozen_arena_exclusions(&frz_pre);
+        let run_idx = frz_pre.funcs.iter().position(|f| f.name == "run").unwrap();
+        assert!(!excl[run_idx].is_empty(), "P0-TRAP-04: arena reaching ArenaFreeze via fn_freezes MUST be excluded from stack_buf!");
+
+        // P0-TRAP-05 (`F02` closure): `sneak(a, s)` freezes `a` then writes sibling `s` -> REJECTED with E_ARENA_WRITE_FROZEN!
+        check_err("w22_f02_sneak", r#"
+module w22_f02;
+fn sneak(a: inout Arena, s: inout MutSlice<u8>) -> void effect(pure) requires(s.len >= 1u64) {
+    a.freeze();
+    s[0] = 9u8;
+}
+fn caller() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        sneak(a, s);
+    }
+}
+"#, "E_ARENA_WRITE_FROZEN");
+
+        // Direct post-freeze write, MemCopy, OsCall, alloc, reset -> E_ARENA_WRITE_FROZEN; freeze inside lease -> E_LEASE_FREEZE!
+        check_err("w22_freeze_write", r#"
+module w22_fw;
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        s[0] = 1u8;
+    }
+}
+"#, "E_ARENA_WRITE_FROZEN");
+
+        check_err("w22_freeze_memcopy", r#"
+module w22_fmc;
+fn bad(src: Slice<u8>) -> void effect(pure) requires(src.len >= 8u64) {
+    arena a(4096u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        let _n: i64 = mem::copy(dst, 0u64, src, 0u64, 8u64);
+    }
+}
+"#, "E_ARENA_WRITE_FROZEN");
+
+        check_err("w22_freeze_oscall", r#"
+module w22_fos;
+fn bad() -> void effect(io) {
+    arena a(4096u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        let _n: i64 = os::getrandom(dst, 8u64);
+    }
+}
+"#, "E_ARENA_WRITE_FROZEN");
+
+        check_err("w22_freeze_alloc", r#"
+module w22_falloc;
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        a.freeze();
+        let _s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+    }
+}
+"#, "E_ARENA_WRITE_FROZEN");
+
+        check_err("w22_freeze_reset", r#"
+module w22_freset;
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        a.freeze();
+        a.reset();
+    }
+}
+"#, "E_ARENA_WRITE_FROZEN");
+
+        check_err("w22_lease_freeze", r#"
+module w22_lfrz;
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        lease(a) {
+            a.freeze();
+            s[0] = 1u8;
+        }
+    }
+}
+"#, "E_LEASE_FREEZE");
     }
 }

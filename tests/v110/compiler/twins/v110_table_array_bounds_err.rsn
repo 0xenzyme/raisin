@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v110::compiler::twins::v110_table_array_bounds_err;
+
+struct Row { lanes: [u32; 8] }
+
+fn get_bad(t: Table<Row>, r: u64, k: u64) -> u32 effect(pure)
+    requires(r < t.len) requires(k <= 8u64)
+{
+    return t[r].lanes[k];
+}

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_WRITE_FROZEN")
+module tests::v120::net::twins::v120_ghash_freeze_err;
+
+fn bad(h: Slice<u8>) -> i64 effect(pure) requires(h.len >= 16u64) {
+    let mut rc: i64 = 0i64;
+    arena a(4096u64) {
+        let mut acc: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        rc = crypto::ghash_mul(acc, 0u64, h, 0u64);
+    }
+    return rc;
+}

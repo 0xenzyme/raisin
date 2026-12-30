@@ -206,6 +206,8 @@ pub enum ExprKind {
     ByteStrLit(Vec<u8>),
     /// v0.12 (#39): Constant typed numeric/bool slice literal `[e0, e1, ...]` lowered into 64B-aligned `.rodata`.
     ArrayLit(Vec<ExprId>),
+    /// Wave-22 (#8): Repeat-initialized inline fixed-size array literal `[val; N]`.
+    ArrayRepeat { value: ExprId, count: ExprId },
     Ident(String),
     GenericIdent { name: String, type_args: Vec<TypeExpr> },
     Unary { op: UnaryOp, expr: ExprId },
@@ -245,6 +247,10 @@ pub enum StmtKind {
     Match { scrutinee: ExprId, arms: Vec<MatchArm> },
     Lease { targets: Vec<String>, body: Vec<StmtId> },
     ArenaScope { name: String, cap_bytes: ExprId, body: Vec<StmtId> },
+    /// Wave-22: Lexical read-only mmap extent pool (`extent_pool ep(slots) { ... }`).
+    ExtentPoolScope { name: String, max_slots: ExprId, body: Vec<StmtId> },
+    /// Wave-22: Scoped leased read-only slice over a mapped extent (`with_extent(ep, slot, off, len) as s { ... }`).
+    WithExtent { pool: String, slot: ExprId, off: ExprId, len: ExprId, bind: String, body: Vec<StmtId> },
     Return { value: Option<ExprId> },
     ExprStmt { expr: ExprId },
 }

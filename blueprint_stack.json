@@ -59,7 +59,24 @@
     "L50",
     "L51",
     "L52",
-    "L53"
+    "L53",
+    "L54",
+    "L55",
+    "L56",
+    "L57",
+    "L58",
+    "L59",
+    "L60",
+    "L61",
+    "L62",
+    "L63",
+    "L64",
+    "L65",
+    "L66",
+    "L67",
+    "L68",
+    "L69",
+    "L70"
   ],
   "blueprints": [
     {
@@ -82,6 +99,13 @@
       "path": "docs/02_Leaf_X86_Backend_Blueprint.md",
       "gantt": "docs/02_Leaf_X86_Backend_Gantt.md",
       "stable_id_pattern": "^X86-\\d{3}$"
+    },
+    {
+      "blueprint_id": "arm",
+      "role": "leaf",
+      "path": "docs/04_Leaf_Arm64_Backend_Blueprint.md",
+      "gantt": "docs/04_Leaf_Arm64_Backend_Gantt.md",
+      "stable_id_pattern": "^ARM-\\d{3}$"
     },
     {
       "blueprint_id": "ver",
@@ -118,12 +142,22 @@
     "raisin_v016_fft_sparse_random_engine",
     "raisin_v017_scipy_special_and_stats",
     "raisin_v018_scipy_domains_opt_int_interp_sig_spatial",
-    "raisin_v100_sci_dataframe_v2_simd_io_complete"
+    "raisin_v100_sci_dataframe_v2_simd_io_complete",
+    "raisin_v101_prover_tls_json_closure",
+    "raisin_v110_compiler_array_extent_freeze",
+    "raisin_v110_stdlib_os_extent_slab_kernel",
+    "raisin_v120_aes_vaes_tls13_http1_dns",
+    "raisin_v120_zygote_raisin_pi",
+    "raisin_v130_codegen_common_rule_of_two",
+    "raisin_v130_arm64_mikrotik_linux_elf64",
+    "raisin_v130_arm64_neon_crypto_dispatch",
+    "raisin_v130_arm64_macos_macho_ffi"
   ],
   "boundaries": {
     "platform_root": "platform",
     "leaf_roots": {
       "x86": "targets/x86_backend",
+      "arm": "targets/arm64_backend",
       "ver": "targets/formal_verify"
     },
     "code_extensions": [

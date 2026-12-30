@@ -74,7 +74,7 @@ pub fn pclmul_shift_const(n_bytes: usize) -> u32 {
 /// - `features.crc32 && !features.pclmul`: pure `crc32q` qword loop (no `pclmulqdq`).
 /// - `!features.crc32` (pure `--cpu scalar`): pure baseline x86-64 software Castagnoli loop (zero `crc32q`!).
 pub fn emit_crc32c_u64_fast_loop(asm: &mut X86Asm, features: CpuFeatures) {
-    if !features.crc32 {
+    let emit_scalar_qwords = |asm: &mut X86Asm| {
         // Pure baseline x86-64 software Castagnoli (0x82F63B78) over `rsi` qwords (= `rsi * 8` bytes).
         // Advances `rdi += rsi * 8` and returns updated 32-bit CRC in `eax`.
         let q_lp = asm.new_label();
@@ -101,16 +101,8 @@ pub fn emit_crc32c_u64_fast_loop(asm: &mut X86Asm, features: CpuFeatures) {
         asm.dec_r64(Reg::Rsi);
         asm.jmp(q_lp);
         asm.bind_label(q_done);
-        return;
-    }
-    if features.avx512 && features.vpclmul {
-        emit_avx512_vpclmul_256b_fast_path(asm);
-        emit_3way_k64_and_tails(asm);
-    } else if features.pclmul {
-        emit_4way_k1024_crc_fast_path(asm);
-        emit_3way_k64_and_tails(asm);
-    } else {
-        // Hardware SSE4.2 `crc32q` without PCLMULQDQ
+    };
+    let emit_crc32q_only = |asm: &mut X86Asm| {
         let lp = asm.new_label();
         let done = asm.new_label();
         asm.bind_label(lp);
@@ -121,6 +113,69 @@ pub fn emit_crc32c_u64_fast_loop(asm: &mut X86Asm, features: CpuFeatures) {
         asm.dec_r64(Reg::Rsi);
         asm.jmp(lp);
         asm.bind_label(done);
+    };
+
+    if features.dispatch {
+        // Runtime 4-tier dispatch: VPCLMUL+AVX-512+CRC32 -> 4-way K=1024 PCLMUL+CRC32 -> CRC32 -> Scalar!
+        // Preserves seed CRC across capability probe in `r11d`, and executes `vzeroupper` ONLY inside VPCLMUL arm!
+        let lbl_try_pclmul = asm.new_label();
+        let lbl_try_crc32 = asm.new_label();
+        let lbl_sw = asm.new_label();
+        let lbl_done = asm.new_label();
+        asm.mov_rr32(Reg::R11, Reg::Rax);
+        asm.emit_load_dispatch_caps_rax_preserve();
+
+        // Tier 1: VPCLMUL (bit 4 = 16) + CRC32 (bit 5 = 32) == 48 (VPCLMUL probe already requires AVX-512 + PCLMUL)
+        asm.mov_rr32(Reg::R10, Reg::Rax);
+        asm.alu_ri_w(4, Reg::R10, 48, false);
+        asm.cmp_ri32_w(Reg::R10, 48, false);
+        asm.jcc(Cond::Ne, lbl_try_pclmul);
+        asm.mov_rr32(Reg::Rax, Reg::R11);
+        emit_avx512_vpclmul_256b_fast_path(asm);
+        asm.vzeroupper();
+        emit_3way_k64_and_tails(asm);
+        asm.jmp(lbl_done);
+
+        // Tier 2: PCLMUL (bit 3 = 8) + CRC32 (bit 5 = 32) == 40 (e.g. EPYC Zen 2/3, Skylake-SP, Broadwell)
+        asm.bind_label(lbl_try_pclmul);
+        asm.mov_rr32(Reg::R10, Reg::Rax);
+        asm.alu_ri_w(4, Reg::R10, 40, false);
+        asm.cmp_ri32_w(Reg::R10, 40, false);
+        asm.jcc(Cond::Ne, lbl_try_crc32);
+        asm.mov_rr32(Reg::Rax, Reg::R11);
+        emit_4way_k1024_crc_fast_path(asm);
+        emit_3way_k64_and_tails(asm);
+        asm.jmp(lbl_done);
+
+        // Tier 3: Hardware SSE4.2 CRC32 only (bit 5 = 32)
+        asm.bind_label(lbl_try_crc32);
+        asm.test_al_imm8(32);
+        asm.jcc(Cond::E, lbl_sw);
+        asm.mov_rr32(Reg::Rax, Reg::R11);
+        emit_crc32q_only(asm);
+        asm.jmp(lbl_done);
+
+        // Tier 4: Pure baseline x86-64 scalar Castagnoli fallback (0 SSE4.2/AVX/PCLMUL!)
+        asm.bind_label(lbl_sw);
+        asm.mov_rr32(Reg::Rax, Reg::R11);
+        emit_scalar_qwords(asm);
+
+        asm.bind_label(lbl_done);
+        return;
+    }
+
+    if !features.crc32 {
+        emit_scalar_qwords(asm);
+        return;
+    }
+    if features.avx512 && features.vpclmul {
+        emit_avx512_vpclmul_256b_fast_path(asm);
+        emit_3way_k64_and_tails(asm);
+    } else if features.pclmul {
+        emit_4way_k1024_crc_fast_path(asm);
+        emit_3way_k64_and_tails(asm);
+    } else {
+        emit_crc32q_only(asm);
     }
 }
 
@@ -479,7 +534,7 @@ pub fn emit_crc32_ieee_fast(asm: &mut X86Asm, features: CpuFeatures) {
     let lut_loop = asm.new_label();
     let done = asm.new_label();
 
-    if features.pclmul {
+    if features.pclmul || features.dispatch {
         // Intel Whitepaper Reflected IEEE 802.3 (`0xEDB88320`) Constants:
         //   16B fold: rk3 = x^160 mod P (reflected 33b) = 0x1_7519_97d0, rk4 = x^96 mod P = 0x0_ccaa_009e
         //   128->64->32 Barrett: rk5 = x^64 mod P = 0x1_63cd_6124,
@@ -493,6 +548,13 @@ pub fn emit_crc32_ieee_fast(asm: &mut X86Asm, features: CpuFeatures) {
 
         asm.cmp_ri32(Reg::Rsi, 16);
         asm.jcc(Cond::B, lut_loop);
+        if features.dispatch {
+            asm.mov_rr32(Reg::R10, Reg::Rax);
+            asm.emit_load_dispatch_caps_rax_preserve();
+            asm.test_al_imm8(8); // bit 3 = PCLMULQDQ (also requires SSE4.1 on all x86-64 CPUs)
+            asm.mov_rr32(Reg::Rax, Reg::R10); // mov does not modify ZF!
+            asm.jcc(Cond::E, lut_loop);
+        }
 
         // R3-3: Zero-stack, zero-STLF pure-SSE4.1 register constant loads (no AVX/SSE mix, 0 stack traffic!)
         // Load first 16 bytes into xmm0 via exact 8B loads (zero STLF after 8B resp packing!) and XOR 32-bit seed `eax`

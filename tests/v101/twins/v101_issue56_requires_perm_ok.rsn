@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue56_requires_perm_ok;
+
+fn ok(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure)
+    requires(end <= len)
+    requires(at <= end)
+    requires(doc.len >= len)
+{
+    let mut s: u64 = 0u64;
+    let n: u64 = end - at;
+    for i in 0..n {
+        let idx: u64 = at + i;
+        if idx < end { s = s +% (doc[idx] as u64); }
+    }
+    return s;
+}

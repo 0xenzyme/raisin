@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_LEASE_RESET")
+module tests::v110::compiler::twins::v110_extent_aliased_unmap_err;
+
+fn kill_slot(p: inout ExtentPool) -> void effect(io) {
+    let _u: i64 = p.unmap(0u64);
+}
+
+fn bad(fd: i64) -> u64 effect(io) {
+    extent_pool pool(8u64) {
+        let _r: i64 = pool.map_ro_sealed(0u64, fd, 64u64);
+        with_extent(pool, 0u64, 0u64, 64u64) as view {
+            kill_slot(pool);
+            if view.len >= 1u64 { return view[0] as u64; }
+        }
+    }
+    return 0u64;
+}

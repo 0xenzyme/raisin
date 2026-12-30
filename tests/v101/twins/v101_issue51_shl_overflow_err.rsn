@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v101::twins::v101_issue51_shl_overflow_err;
+
+fn bad_shl(lut: Slice<u8>, v: u64) -> u8 effect(pure)
+    requires(lut.len >= 64u64)
+    requires(v < 32u64)
+{
+    return lut[v << 2u64];
+}

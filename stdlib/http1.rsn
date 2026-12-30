@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::http1;
+
+// Pure `.rsn` Zero-Alloc HTTP/1.1 Request Framing, Response Status/Header, Chunked Transfer & SSE Parser (Wave-23 `PLT-025`)
+
+const HTTP1_FLAG_CHUNKED: u64 = 1u64;
+const HTTP1_FLAG_SSE: u64 = 2u64;
+const HTTP1_FLAG_CLOSE: u64 = 4u64;
+
+const HTTP1_ERR_INCOMPLETE: i64 = -1i64;
+const HTTP1_ERR_MALFORMED: i64 = -2i64;
+const HTTP1_ERR_BUF_SMALL: i64 = -3i64;
+
+theorem http1_flag_bits : (1 + 2 + 4) == 7 := by refl;
+
+@verify(checked)
+fn ascii_lower(b: u8) -> u8 effect(pure) {
+    if b >= b'A' && b <= b'Z' { return b +% 32u8; }
+    return b;
+}
+
+@verify(checked)
+fn slice_eq_ci(buf: Slice<u8>, off: u64, len: u64, lit: Slice<u8>) -> bool effect(pure) {
+    if len != lit.len || off > buf.len || buf.len -% off < len { return false; }
+    for i in 0..len {
+        if ascii_lower(buf[off +% i]) != ascii_lower(lit[i]) { return false; }
+    }
+    return true;
+}
+
+@verify(checked)
+fn slice_contains_ci(buf: Slice<u8>, off: u64, len: u64, needle: Slice<u8>) -> bool effect(pure) {
+    if needle.len == 0u64 { return true; }
+    if len < needle.len || off > buf.len || buf.len -% off < len { return false; }
+    let limit: u64 = len -% needle.len +% 1u64;
+    for i in 0..limit {
+        if slice_eq_ci(buf, off +% i, needle.len, needle) { return true; }
+    }
+    return false;
+}
+
+@verify(checked)
+fn put_dec_u64(out: MutSlice<u8>, off: u64, mut v: u64) -> u64 effect(pure) {
+    if off >= out.len { return 0u64; }
+    let mut tmp: [u8; 24] = [0u8; 24];
+    let mut n: u64 = 0u64;
+    if v == 0u64 {
+        tmp[0u64] = b'0';
+        n = 1u64;
+    } else {
+        while v > 0u64 && n < 24u64 {
+            tmp[n] = (b'0' as u64 +% (v % 10u64)) as u8;
+            v = v / 10u64;
+            n = n +% 1u64;
+        }
+    }
+    if out.len -% off < n { return 0u64; }
+    for i in 0..n {
+        out[off +% i] = tmp[(n -% 1u64) -% i];
+    }
+    return n;
+}
+
+/// Format an HTTP/1.1 POST/GET request header block with exact `Content-Length` (for `tls13_seal_gather` streaming!).
+/// Returns header bytes written into `out[0..]`, or `HTTP1_ERR_BUF_SMALL`.
+@verify(checked)
+fn http1_format_request_headers(
+    method: Slice<u8>,
+    path: Slice<u8>,
+    host: Slice<u8>,
+    content_type: Slice<u8>,
+    body_len: u64,
+    out: MutSlice<u8>,
+) -> i64 effect(pure) {
+    let need: u64 = method.len +% path.len +% host.len +% content_type.len +% 128u64;
+    if out.len < need { return HTTP1_ERR_BUF_SMALL; }
+    let mut p: u64 = 0u64;
+    let _c0: i64 = mem::copy(out, p, method, 0u64, method.len); p = p +% method.len;
+    out[p] = b' '; p = p +% 1u64;
+    let _c1: i64 = mem::copy(out, p, path, 0u64, path.len); p = p +% path.len;
+    let s_ver: Slice<u8> = " HTTP/1.1\r\nHost: ";
+    let _c2: i64 = mem::copy(out, p, s_ver, 0u64, s_ver.len); p = p +% s_ver.len;
+    let _c3: i64 = mem::copy(out, p, host, 0u64, host.len); p = p +% host.len;
+    let s_ct: Slice<u8> = "\r\nContent-Type: ";
+    let _c4: i64 = mem::copy(out, p, s_ct, 0u64, s_ct.len); p = p +% s_ct.len;
+    let _c5: i64 = mem::copy(out, p, content_type, 0u64, content_type.len); p = p +% content_type.len;
+    let s_cl: Slice<u8> = "\r\nContent-Length: ";
+    let _c6: i64 = mem::copy(out, p, s_cl, 0u64, s_cl.len); p = p +% s_cl.len;
+    let dl: u64 = put_dec_u64(out, p, body_len);
+    if dl == 0u64 { return HTTP1_ERR_BUF_SMALL; }
+    p = p +% dl;
+    let s_end: Slice<u8> = "\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n";
+    let _c7: i64 = mem::copy(out, p, s_end, 0u64, s_end.len); p = p +% s_end.len;
+    return p as i64;
+}
+
+/// Zero-alloc HTTP/1.1 response head parser.
+/// Writes `out_meta[0]=status_code`, `out_meta[1]=body_offset`, `out_meta[2]=content_length (or u64::MAX if absent)`,
+/// `out_meta[3]=flags (CHUNKED|SSE|CLOSE)`. Returns `body_offset` (`> 0`), `HTTP1_ERR_INCOMPLETE`, or `HTTP1_ERR_MALFORMED`.
+@verify(checked)
+fn http1_parse_response_head(
+    buf: Slice<u8>,
+    len: u64,
+    out_meta: MutSlice<u64>,
+) -> i64 effect(pure) {
+    if len > buf.len || out_meta.len < 4u64 { return HTTP1_ERR_MALFORMED; }
+    if len < 16u64 { return HTTP1_ERR_INCOMPLETE; }
+
+    // Locate "\r\n\r\n" header terminator
+    let mut head_end: u64 = 0u64;
+    let mut found_end: bool = false;
+    let mut si: u64 = 0u64;
+    while si +% 4u64 <= len {
+        if buf[si] == 13u8 && buf[si +% 1u64] == 10u8 && buf[si +% 2u64] == 13u8 && buf[si +% 3u64] == 10u8 {
+            head_end = si +% 4u64;
+            found_end = true;
+            break;
+        }
+        si = si +% 1u64;
+    }
+    if !found_end { return HTTP1_ERR_INCOMPLETE; }
+
+    // Parse status line: "HTTP/1.x NNN ..."
+    if !slice_eq_ci(buf, 0u64, 7u64, "HTTP/1.") { return HTTP1_ERR_MALFORMED; }
+    if buf[8u64] != b' ' { return HTTP1_ERR_MALFORMED; }
+    let d0: u8 = buf[9u64];
+    let d1: u8 = buf[10u64];
+    let d2: u8 = buf[11u64];
+    if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' {
+        return HTTP1_ERR_MALFORMED;
+    }
+    let status: u64 = ((d0 -% b'0') as u64) *% 100u64 +% ((d1 -% b'0') as u64) *% 10u64 +% ((d2 -% b'0') as u64);
+
+    // Advance past first CRLF
+    let mut p: u64 = 12u64;
+    while p +% 1u64 < head_end && !(buf[p] == 13u8 && buf[p +% 1u64] == 10u8) {
+        p = p +% 1u64;
+    }
+    if p +% 2u64 > head_end { return HTTP1_ERR_MALFORMED; }
+    p = p +% 2u64;
+
+    let mut content_len: u64 = 0xFFFFFFFFFFFFFFFFu64;
+    let mut flags: u64 = 0u64;
+
+    // Scan each header line
+    while p +% 2u64 < head_end {
+        let mut lend: u64 = p;
+        while lend +% 1u64 < head_end && !(buf[lend] == 13u8 && buf[lend +% 1u64] == 10u8) {
+            lend = lend +% 1u64;
+        }
+        if lend == p { break; }
+        let mut colon: u64 = p;
+        while colon < lend && buf[colon] != b':' { colon = colon +% 1u64; }
+        if colon < lend {
+            let klen: u64 = colon -% p;
+            let mut vstart: u64 = colon +% 1u64;
+            while vstart < lend && (buf[vstart] == b' ' || buf[vstart] == 9u8) { vstart = vstart +% 1u64; }
+            let vlen: u64 = lend -% vstart;
+            if slice_eq_ci(buf, p, klen, "content-length") {
+                let mut cl: u64 = 0u64;
+                let mut digits: u64 = 0u64;
+                for i in 0..vlen {
+                    let c: u8 = buf[vstart +% i];
+                    if c >= b'0' && c <= b'9' {
+                        cl = cl *% 10u64 +% ((c -% b'0') as u64);
+                        digits = digits +% 1u64;
+                    }
+                }
+                if digits > 0u64 { content_len = cl; }
+            } else if slice_eq_ci(buf, p, klen, "transfer-encoding") {
+                if slice_contains_ci(buf, vstart, vlen, "chunked") {
+                    flags = flags | HTTP1_FLAG_CHUNKED;
+                }
+            } else if slice_eq_ci(buf, p, klen, "content-type") {
+                if slice_contains_ci(buf, vstart, vlen, "text/event-stream") {
+                    flags = flags | HTTP1_FLAG_SSE;
+                }
+            } else if slice_eq_ci(buf, p, klen, "connection") {
+                if slice_contains_ci(buf, vstart, vlen, "close") {
+                    flags = flags | HTTP1_FLAG_CLOSE;
+                }
+            }
+        }
+        p = lend +% 2u64;
+    }
+
+    out_meta[0u64] = status;
+    out_meta[1u64] = head_end;
+    out_meta[2u64] = content_len;
+    out_meta[3u64] = flags;
+    return head_end as i64;
+}
+
+/// Zero-alloc HTTP/1.1 chunked transfer-encoding decoder (`inp[in_off..in_off+in_len]` -> `out[0..]`).
+/// Returns decoded body length on complete chunked stream (terminated by `0\r\n...\r\n`), or `< 0` on error.
+@verify(checked)
+fn http1_decode_chunked(
+    inp: Slice<u8>,
+    in_off: u64,
+    in_len: u64,
+    out: MutSlice<u8>,
+) -> i64 effect(pure) {
+    if in_off > inp.len || inp.len -% in_off < in_len { return HTTP1_ERR_MALFORMED; }
+    let mut p: u64 = in_off;
+    let end: u64 = in_off +% in_len;
+    let mut wp: u64 = 0u64;
+
+    while p < end {
+        // Parse hex chunk size up to ';' or "\r\n"
+        let mut sz: u64 = 0u64;
+        let mut digits: u64 = 0u64;
+        while p < end {
+            let b: u8 = inp[p];
+            if b >= b'0' && b <= b'9' {
+                sz = (sz << 4u64) | ((b -% b'0') as u64);
+                digits = digits +% 1u64;
+                p = p +% 1u64;
+            } else if b >= b'a' && b <= b'f' {
+                sz = (sz << 4u64) | ((b -% b'a' +% 10u8) as u64);
+                digits = digits +% 1u64;
+                p = p +% 1u64;
+            } else if b >= b'A' && b <= b'F' {
+                sz = (sz << 4u64) | ((b -% b'A' +% 10u8) as u64);
+                digits = digits +% 1u64;
+                p = p +% 1u64;
+            } else {
+                break;
+            }
+            if digits > 12u64 { return HTTP1_ERR_MALFORMED; }
+        }
+        if digits == 0u64 { return HTTP1_ERR_MALFORMED; }
+        // Skip optional chunk extensions until "\r\n"
+        while p +% 1u64 < end && !(inp[p] == 13u8 && inp[p +% 1u64] == 10u8) {
+            p = p +% 1u64;
+        }
+        if p +% 2u64 > end { return HTTP1_ERR_INCOMPLETE; }
+        p = p +% 2u64;
+
+        if sz == 0u64 {
+            // Final zero-length chunk: require trailing "\r\n"
+            if p +% 2u64 > end { return HTTP1_ERR_INCOMPLETE; }
+            return wp as i64;
+        }
+        if p +% sz +% 2u64 > end { return HTTP1_ERR_INCOMPLETE; }
+        if wp +% sz > out.len { return HTTP1_ERR_BUF_SMALL; }
+        let _cp: i64 = mem::copy(out, wp, inp, p, sz);
+        wp = wp +% sz;
+        p = p +% sz;
+        if inp[p] != 13u8 || inp[p +% 1u64] != 10u8 { return HTTP1_ERR_MALFORMED; }
+        p = p +% 2u64;
+    }
+    return HTTP1_ERR_INCOMPLETE;
+}
+
+/// Zero-alloc Server-Sent Events (SSE) `data:` line scanner.
+/// Advances `cursor[0]` through `buf[0..len]` and writes `(data_off, data_len, is_done)` into `out_span[0..3]`.
+/// Returns `1` when a `data:` event is found, `0` when no more `data:` events remain.
+@verify(checked)
+fn http1_sse_next_data(
+    buf: Slice<u8>,
+    len: u64,
+    cursor: MutSlice<u64>,
+    out_span: MutSlice<u64>,
+) -> i64 effect(pure) {
+    if len > buf.len || cursor.len < 1u64 || out_span.len < 3u64 { return HTTP1_ERR_MALFORMED; }
+    let mut p: u64 = cursor[0u64];
+    while p < len {
+        let mut lend: u64 = p;
+        while lend < len && buf[lend] != 10u8 { lend = lend +% 1u64; }
+        let mut next_p: u64 = lend;
+        if next_p < len { next_p = next_p +% 1u64; }
+        let mut trimmed_end: u64 = lend;
+        if trimmed_end > p && buf[trimmed_end -% 1u64] == 13u8 {
+            trimmed_end = trimmed_end -% 1u64;
+        }
+        let line_len: u64 = trimmed_end -% p;
+        if line_len >= 5u64 && slice_eq_ci(buf, p, 5u64, "data:") {
+            let mut dstart: u64 = p +% 5u64;
+            if dstart < trimmed_end && buf[dstart] == b' ' { dstart = dstart +% 1u64; }
+            let dlen: u64 = trimmed_end -% dstart;
+            let mut is_done: u64 = 0u64;
+            if slice_eq_ci(buf, dstart, dlen, "[DONE]") { is_done = 1u64; }
+            out_span[0u64] = dstart;
+            out_span[1u64] = dlen;
+            out_span[2u64] = is_done;
+            cursor[0u64] = next_p;
+            return 1i64;
+        }
+        p = next_p;
+    }
+    cursor[0u64] = len;
+    return 0i64;
+}
+
+@test
+@verify(checked)
+fn test_http1_headers_chunked_and_sse_parser() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let mut req: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let rlen: i64 = http1_format_request_headers("POST", "/v1/messages", "api.anthropic.com", "application/json", 42u64, req);
+        if rlen < 80i64 { return 1u64; }
+
+        let resp: Slice<u8> = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n1b\r\n: keepalive\ndata: {\"ok\":1}\n\r\ne\r\n\ndata: [DONE]\n\r\n0\r\n\r\n";
+        let mut meta: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        let boff: i64 = http1_parse_response_head(resp, resp.len, meta);
+        if boff <= 0i64 { return 2u64; }
+        if meta[0u64] != 200u64 { return 3u64; }
+        if (meta[3u64] & (HTTP1_FLAG_CHUNKED | HTTP1_FLAG_SSE)) != (HTTP1_FLAG_CHUNKED | HTTP1_FLAG_SSE) { return 4u64; }
+
+        let mut body: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let blen: i64 = http1_decode_chunked(resp, boff as u64, resp.len -% (boff as u64), body);
+        if blen <= 0i64 { return 5u64; }
+
+        let mut cur: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        let mut span: MutSlice<u64> = a.alloc_slice::<u64>(3u64);
+        cur[0u64] = 0u64;
+
+        let e1: i64 = http1_sse_next_data(body, blen as u64, cur, span);
+        if e1 != 1i64 || span[1u64] != 8u64 || span[2u64] != 0u64 { return 6u64; }
+        if body[span[0u64]] != b'{' || body[span[0u64] +% 7u64] != b'}' { return 7u64; }
+
+        let e2: i64 = http1_sse_next_data(body, blen as u64, cur, span);
+        if e2 != 1i64 || span[1u64] != 6u64 || span[2u64] != 1u64 { return 8u64; }
+
+        let e3: i64 = http1_sse_next_data(body, blen as u64, cur, span);
+        if e3 != 0i64 { return 9u64; }
+    }
+    return 0u64;
+}

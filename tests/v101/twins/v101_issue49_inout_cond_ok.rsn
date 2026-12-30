@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue49_inout_cond_ok;
+
+struct Ctx { keys: MutSlice<u8>, seq: u64 }
+
+fn seal(sa: inout Ctx) -> void effect(pure)
+    requires(sa.keys.len >= 16u64)
+    ensures(sa.keys.len >= 16u64)
+{
+    sa.keys = sa.keys[0u64..16u64];
+    sa.seq = sa.seq +% 1u64;
+}
+
+fn take(sa: inout Ctx, flag: bool) -> void effect(pure)
+    requires(sa.keys.len >= 16u64)
+    ensures(sa.keys.len >= 16u64)
+{
+    if flag {
+        seal(sa);
+    }
+}

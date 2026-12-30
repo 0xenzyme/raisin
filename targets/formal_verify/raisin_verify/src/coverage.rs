@@ -620,18 +620,26 @@ pub fn run_coverage_check(
         return Err(format!("exact theorem audit set mismatch (F15): missing={:?}, unexpected={:?}", missing, extra));
     }
 
-    // Raw sorry/axiom source scan across formal/Specs/*.lean
-    for entry in fs::read_dir(&specs_dir).map_err(|e| e.to_string())? {
-        let p = entry.map_err(|e| e.to_string())?.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("lean") { continue; }
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname.starts_with('_') { continue; }
-        let txt = fs::read_to_string(&p).map_err(|e| e.to_string())?;
-        let stripped = strip_lean_block_comments(&txt);
-        for (li, raw) in stripped.lines().enumerate() {
-            let code = raw.split("--").next().unwrap_or("").trim();
-            if has_word(code, "sorry") || code.starts_with("axiom ") {
-                return Err(format!("forbidden sorry/axiom in {}:{}: {}", fname, li + 1, code));
+    // Raw sorry/axiom source scan across formal/Specs/*.lean, formal/Specs/Contracts/*.lean, and formal/Proofs/*.lean
+    let scan_dirs = [
+        specs_dir.clone(),
+        specs_dir.join("Contracts"),
+        formal_dir.join("Proofs"),
+    ];
+    for dir in &scan_dirs {
+        if !dir.is_dir() { continue; }
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let p = entry.map_err(|e| e.to_string())?.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("lean") { continue; }
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.starts_with('_') { continue; }
+            let txt = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+            let stripped = strip_lean_block_comments(&txt);
+            for (li, raw) in stripped.lines().enumerate() {
+                let code = raw.split("--").next().unwrap_or("").trim();
+                if has_word(code, "sorry") || code.starts_with("axiom ") {
+                    return Err(format!("forbidden sorry/axiom in {}:{}: {}", fname, li + 1, code));
+                }
             }
         }
     }

@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue51_shl_overflow_ok;
+
+fn ok(lut: Slice<u8>, v: u64) -> u8 effect(pure)
+    requires(lut.len >= 64u64)
+    requires(v < 16u64)
+{
+    return lut[v << 2u64];
+}

@@ -59,6 +59,7 @@ fn hm_new(a: inout Arena, cap_pow2: u64) -> HashMap64
     };
 }
 
+@must_use
 @verify(checked)
 fn hm_insert(hm: inout HashMap64, key: u64, val: u64) -> bool effect(pure) {
     let cap: u64 = hm.mask +% 1u64;

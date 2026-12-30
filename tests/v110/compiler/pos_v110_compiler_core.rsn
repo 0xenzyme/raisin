@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::compiler::pos_v110_compiler_core;
+
+struct PacketRow {
+    tag: u64,
+    lanes: [u32; 8],
+    bytes: [u8; 16],
+}
+
+fn sum_inline_array_val(arr: [u32; 8]) -> u64 effect(pure) {
+    let mut total: u64 = 0u64;
+    for i in 0..8u64 {
+        total = total +% (arr[i] as u64);
+    }
+    return total;
+}
+
+fn scale_inline_array_inout(arr: inout [u32; 8], k: u32) -> void effect(pure) {
+    for i in 0..8u64 {
+        arr[i] = arr[i] *% k;
+    }
+}
+
+fn freeze_helper(a: inout Arena) -> void effect(pure) {
+    a.freeze();
+}
+
+fn freeze_and_read_ro(a: inout Arena, ro: Slice<u8>) -> u8 effect(pure)
+    requires(ro.len >= 4u64)
+{
+    a.freeze();
+    return ro[0] ^ ro[3];
+}
+
+@test
+fn test_issue8_inline_arrays_local_struct_and_table() -> u64 effect(pure) {
+    // 1. Repeat-init and list-init local inline arrays + runtime loop indexing
+    let mut local_a: [u32; 8] = [0u32; 8];
+    for i in 0..8u64 {
+        local_a[i] = (i as u32) *% 3u32 +% 1u32;
+    }
+    let lit_b: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8];
+
+    // By-value and inout array passing
+    let s0: u64 = sum_inline_array_val(local_a);
+    // [1,4,7,10,13,16,19,22] -> sum = 92
+    if s0 != 92u64 { return 1u64; }
+    scale_inline_array_inout(local_a, 2u32);
+    if sum_inline_array_val(local_a) != 184u64 { return 2u64; }
+
+    // 2. Struct inline array fields with runtime loop indexing
+    let mut row: PacketRow = PacketRow { tag: 10u64, lanes: local_a, bytes: lit_b };
+    row.lanes[3u64] = 99u32;
+    row.bytes[15u64] = 100u8;
+    let mut stot: u64 = row.tag;
+    for i in 0..8u64 {
+        stot = stot +% (row.lanes[i] as u64);
+    }
+    for j in 0..16u64 {
+        stot = stot +% (row.bytes[j] as u64);
+    }
+    // tag(10) + lanes(184 - 20 + 99 = 263) + bytes(136 - 16 + 100 = 220) = 493
+    if stot != 493u64 { return 3u64; }
+
+    // 3. Strided Table<PacketRow> inline array columns (`row * len + idx`)
+    arena mem(16384u64) {
+        let mut tbl: Table<PacketRow> = mem.alloc_table::<PacketRow>(4u64);
+        for r in 0..4u64 {
+            tbl[r].tag = r +% 1u64;
+            for k in 0..8u64 {
+                tbl[r].lanes[k] = ((r *% 10u64 +% k) as u32);
+            }
+            for b in 0..16u64 {
+                tbl[r].bytes[b] = ((r +% b) as u8);
+            }
+        }
+        let mut tsum: u64 = 0u64;
+        for r in 0..4u64 {
+            tsum = tsum +% tbl[r].tag;
+            for k in 0..8u64 {
+                tsum = tsum +% (tbl[r].lanes[k] as u64);
+            }
+            for b in 0..16u64 {
+                tsum = tsum +% (tbl[r].bytes[b] as u64);
+            }
+        }
+        // tags=10, lanes=592, bytes=sum_{r=0..4}(120 + 16*r) = 480 + 16*6 = 576 => total = 1178
+        if tsum != 1178u64 { return 4u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_extent_pool_sealed_worm_and_lease_unwind() -> u64 effect(io) {
+    let fd: i64 = os::memfd_create("w22_slab", 3u32);
+    if fd < 0i64 { return 1u64; }
+    arena tmp(4096u64) {
+        let mut buf: MutSlice<u8> = tmp.alloc_slice::<u8>(64u64);
+        buf[0] = 0x5Au8;
+        buf[1] = 0x50u8;
+        buf[63] = 0xA5u8;
+        if os::fd_write(fd, buf, 0u64, 64u64) != 64i64 { return 2u64; }
+        if os::fd_add_seals(fd, 10u32) != 0i64 { return 3u64; }
+    }
+    let mut sum: u64 = 0u64;
+    extent_pool ep(8u64) {
+        if ep.map_ro_sealed(0u64, fd, 64u64) != 0i64 { return 4u64; }
+        // Early break inside with_extent MUST unwind LeaseExit so subsequent unmap is legal!
+        let mut iter: u64 = 0u64;
+        while iter < 3u64 {
+            with_extent(ep, 0u64, 0u64, 64u64) as s {
+                if s.len >= 64u64 {
+                    sum = (s[0] as u64) +% (s[1] as u64) +% (s[63] as u64);
+                    break;
+                }
+            }
+            iter = iter +% 1u64;
+        }
+        if ep.unmap(0u64) != 0i64 { return 5u64; }
+    }
+    // 0x5A(90) + 0x50(80) + 0xA5(165) = 335
+    if sum != 335u64 { return 6u64; }
+    return 0u64;
+}
+
+@test
+fn test_arena_freeze_local_interproc_and_ro_slice_sibling() -> u64 effect(pure) {
+    let mut out1: u64 = 0u64;
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        s[0] = 0x33u8;
+        s[3] = 0x55u8;
+        let ro: Slice<u8> = s[0..64];
+        // Legal: immutable Slice sibling arg passed alongside freezing inout Arena!
+        let x: u8 = freeze_and_read_ro(a, ro);
+        out1 = (x as u64) +% (ro[0] as u64);
+    }
+    // (0x33 ^ 0x55 = 0x66 = 102) + 0x33(51) = 153
+    if out1 != 153u64 { return 1u64; }
+
+    // Small <= 2048B arena reaching ArenaFreeze via interproc callee (P0-TRAP-04: must stay mmap-backed!)
+    let mut out2: u64 = 0u64;
+    arena small_a(512u64) {
+        let mut s: MutSlice<u8> = small_a.alloc_slice::<u8>(32u64);
+        s[7] = 42u8;
+        freeze_helper(small_a);
+        let ro: Slice<u8> = s[0..32];
+        out2 = ro[7] as u64;
+    }
+    if out2 != 42u64 { return 2u64; }
+    return 0u64;
+}

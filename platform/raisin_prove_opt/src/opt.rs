@@ -341,6 +341,24 @@ fn optimize_fn(
                         prop(out_off, &copy_map, stats);
                         prop(tag_off, &copy_map, stats);
                     }
+                    MirInst::AesEnc { state_off, rkey_off, .. }
+                    | MirInst::AesEncLast { state_off, rkey_off, .. } => {
+                        prop(state_off, &copy_map, stats);
+                        prop(rkey_off, &copy_map, stats);
+                    }
+                    MirInst::AesKeyGen { prev_off, out_off, rcon, .. } => {
+                        prop(prev_off, &copy_map, stats);
+                        prop(out_off, &copy_map, stats);
+                        prop(rcon, &copy_map, stats);
+                    }
+                    MirInst::VaesEnc4 { blocks_off, rkey_off, .. } => {
+                        prop(blocks_off, &copy_map, stats);
+                        prop(rkey_off, &copy_map, stats);
+                    }
+                    MirInst::GhashMul { acc_off, h_off, .. } => {
+                        prop(acc_off, &copy_map, stats);
+                        prop(h_off, &copy_map, stats);
+                    }
                     MirInst::SimdFma { a, b, c, .. } => {
                         prop(a, &copy_map, stats);
                         prop(b, &copy_map, stats);
@@ -357,6 +375,36 @@ fn optimize_fn(
                     }
                     MirInst::ArenaInit { cap_bytes, .. } => prop(cap_bytes, &copy_map, stats),
                     MirInst::ArenaAllocSlice { len, .. } | MirInst::ArenaAllocTable { len, .. } => prop(len, &copy_map, stats),
+                    MirInst::ArenaFreeze { .. } | MirInst::ExtentPoolDestroy { .. } => {}
+                    MirInst::ExtentPoolInit { max_slots, .. } => prop(max_slots, &copy_map, stats),
+                    MirInst::ExtentMapRo { slot, fd, len, .. } => {
+                        prop(slot, &copy_map, stats);
+                        prop(fd, &copy_map, stats);
+                        prop(len, &copy_map, stats);
+                    }
+                    MirInst::ExtentUnmap { slot, .. } => prop(slot, &copy_map, stats),
+                    MirInst::ExtentSlice { slot, off, len, .. } => {
+                        prop(slot, &copy_map, stats);
+                        prop(off, &copy_map, stats);
+                        prop(len, &copy_map, stats);
+                    }
+                    MirInst::ArrayInit { elems, .. } => {
+                        for e in elems.iter_mut() { prop(e, &copy_map, stats); }
+                    }
+                    MirInst::ArrayLoad { index, .. } => prop(index, &copy_map, stats),
+                    MirInst::ArrayStore { index, val, .. } => {
+                        prop(index, &copy_map, stats);
+                        prop(val, &copy_map, stats);
+                    }
+                    MirInst::TableArrayLoad { row, index, .. } => {
+                        prop(row, &copy_map, stats);
+                        prop(index, &copy_map, stats);
+                    }
+                    MirInst::TableArrayStore { row, index, val, .. } => {
+                        prop(row, &copy_map, stats);
+                        prop(index, &copy_map, stats);
+                        prop(val, &copy_map, stats);
+                    }
                     MirInst::Call { callee, args, is_extern, .. } => {
                         let mask = if !*is_extern { fn_inout_masks.get(callee.as_str()) } else { None };
                         for (idx, a) in args.iter_mut().enumerate() {
@@ -391,6 +439,31 @@ fn optimize_fn(
             // F42 + v0.4 (Issue #2): Kill any const_ints / copy_map / agg_fields entries redefined by `inst`
             // OR mutated in-place as a value-inout argument of `MirInst::Call`!
             if let Some(def_r) = opt_inst_dst(&inst) {
+                let di = def_r as usize;
+                if di < const_ints.len() { const_ints[di] = None; }
+                if di < const_bools.len() { const_bools[di] = None; }
+                if di < copy_map.len() { copy_map[di] = None; }
+                if di < agg_fields.len() { agg_fields[di] = None; }
+                for &ti in &touched {
+                    if copy_map.get(ti).copied().flatten() == Some(def_r) {
+                        copy_map[ti] = None;
+                    }
+                    if let Some(Some(flds)) = agg_fields.get(ti) {
+                        if flds.contains(&def_r) {
+                            agg_fields[ti] = None;
+                        }
+                    }
+                }
+            }
+            // Secondary dsts (`len_dst`) & in-place array mutations (`ArrayStore`) kill cached copies/aggregates!
+            let extra_killed: Option<VReg> = match &inst {
+                MirInst::ArrayStore { base, .. } => Some(*base),
+                MirInst::SubSlice { len_dst, .. }
+                | MirInst::RodataSlice { len_dst, .. }
+                | MirInst::ExtentSlice { len_dst, .. } => Some(*len_dst),
+                _ => None,
+            };
+            if let Some(def_r) = extra_killed {
                 let di = def_r as usize;
                 if di < const_ints.len() { const_ints[di] = None; }
                 if di < const_bools.len() { const_bools[di] = None; }
@@ -1252,12 +1325,39 @@ fn for_each_inst_use_opt(inst: &MirInst, mut mark: impl FnMut(VReg)) {
             mark(*inp); mark(*in_off); mark(*len);
             mark(*out); mark(*out_off); mark(*tag); mark(*tag_off);
         }
+        MirInst::AesEnc { state, state_off, rkey, rkey_off, .. }
+        | MirInst::AesEncLast { state, state_off, rkey, rkey_off, .. } => {
+            mark(*state); mark(*state_off); mark(*rkey); mark(*rkey_off);
+        }
+        MirInst::AesKeyGen { prev_key, prev_off, out_key, out_off, rcon, .. } => {
+            mark(*prev_key); mark(*prev_off); mark(*out_key); mark(*out_off); mark(*rcon);
+        }
+        MirInst::VaesEnc4 { blocks, blocks_off, rkey, rkey_off, .. } => {
+            mark(*blocks); mark(*blocks_off); mark(*rkey); mark(*rkey_off);
+        }
+        MirInst::GhashMul { acc, acc_off, h, h_off, .. } => {
+            mark(*acc); mark(*acc_off); mark(*h); mark(*h_off);
+        }
         MirInst::SimdFma { a, b, c, .. } => { mark(*a); mark(*b); mark(*c); }
         MirInst::SimdSelect { mask, a, b, .. } => { mark(*mask); mark(*a); mark(*b); }
         MirInst::Crc32c { acc, val, .. } => { mark(*acc); mark(*val); }
         MirInst::ArenaInit { cap_bytes, .. } => mark(*cap_bytes),
         MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { mark(*arena); mark(*len); }
-        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => mark(*arena),
+        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } | MirInst::ArenaFreeze { arena, .. } => mark(*arena),
+        MirInst::ExtentPoolInit { max_slots, .. } => mark(*max_slots),
+        MirInst::ExtentPoolDestroy { pool, .. } => mark(*pool),
+        MirInst::ExtentMapRo { pool, slot, fd, len, .. } => {
+            mark(*pool); mark(*slot); mark(*fd); mark(*len);
+        }
+        MirInst::ExtentUnmap { pool, slot, .. } => { mark(*pool); mark(*slot); }
+        MirInst::ExtentSlice { pool, slot, off, len, .. } => {
+            mark(*pool); mark(*slot); mark(*off); mark(*len);
+        }
+        MirInst::ArrayInit { elems, .. } => for &e in elems { mark(e); },
+        MirInst::ArrayLoad { base, index, .. } => { mark(*base); mark(*index); }
+        MirInst::ArrayStore { base, index, val, .. } => { mark(*base); mark(*index); mark(*val); }
+        MirInst::TableArrayLoad { base, row, index, .. } => { mark(*base); mark(*row); mark(*index); }
+        MirInst::TableArrayStore { base, row, index, val, .. } => { mark(*base); mark(*row); mark(*index); mark(*val); }
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => for &t in targets { mark(t); },
         MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => for &a in args { mark(a); },
         MirInst::Atomic { buf, idx, val, desired, .. } => {
@@ -1289,7 +1389,12 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::SimdEqMaskU8 { dst, .. } | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. } | MirInst::ChaCha20Xor { dst, .. } | MirInst::Poly1305Blocks { dst, .. }
         | MirInst::Crc32Slice { dst, .. } | MirInst::AeadChaCha20Poly1305 { dst, .. }
+        | MirInst::AesEnc { dst, .. } | MirInst::AesEncLast { dst, .. }
+        | MirInst::AesKeyGen { dst, .. } | MirInst::VaesEnc4 { dst, .. }
+        | MirInst::GhashMul { dst, .. }
         | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. }
+        | MirInst::ExtentPoolInit { dst, .. } | MirInst::ExtentMapRo { dst, .. } | MirInst::ExtentUnmap { dst, .. } | MirInst::ExtentSlice { dst, .. }
+        | MirInst::ArrayInit { dst, .. } | MirInst::ArrayLoad { dst, .. } | MirInst::TableArrayLoad { dst, .. }
         | MirInst::RodataSlice { dst, .. } | MirInst::SubSlice { dst, .. }
         | MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => Some(*dst),
         MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } | MirInst::Atomic { dst, .. } => *dst,
@@ -1433,6 +1538,27 @@ fn count_defs_and_uses_exhaustive(
                     inc(&mut uses, *out); inc(&mut uses, *out_off);
                     inc(&mut uses, *tag); inc(&mut uses, *tag_off);
                 }
+                MirInst::AesEnc { dst, state, state_off, rkey, rkey_off, .. }
+                | MirInst::AesEncLast { dst, state, state_off, rkey, rkey_off, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *state); inc(&mut uses, *state_off);
+                    inc(&mut uses, *rkey); inc(&mut uses, *rkey_off);
+                }
+                MirInst::AesKeyGen { dst, prev_key, prev_off, out_key, out_off, rcon, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *prev_key); inc(&mut uses, *prev_off);
+                    inc(&mut uses, *out_key); inc(&mut uses, *out_off); inc(&mut uses, *rcon);
+                }
+                MirInst::VaesEnc4 { dst, blocks, blocks_off, rkey, rkey_off, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *blocks); inc(&mut uses, *blocks_off);
+                    inc(&mut uses, *rkey); inc(&mut uses, *rkey_off);
+                }
+                MirInst::GhashMul { dst, acc, acc_off, h, h_off, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *acc); inc(&mut uses, *acc_off);
+                    inc(&mut uses, *h); inc(&mut uses, *h_off);
+                }
                 MirInst::SimdFma { dst, a, b, c, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *a); inc(&mut uses, *b); inc(&mut uses, *c);
                 }
@@ -1448,7 +1574,38 @@ fn count_defs_and_uses_exhaustive(
                 MirInst::ArenaAllocSlice { dst, arena, len, .. } | MirInst::ArenaAllocTable { dst, arena, len, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *arena); inc(&mut uses, *len);
                 }
-                MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => inc(&mut uses, *arena),
+                MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } | MirInst::ArenaFreeze { arena, .. } => inc(&mut uses, *arena),
+                MirInst::ExtentPoolInit { dst, max_slots, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *max_slots);
+                }
+                MirInst::ExtentPoolDestroy { pool, .. } => inc(&mut uses, *pool),
+                MirInst::ExtentMapRo { dst, pool, slot, fd, len, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *pool); inc(&mut uses, *slot); inc(&mut uses, *fd); inc(&mut uses, *len);
+                }
+                MirInst::ExtentUnmap { dst, pool, slot, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *pool); inc(&mut uses, *slot);
+                }
+                MirInst::ExtentSlice { dst, len_dst, pool, slot, off, len, .. } => {
+                    inc(&mut defs, *dst); inc(&mut defs, *len_dst);
+                    inc(&mut uses, *pool); inc(&mut uses, *slot); inc(&mut uses, *off); inc(&mut uses, *len);
+                }
+                MirInst::ArrayInit { dst, elems, .. } => {
+                    inc(&mut defs, *dst);
+                    for &e in elems { inc(&mut uses, e); }
+                }
+                MirInst::ArrayLoad { dst, base, index, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *index);
+                }
+                MirInst::ArrayStore { base, index, val, .. } => {
+                    inc(&mut defs, *base); inc(&mut uses, *base); inc(&mut uses, *index); inc(&mut uses, *val);
+                }
+                MirInst::TableArrayLoad { dst, base, row, index, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *row); inc(&mut uses, *index);
+                }
+                MirInst::TableArrayStore { base, row, index, val, .. } => {
+                    inc(&mut uses, *base); inc(&mut uses, *row); inc(&mut uses, *index); inc(&mut uses, *val);
+                }
                 MirInst::DisjointCheck { a, b, .. } => { inc(&mut uses, *a); inc(&mut uses, *b); }
                 MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
                     for &t in targets { inc(&mut uses, t); }
@@ -1800,11 +1957,22 @@ fn analyze_inline_candidate(
                 | MirInst::ArenaAllocTable { .. }
                 | MirInst::ArenaReset { .. }
                 | MirInst::ArenaDestroy { .. }
+                | MirInst::ArenaFreeze { .. }
+                | MirInst::ExtentPoolInit { .. }
+                | MirInst::ExtentPoolDestroy { .. }
+                | MirInst::ExtentMapRo { .. }
+                | MirInst::ExtentUnmap { .. }
+                | MirInst::ExtentSlice { .. }
                 | MirInst::OsCall { .. }
                 | MirInst::Atomic { .. }
                 | MirInst::LeaseEnter { .. }
                 | MirInst::LeaseExit { .. }
                 | MirInst::LoopHint { .. } => return None,
+                MirInst::ArrayStore { base, index, val, .. } => {
+                    mark_wr(&mut written, &mut referenced, *base);
+                    mark_ref(&mut referenced, *index);
+                    mark_ref(&mut referenced, *val);
+                }
                 MirInst::AggregateMake { dst, fields, ty } => {
                     if !matches!(ty, MirType::Struct(_)) { return None; }
                     mark_wr(&mut written, &mut referenced, *dst);
@@ -1959,12 +2127,39 @@ fn visit_inst_uses(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*inp); f(*in_off); f(*len);
             f(*out); f(*out_off); f(*tag); f(*tag_off);
         }
+        MirInst::AesEnc { state, state_off, rkey, rkey_off, .. }
+        | MirInst::AesEncLast { state, state_off, rkey, rkey_off, .. } => {
+            f(*state); f(*state_off); f(*rkey); f(*rkey_off);
+        }
+        MirInst::AesKeyGen { prev_key, prev_off, out_key, out_off, rcon, .. } => {
+            f(*prev_key); f(*prev_off); f(*out_key); f(*out_off); f(*rcon);
+        }
+        MirInst::VaesEnc4 { blocks, blocks_off, rkey, rkey_off, .. } => {
+            f(*blocks); f(*blocks_off); f(*rkey); f(*rkey_off);
+        }
+        MirInst::GhashMul { acc, acc_off, h, h_off, .. } => {
+            f(*acc); f(*acc_off); f(*h); f(*h_off);
+        }
         MirInst::SimdFma { a, b, c, .. } => { f(*a); f(*b); f(*c); }
         MirInst::SimdSelect { mask, a, b, .. } => { f(*mask); f(*a); f(*b); }
         MirInst::Crc32c { acc, val, .. } => { f(*acc); f(*val); }
         MirInst::ArenaInit { cap_bytes, .. } => f(*cap_bytes),
         MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { f(*arena); f(*len); }
-        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => f(*arena),
+        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } | MirInst::ArenaFreeze { arena, .. } => f(*arena),
+        MirInst::ExtentPoolInit { max_slots, .. } => f(*max_slots),
+        MirInst::ExtentPoolDestroy { pool, .. } => f(*pool),
+        MirInst::ExtentMapRo { pool, slot, fd, len, .. } => {
+            f(*pool); f(*slot); f(*fd); f(*len);
+        }
+        MirInst::ExtentUnmap { pool, slot, .. } => { f(*pool); f(*slot); }
+        MirInst::ExtentSlice { pool, slot, off, len, .. } => {
+            f(*pool); f(*slot); f(*off); f(*len);
+        }
+        MirInst::ArrayInit { elems, .. } => { for &e in elems { f(e); } }
+        MirInst::ArrayLoad { base, index, .. } => { f(*base); f(*index); }
+        MirInst::ArrayStore { base, index, val, .. } => { f(*base); f(*index); f(*val); }
+        MirInst::TableArrayLoad { base, row, index, .. } => { f(*base); f(*row); f(*index); }
+        MirInst::TableArrayStore { base, row, index, val, .. } => { f(*base); f(*row); f(*index); f(*val); }
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => { for &t in targets { f(t); } }
         MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => { for &a in args { f(a); } }
         MirInst::Atomic { buf, idx, val, desired, .. } => {
@@ -2108,6 +2303,21 @@ fn remap_inlined_inst(
             out: m(*out), out_off: m(*out_off), tag: m(*tag), tag_off: m(*tag_off),
             is_open: *is_open, span: *span,
         }),
+        MirInst::AesEnc { dst, state, state_off, rkey, rkey_off, span } => Some(MirInst::AesEnc {
+            dst: m(*dst), state: m(*state), state_off: m(*state_off), rkey: m(*rkey), rkey_off: m(*rkey_off), span: *span,
+        }),
+        MirInst::AesEncLast { dst, state, state_off, rkey, rkey_off, span } => Some(MirInst::AesEncLast {
+            dst: m(*dst), state: m(*state), state_off: m(*state_off), rkey: m(*rkey), rkey_off: m(*rkey_off), span: *span,
+        }),
+        MirInst::AesKeyGen { dst, prev_key, prev_off, out_key, out_off, rcon, span } => Some(MirInst::AesKeyGen {
+            dst: m(*dst), prev_key: m(*prev_key), prev_off: m(*prev_off), out_key: m(*out_key), out_off: m(*out_off), rcon: m(*rcon), span: *span,
+        }),
+        MirInst::VaesEnc4 { dst, blocks, blocks_off, rkey, rkey_off, is_last, span } => Some(MirInst::VaesEnc4 {
+            dst: m(*dst), blocks: m(*blocks), blocks_off: m(*blocks_off), rkey: m(*rkey), rkey_off: m(*rkey_off), is_last: *is_last, span: *span,
+        }),
+        MirInst::GhashMul { dst, acc, acc_off, h, h_off, span } => Some(MirInst::GhashMul {
+            dst: m(*dst), acc: m(*acc), acc_off: m(*acc_off), h: m(*h), h_off: m(*h_off), span: *span,
+        }),
         MirInst::AggregateMake { dst, fields, ty } => Some(MirInst::AggregateMake {
             dst: m(*dst),
             fields: fields.iter().map(|&fld| m(fld)).collect(),
@@ -2129,12 +2339,35 @@ fn remap_inlined_inst(
                 Some(MirInst::Copy { dst: target, src: src_v, ty: ty.clone() })
             }
         }
+        MirInst::ArrayInit { dst, elem, len, elems, repeat } => Some(MirInst::ArrayInit {
+            dst: m(*dst), elem: *elem, len: *len, elems: elems.iter().map(|&e| m(e)).collect(), repeat: *repeat,
+        }),
+        MirInst::ArrayLoad { dst, base, index, elem, len, bounds, span } => Some(MirInst::ArrayLoad {
+            dst: m(*dst), base: m(*base), index: m(*index), elem: *elem, len: *len, bounds: *bounds, span: *span,
+        }),
+        MirInst::ArrayStore { base, index, val, elem, len, bounds, span } => Some(MirInst::ArrayStore {
+            base: m(*base), index: m(*index), val: m(*val), elem: *elem, len: *len, bounds: *bounds, span: *span,
+        }),
+        MirInst::TableArrayLoad { dst, base, row, col, index, elem, arr_len, bounds, span, .. } => Some(MirInst::TableArrayLoad {
+            dst: m(*dst), base: m(*base), row: m(*row), col: *col, index: m(*index),
+            elem: *elem, arr_len: *arr_len, bounds: *bounds, alias: AliasClass::MayAlias, span: *span,
+        }),
+        MirInst::TableArrayStore { base, row, col, index, val, elem, arr_len, bounds, span, .. } => Some(MirInst::TableArrayStore {
+            base: m(*base), row: m(*row), col: *col, index: m(*index), val: m(*val),
+            elem: *elem, arr_len: *arr_len, bounds: *bounds, alias: AliasClass::MayAlias, span: *span,
+        }),
         // Forbidden instructions filtered out by `analyze_inline_candidate`
         MirInst::ArenaInit { .. }
         | MirInst::ArenaAllocSlice { .. }
         | MirInst::ArenaAllocTable { .. }
         | MirInst::ArenaReset { .. }
         | MirInst::ArenaDestroy { .. }
+        | MirInst::ArenaFreeze { .. }
+        | MirInst::ExtentPoolInit { .. }
+        | MirInst::ExtentPoolDestroy { .. }
+        | MirInst::ExtentMapRo { .. }
+        | MirInst::ExtentUnmap { .. }
+        | MirInst::ExtentSlice { .. }
         | MirInst::LeaseEnter { .. }
         | MirInst::LeaseExit { .. }
         | MirInst::LoopHint { .. }

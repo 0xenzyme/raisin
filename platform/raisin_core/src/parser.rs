@@ -601,6 +601,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Option<TypeExpr> {
+        if self.kind() == TokenKind::LBracket {
+            let st_tok = self.bump();
+            let span = self.sp(st_tok);
+            let elem_ty = self.parse_type()?;
+            self.expect(TokenKind::Semi)?;
+            let len_tok = self.cur();
+            let len_sp = self.sp(len_tok);
+            let len_name = if len_tok.kind == TokenKind::IntLit || len_tok.kind == TokenKind::Ident {
+                self.bump();
+                self.text(len_tok).to_string()
+            } else {
+                self.errs.push(Diagnostic::err(
+                    "E_ARRAY_LEN_INVALID",
+                    format!("expected positive integer array length in `[T; N]`, got {:?}", len_tok.kind),
+                    len_sp,
+                ));
+                "0".into()
+            };
+            self.expect(TokenKind::RBracket)?;
+            let len_expr = TypeExpr { name: len_name, args: vec![], region: None, span: len_sp };
+            return Some(TypeExpr { name: "__array".into(), args: vec![elem_ty, len_expr], region: None, span });
+        }
         let (mut name, span) = self.expect_ident()?;
         while self.kind() == TokenKind::ColonColon {
             self.bump();
@@ -779,6 +801,43 @@ impl<'a> Parser<'a> {
                 self.expect(TokenKind::RParen)?;
                 let body = self.parse_block()?;
                 Some(self.arena.push_stmt(StmtKind::ArenaScope { name, cap_bytes, body }, sp))
+            }
+            TokenKind::Ident
+                if self.text(self.cur()) == "extent_pool"
+                    && self.peek(1).kind == TokenKind::Ident
+                    && matches!(self.peek(2).kind, TokenKind::LParen | TokenKind::LBrace) =>
+            {
+                self.bump();
+                let (name, _) = self.expect_ident()?;
+                let max_slots = if self.kind() == TokenKind::LParen {
+                    self.bump();
+                    let s = self.parse_expr(0)?;
+                    self.expect(TokenKind::RParen)?;
+                    s
+                } else {
+                    self.arena.push_expr(ExprKind::IntLit { value: 64, suffix: Some("u64".into()) }, sp)
+                };
+                let body = self.parse_block()?;
+                Some(self.arena.push_stmt(StmtKind::ExtentPoolScope { name, max_slots, body }, sp))
+            }
+            TokenKind::Ident
+                if self.text(self.cur()) == "with_extent"
+                    && self.peek(1).kind == TokenKind::LParen =>
+            {
+                self.bump();
+                self.expect(TokenKind::LParen)?;
+                let (pool, _) = self.expect_ident()?;
+                self.expect(TokenKind::Comma)?;
+                let slot = self.parse_expr(0)?;
+                self.expect(TokenKind::Comma)?;
+                let off = self.parse_expr(0)?;
+                self.expect(TokenKind::Comma)?;
+                let len = self.parse_expr(0)?;
+                self.expect(TokenKind::RParen)?;
+                self.expect(TokenKind::KwAs)?;
+                let (bind, _) = self.expect_ident()?;
+                let body = self.parse_block()?;
+                Some(self.arena.push_stmt(StmtKind::WithExtent { pool, slot, off, len, bind, body }, sp))
             }
             TokenKind::KwReturn => {
                 self.bump();
@@ -1041,15 +1100,25 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBracket => {
                 self.bump();
-                let mut elems = Vec::new();
-                while self.kind() != TokenKind::RBracket && self.kind() != TokenKind::Eof {
-                    let elem = self.parse_expr(0)?;
-                    elems.push(elem);
-                    if self.kind() == TokenKind::Comma {
-                        self.bump();
-                    } else {
+                if self.kind() == TokenKind::RBracket {
+                    self.bump();
+                    return Some(self.arena.push_expr(ExprKind::ArrayLit(Vec::new()), sp));
+                }
+                let first = self.parse_expr(0)?;
+                if self.kind() == TokenKind::Semi {
+                    self.bump();
+                    let count = self.parse_expr(0)?;
+                    self.expect(TokenKind::RBracket)?;
+                    return Some(self.arena.push_expr(ExprKind::ArrayRepeat { value: first, count }, sp));
+                }
+                let mut elems = vec![first];
+                while self.kind() == TokenKind::Comma {
+                    self.bump();
+                    if self.kind() == TokenKind::RBracket || self.kind() == TokenKind::Eof {
                         break;
                     }
+                    let elem = self.parse_expr(0)?;
+                    elems.push(elem);
                 }
                 self.expect(TokenKind::RBracket)?;
                 Some(self.arena.push_expr(ExprKind::ArrayLit(elems), sp))

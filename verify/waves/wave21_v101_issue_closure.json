@@ -1,0 +1,142 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v1.0.1",
+  "branch": "zenpi",
+  "wave": "wave21_v101_issue_closure",
+  "status": "PASS",
+  "blueprint": "docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md",
+  "gates_passed": [
+    "verify/gates/PLT-022.sh",
+    "verify/gates/X86-022.sh",
+    "verify/gates/VER-022.sh",
+    "verify/gates/M-023.sh"
+  ],
+  "ring0_invariants": {
+    "python_files_in_repo": 0,
+    "external_crates_in_cargo_lock": 0,
+    "io_uring_references": 0,
+    "frozen_v20_22_contracts_diff_empty": true,
+    "lean_sorry_count": 0,
+    "lean_custom_axiom_count": 0
+  },
+  "issues_closed_wave21": {
+    "closed_count": 8,
+    "total_tracked": 13,
+    "remaining_open": ["#8", "#9", "#25", "#7", "#24"],
+    "receipts": {
+      "#52": {
+        "priority": "P0",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["platform/raisin_prove_opt/src/prover.rs", "tests/v101/pos_v101_wave21_all_8_issues.rsn", "tests/v101/twins/v101_issue52_dbm_structs_ok.rsn", "tests/v101/twins/v101_issue52_dbm_structs_err.rsn"],
+        "summary": "Selective ensures-field binding + numeric-only DBM diffs in Copy/AggregateGet + backward VReg liveness + 1-pivot Fourier-Motzkin dead-VReg DBM pruning (eliminate_dead_dbm_node) + explicit 128-node DBM overflow diagnostic; verified on 36 consecutive 4-field struct bindings",
+        "regression_id": "M221",
+        "mutant_id": "MUT-145",
+        "lean_theorems": ["dbm_pivot_elim_removes_dead", "dbm_pivot_elim_sound", "dbm_pivot_elim_preserves_transitive", "dbm_pivot_elim_preserves_entailment", "naive_edge_drop_loses_transitivity"]
+      },
+      "#49": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["platform/raisin_prove_opt/src/prover.rs", "tests/v101/pos_v101_wave21_all_8_issues.rsn", "tests/v101/twins/v101_issue49_inout_cond_ok.rsn", "tests/v101/twins/v101_issue49_inout_cond_err.rsn"],
+        "summary": "Finite-height slice_len_intervals: FastMap<VReg, Interval> across meet_in_place (0 fresh VRegs) + signature-level sig_vars/sig_lens so unproven postconditions emit E_POSTCONDITION_UNPROVEN (never E_CONTRACT_UNSUPPORTED)",
+        "regression_id": "M222",
+        "mutant_id": "MUT-146",
+        "lean_theorems": ["meet_interval_sound", "meet_interval_comm", "meet_interval_assoc", "meet_interval_idem", "meet_interval_preserves_lower"]
+      },
+      "#50": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["platform/raisin_prove_opt/src/prover.rs", "tests/v101/pos_v101_wave21_all_8_issues.rsn", "tests/v101/twins/v101_issue50_guard_diff_ok.rsn", "tests/v101/twins/v101_issue50_guard_diff_err.rsn"],
+        "summary": "Bounded multi-hop lower/upper interval bound propagation along outgoing/incoming diffs edges inside tighten_with_aliases",
+        "regression_id": "M223",
+        "mutant_id": "MUT-147",
+        "lean_theorems": ["guard_diff_tighten_lower_sound", "guard_diff_two_hop_lower_sound", "guard_diff_tighten_upper_sound"]
+      },
+      "#51": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["platform/raisin_prove_opt/src/prover.rs", "tests/v101/pos_v101_wave21_all_8_issues.rsn", "tests/v101/twins/v101_issue51_shift_k64_ok.rsn", "tests/v101/twins/v101_issue51_shift_k64_err.rsn", "tests/v101/twins/v101_issue51_shift_signed_ok.rsn", "tests/v101/twins/v101_issue51_shift_signed_err.rsn", "tests/v101/twins/v101_issue51_shl_overflow_ok.rsn", "tests/v101/twins/v101_issue51_shl_overflow_err.rsn"],
+        "summary": "Sound unsigned Shr/Shl arms in apply_binary_transfer strictly guarded by !ty.is_signed() && li.lo >= 0 && 0 <= k < bit_width (+ non-overflow check for Shl); signed & k >= width stay conservative",
+        "regression_id": "M224",
+        "mutant_id": "MUT-148",
+        "lean_theorems": ["nat_ushr_mono_and_le", "bv64_ushr_interval_sound", "bv64_ushl_interval_sound", "ushr_k64_rejected_none", "ushl_overflow_rejected_none", "signed_bv64_sshr_neg_counterexample", "bv64_x86_shift_mask64_counterexample"]
+      },
+      "#53": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["platform/raisin_prove_opt/src/prover.rs", "tests/v101/pos_v101_wave21_all_8_issues.rsn", "tests/v101/twins/v101_issue53_var_ne_ok.rsn", "tests/v101/twins/v101_issue53_var_ne_err.rsn"],
+        "summary": "Variable-to-variable BinOp::Ne refinement in refine_edge_guard turns proves_diff(lhs, rhs, 0) into set_diff(lhs, rhs, -1) (and symmetrically)",
+        "regression_id": "M225",
+        "mutant_id": "MUT-147",
+        "lean_theorems": ["var_ne_refines_le_to_lt"]
+      },
+      "#56": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["platform/raisin_prove_opt/src/prover.rs", "tests/v101/pos_v101_wave21_all_8_issues.rsn", "tests/v101/twins/v101_issue56_requires_perm_ok.rsn", "tests/v101/twins/v101_issue56_requires_perm_err.rsn"],
+        "summary": "Intersecting ProofEnv::intersect_interval + propagate_intervals_along_diffs + bounded fixpoint ingest_contracts_fixpoint; all 3! = 6 permutations of 3-clause requires prove identically",
+        "regression_id": "M226",
+        "mutant_id": "MUT-149",
+        "lean_theorems": ["intersect_interval_comm", "intersect_interval_assoc", "ingest_intervals_swap", "ingest_intervals_perm_invariant"]
+      },
+      "#55": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["stdlib/crypto_tls13.rsn", "tests/v101/pos_v101_wave21_all_8_issues.rsn"],
+        "summary": "Added tls13_client_build_hello_ex with wire-validated ALPN (empty=omit, malformed=0), default http/1.1 ALPN in tls13_client_build_hello, EncryptedExtensions ALPN validation against offered ALPN (-36 on mismatch/unsolicited), and public state offset constants + tls13_client_set_x25519_priv / tls13_client_set_session_id helpers",
+        "regression_id": "M227",
+        "mutant_id": "MUT-150"
+      },
+      "#54": {
+        "priority": "P2",
+        "status": "RESOLVED_ON_ZENPI_WAVE21",
+        "files": ["stdlib/json.rsn", "tests/v101/pos_v101_wave21_all_8_issues.rsn"],
+        "summary": "Added complete zero-alloc RFC-8259 slice-offset JSON readers (json_value_end, json_member, json_find, json_number, json_string_copy incl. \\uXXXX & UTF-16 surrogate pairs, json_array_numbers) and streaming writers (json_put_u64, json_put_i64 incl. i64::MIN, json_put_string with full RFC-8259 escaping, json_copy_members_except)",
+        "regression_id": "M228",
+        "mutant_id": "MUT-150"
+      }
+    }
+  },
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "frozen_contract": "formal/Specs/Contracts/V20_22Contracts.lean",
+    "new_proof_module": "formal/Proofs/V20ProverHardening.lean",
+    "master_theorem": "Proofs.V20ProverHardening.v20_all_sound",
+    "v20_public_theorems": 27,
+    "lean_public_theorem_count": 883,
+    "lean_total_theorem_count": 1020,
+    "external_leanchecker_passed": true,
+    "live_conformance_runner_passed": true,
+    "skip_lean_used": false,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 228,
+    "regression_total": 228,
+    "disk_twins_passed": 105,
+    "disk_twins_total": 105,
+    "live_pass_mutants_killed": 150,
+    "live_pass_mutants_total": 150,
+    "mutation_kill": 378,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "x86_64_differential_and_silicon": {
+    "corpus_files_verified": 288,
+    "corpus_pos_files": 184,
+    "corpus_neg_files": 104,
+    "corpus_twins": 104,
+    "refeval_tests_passed": 501,
+    "refeval_traps_passed": 36,
+    "inline_theorems_verified": 786,
+    "profiles_cross_compiled_elf_and_obj": ["scalar", "avx2", "avx512", "dispatch"],
+    "isa_hygiene": "PASS (0 YMM/ZMM in scalar ELF, 0 ZMM in avx2 ELF)",
+    "live_linux_silicon": {
+      "zen4_avx512_host": "sansha@192.168.50.228 (AMD Ryzen 9 7945HX)",
+      "zen4_profiles_executed": ["scalar", "avx2", "avx512", "dispatch"],
+      "zen4_result": "4/4 exit 0",
+      "epyc_avx2_host": "sansha@192.168.50.55 (x86_64 Linux EPYC)",
+      "epyc_profiles_executed": ["scalar", "avx2", "dispatch"],
+      "epyc_result": "3/3 exit 0"
+    }
+  }
+}

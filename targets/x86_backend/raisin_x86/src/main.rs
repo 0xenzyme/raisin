@@ -1349,4 +1349,40 @@ fn c_scale(xs: Slice<f32>, out: inout MutSlice<f32>, cnt: inout u64, tbl: Table<
         let parsed = parse_build_args(&args).unwrap();
         assert!(parsed.features.avx512 && !parsed.features.sha_ni && parsed.symbols);
     }
+
+    #[test]
+    fn wave22_p0_trap04_freeze_no_stack_promo_zero_mseal_and_arrays() {
+        let src = r#"
+module w22_x86_unit;
+struct Row { tag: u64, lanes: [u32; 8] }
+fn freeze_it(a: inout Arena) -> void effect(pure) {
+    a.freeze();
+}
+fn main() -> u64 effect(pure) {
+    let mut ans: u64 = 0u64;
+    // Small <= 2048B arena reaching ArenaFreeze via fn_freezes MUST NOT be stack-promoted!
+    arena small_a(512u64) {
+        let mut s: MutSlice<u8> = small_a.alloc_slice::<u8>(32u64);
+        s[0] = 9u8;
+        freeze_it(small_a);
+        let ro: Slice<u8> = s[0..32];
+        ans = ro[0] as u64;
+    }
+    let mut arr: [u32; 8] = [1u32; 8];
+    arr[3] = 40u32;
+    let r: Row = Row { tag: 1u64, lanes: arr };
+    return ans +% r.tag +% (r.lanes[3] as u64);
+}
+"#;
+        let mut mir = raisin_core::compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        let comp = compile_module_x86(&mir, CpuTarget::Scalar, OptLevel::O3).unwrap();
+        let elf = emit_elf64_exec(&comp).unwrap();
+        assert!(elf.starts_with(b"\x7fELF"));
+        // Verify SYS_mprotect (mov eax, 10 -> b8 0a 00 00 00) is emitted and SYS_mseal (462 -> b8 ce 01 00 00) is NOT!
+        assert!(comp.code.windows(5).any(|w| w == [0xB8, 10, 0, 0, 0]), "ArenaFreeze must emit SYS_mprotect (10)");
+        assert!(!comp.code.windows(5).any(|w| w == [0xB8, 0xCE, 0x01, 0x00, 0x00]), "P0-TRAP-03: ArenaFreeze MUST NOT emit SYS_mseal (462)");
+        // Verify SYS_mmap (9 -> b8 09 00 00 00) is emitted for small_a(512) (P0-TRAP-04: never stack-promoted!)
+        assert!(comp.code.windows(5).any(|w| w == [0xB8, 9, 0, 0, 0]), "P0-TRAP-04: frozen 512B arena must use SYS_mmap, not stack_buf");
+    }
 }

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::compiler::twins::v110_freeze_f02_sneak_ok;
+
+fn freeze_and_read(a: inout Arena, ro: Slice<u8>) -> u8 effect(pure) requires(ro.len >= 1u64) {
+    a.freeze();
+    return ro[0];
+}
+
+fn ok() -> u8 effect(pure) {
+    let mut ans: u8 = 0u8;
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        s[0] = 9u8;
+        let ro: Slice<u8> = s[0..16];
+        ans = freeze_and_read(a, ro);
+    }
+    return ans;
+}

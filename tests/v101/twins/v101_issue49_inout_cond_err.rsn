@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_POSTCONDITION_UNPROVEN")
+module tests::v101::twins::v101_issue49_inout_cond_err;
+
+struct Ctx { keys: MutSlice<u8>, seq: u64 }
+
+fn shrink(sa: inout Ctx) -> void effect(pure)
+    requires(sa.keys.len >= 16u64)
+    ensures(sa.keys.len >= 8u64)
+{
+    sa.keys = sa.keys[0u64..8u64];
+    sa.seq = sa.seq +% 1u64;
+}
+
+fn take_bad(sa: inout Ctx, flag: bool) -> void effect(pure)
+    requires(sa.keys.len >= 16u64)
+    ensures(sa.keys.len >= 16u64)
+{
+    if flag {
+        shrink(sa);
+    }
+}

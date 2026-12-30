@@ -104,7 +104,9 @@ pub fn emit_parallel_moves(asm: &mut X86Asm, raw_moves: &[(Reg, Reg)], scratch: 
 /// including secondary `len_dst` defs on `RodataSlice` and `SubSlice`).
 pub fn for_each_mir_def(inst: &MirInst, mut f: impl FnMut(VReg)) {
     match inst {
-        MirInst::RodataSlice { dst, len_dst, .. } | MirInst::SubSlice { dst, len_dst, .. } => {
+        MirInst::RodataSlice { dst, len_dst, .. }
+        | MirInst::SubSlice { dst, len_dst, .. }
+        | MirInst::ExtentSlice { dst, len_dst, .. } => {
             f(*dst);
             f(*len_dst);
         }
@@ -141,6 +143,13 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ArenaInit { dst, .. }
         | MirInst::ArenaAllocSlice { dst, .. }
         | MirInst::ArenaAllocTable { dst, .. }
+        | MirInst::ExtentPoolInit { dst, .. }
+        | MirInst::ExtentMapRo { dst, .. }
+        | MirInst::ExtentUnmap { dst, .. }
+        | MirInst::ExtentSlice { dst, .. }
+        | MirInst::ArrayInit { dst, .. }
+        | MirInst::ArrayLoad { dst, .. }
+        | MirInst::TableArrayLoad { dst, .. }
         | MirInst::AggregateMake { dst, .. }
         | MirInst::AggregateGet { dst, .. }
         | MirInst::ByteLoadLe { dst, .. }
@@ -156,7 +165,12 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ChaCha20Xor { dst, .. }
         | MirInst::Poly1305Blocks { dst, .. }
         | MirInst::Crc32Slice { dst, .. }
-        | MirInst::AeadChaCha20Poly1305 { dst, .. } => Some(*dst),
+        | MirInst::AeadChaCha20Poly1305 { dst, .. }
+        | MirInst::AesEnc { dst, .. }
+        | MirInst::AesEncLast { dst, .. }
+        | MirInst::AesKeyGen { dst, .. }
+        | MirInst::VaesEnc4 { dst, .. }
+        | MirInst::GhashMul { dst, .. } => Some(*dst),
         MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } | MirInst::Atomic { dst, .. } => *dst,
         MirInst::Store { .. }
         | MirInst::SimdStore { .. }
@@ -164,6 +178,10 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ByteStoreBe { .. }
         | MirInst::ArenaReset { .. }
         | MirInst::ArenaDestroy { .. }
+        | MirInst::ArenaFreeze { .. }
+        | MirInst::ExtentPoolDestroy { .. }
+        | MirInst::ArrayStore { .. }
+        | MirInst::TableArrayStore { .. }
         | MirInst::LeaseEnter { .. }
         | MirInst::LeaseExit { .. }
         | MirInst::DisjointCheck { .. }
@@ -281,6 +299,19 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*inp); f(*in_off); f(*len);
             f(*out); f(*out_off); f(*tag); f(*tag_off);
         }
+        MirInst::AesEnc { state, state_off, rkey, rkey_off, .. }
+        | MirInst::AesEncLast { state, state_off, rkey, rkey_off, .. } => {
+            f(*state); f(*state_off); f(*rkey); f(*rkey_off);
+        }
+        MirInst::AesKeyGen { prev_key, prev_off, out_key, out_off, rcon, .. } => {
+            f(*prev_key); f(*prev_off); f(*out_key); f(*out_off); f(*rcon);
+        }
+        MirInst::VaesEnc4 { blocks, blocks_off, rkey, rkey_off, .. } => {
+            f(*blocks); f(*blocks_off); f(*rkey); f(*rkey_off);
+        }
+        MirInst::GhashMul { acc, acc_off, h, h_off, .. } => {
+            f(*acc); f(*acc_off); f(*h); f(*h_off);
+        }
         MirInst::SimdFma { a, b, c, .. } => {
             f(*a);
             f(*b);
@@ -300,7 +331,52 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*arena);
             f(*len);
         }
-        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => f(*arena),
+        MirInst::ArenaReset { arena, .. }
+        | MirInst::ArenaDestroy { arena, .. }
+        | MirInst::ArenaFreeze { arena, .. } => f(*arena),
+        MirInst::ExtentPoolInit { max_slots, .. } => f(*max_slots),
+        MirInst::ExtentPoolDestroy { pool, .. } => f(*pool),
+        MirInst::ExtentMapRo { pool, slot, fd, len, .. } => {
+            f(*pool);
+            f(*slot);
+            f(*fd);
+            f(*len);
+        }
+        MirInst::ExtentUnmap { pool, slot, .. } => {
+            f(*pool);
+            f(*slot);
+        }
+        MirInst::ExtentSlice { pool, slot, off, len, .. } => {
+            f(*pool);
+            f(*slot);
+            f(*off);
+            f(*len);
+        }
+        MirInst::ArrayInit { elems, .. } => {
+            for &e in elems {
+                f(e);
+            }
+        }
+        MirInst::ArrayLoad { base, index, .. } => {
+            f(*base);
+            f(*index);
+        }
+        MirInst::ArrayStore { base, index, val, .. } => {
+            f(*base);
+            f(*index);
+            f(*val);
+        }
+        MirInst::TableArrayLoad { base, row, index, .. } => {
+            f(*base);
+            f(*row);
+            f(*index);
+        }
+        MirInst::TableArrayStore { base, row, index, val, .. } => {
+            f(*base);
+            f(*row);
+            f(*index);
+            f(*val);
+        }
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
             for &t in targets {
                 f(t);
@@ -656,11 +732,21 @@ pub fn allocate_registers(
                 | MirInst::Atomic { .. }
                 | MirInst::ArenaInit { .. }
                 | MirInst::ArenaDestroy { .. }
+                | MirInst::ArenaFreeze { .. }
+                | MirInst::ExtentPoolInit { .. }
+                | MirInst::ExtentPoolDestroy { .. }
+                | MirInst::ExtentMapRo { .. }
+                | MirInst::ExtentUnmap { .. }
                 | MirInst::Sha256Compress { .. }
                 | MirInst::ChaCha20Xor { .. }
                 | MirInst::Poly1305Blocks { .. }
                 | MirInst::Crc32Slice { .. }
-                | MirInst::AeadChaCha20Poly1305 { .. } => {
+                | MirInst::AeadChaCha20Poly1305 { .. }
+                | MirInst::AesEnc { .. }
+                | MirInst::AesEncLast { .. }
+                | MirInst::AesKeyGen { .. }
+                | MirInst::VaesEnc4 { .. }
+                | MirInst::GhashMul { .. } => {
                     clobbers.push(ClobberPoint {
                         pos,
                         gpr_mask: CALL_CLOBBER_GPRS,
@@ -671,6 +757,7 @@ pub fn allocate_registers(
                 }
                 MirInst::ArenaAllocSlice { .. }
                 | MirInst::ArenaAllocTable { .. }
+                | MirInst::ExtentSlice { .. }
                 | MirInst::DisjointCheck { .. } => {
                     clobbers.push(ClobberPoint {
                         pos,
@@ -832,7 +919,7 @@ pub fn allocate_registers(
             let ok_ty = matches!(
                 f.vreg_types[i],
                 MirType::Prim(PrimType::U8 | PrimType::I32 | PrimType::U32 | PrimType::I64 | PrimType::U64 | PrimType::Bool)
-                | MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
+                | MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_) | MirType::ExtentPool(_)
             );
             let skip_imm = match (const_imm[i], &f.vreg_types[i]) {
                 (Some(v), MirType::Prim(p)) if matches!(p, PrimType::U64 | PrimType::I64) => v <= i32::MAX as u64,

@@ -43,6 +43,10 @@ pub struct CpuFeatures {
     pub pclmul: bool,
     pub vpclmul: bool,
     pub crc32: bool,
+    /// Wave-23 (#7): Hardware AES-NI (`CPUID.1:ECX[25]`).
+    pub aes: bool,
+    /// Wave-23 (#7): Hardware 512-bit 4-block VAES (`CPUID.7.0:ECX[9]` + AVX-512 + AES-NI).
+    pub vaes: bool,
     /// v0.11 (#7): Portable multi-version runtime dispatch via CPUID+XGETBV (`.bss[16]`).
     /// Keeps unguarded code baseline x86-64 SSE2 while allowing explicit SIMD YMM/ZMM inside runtime-guarded kernels.
     pub dispatch: bool,
@@ -58,6 +62,8 @@ impl CpuFeatures {
                 pclmul: false,
                 vpclmul: false,
                 crc32: false,
+                aes: false,
+                vaes: false,
                 dispatch: false,
             },
             CpuTarget::Avx2 => Self {
@@ -67,6 +73,8 @@ impl CpuFeatures {
                 pclmul: true,
                 vpclmul: false,
                 crc32: true,
+                aes: true,
+                vaes: false,
                 dispatch: false,
             },
             CpuTarget::Avx512 => Self {
@@ -76,6 +84,8 @@ impl CpuFeatures {
                 pclmul: true,
                 vpclmul: true,
                 crc32: true,
+                aes: true,
+                vaes: true,
                 dispatch: false,
             },
         }
@@ -90,6 +100,8 @@ impl CpuFeatures {
             pclmul: false,
             vpclmul: false,
             crc32: false,
+            aes: false,
+            vaes: false,
             dispatch: true,
         }
     }
@@ -112,11 +124,15 @@ impl CpuFeatures {
             | ((self.vpclmul as u32) << 4)
             | ((self.crc32 as u32) << 5)
             | ((self.dispatch as u32) << 6)
+            | ((self.aes as u32) << 9)
+            | ((self.vaes as u32) << 10)
     }
 
-    /// 6-bit hardware ISA mask returned by `cpu::runtime_caps()` (bits 0..5).
+    /// 11-bit hardware ISA mask returned by `cpu::runtime_caps()` (bits 0..5, 9=AES-NI, 10=VAES).
     pub const fn hw_bits(self) -> u64 {
-        (self.bits() & 0x3F) as u64
+        ((self.bits() & 0x3F) as u64)
+            | ((self.aes as u64) << 9)
+            | ((self.vaes as u64) << 10)
     }
 
     pub fn apply_spec(&mut self, spec: &str) -> Result<(), String> {
@@ -137,6 +153,7 @@ impl CpuFeatures {
                     if !enable {
                         self.avx512 = false;
                         self.vpclmul = false;
+                        self.vaes = false;
                     }
                 }
                 "avx512" | "avx512f" => {
@@ -146,6 +163,7 @@ impl CpuFeatures {
                         self.crc32 = true;
                     } else {
                         self.vpclmul = false;
+                        self.vaes = false;
                     }
                 }
                 "pclmul" | "pclmulqdq" => {
@@ -161,10 +179,24 @@ impl CpuFeatures {
                         self.pclmul = true;
                     }
                 }
+                "aes" | "aesni" | "aes_ni" => {
+                    self.aes = enable;
+                    if !enable {
+                        self.vaes = false;
+                    }
+                }
+                "vaes" => {
+                    self.vaes = enable;
+                    if enable {
+                        self.aes = true;
+                        self.avx512 = true;
+                        self.avx2 = true;
+                    }
+                }
                 "crc32" | "sse4_2" | "sse4.2" => self.crc32 = enable,
                 _ => {
                     return Err(format!(
-                        "unknown CPU feature `{}` (expected sha|avx2|avx512|pclmul|vpclmul|crc32)",
+                        "unknown CPU feature `{}` (expected sha|avx2|avx512|pclmul|vpclmul|crc32|aes|vaes)",
                         name
                     ));
                 }
@@ -185,6 +217,8 @@ impl CpuFeatures {
             let mut has_pclmul = false;
             let mut has_vpclmul = false;
             let mut has_sse42 = false;
+            let mut has_aes = false;
+            let mut has_vaes = false;
             for line in info.lines() {
                 if let Some(rest) = line.strip_prefix("flags") {
                     if let Some((_, rhs)) = rest.split_once(':') {
@@ -199,6 +233,8 @@ impl CpuFeatures {
                                 "pclmulqdq" => has_pclmul = true,
                                 "vpclmulqdq" => has_vpclmul = true,
                                 "sse4_2" => has_sse42 = true,
+                                "aes" => has_aes = true,
+                                "vaes" => has_vaes = true,
                                 _ => {}
                             }
                         }
@@ -214,6 +250,8 @@ impl CpuFeatures {
                 pclmul: has_pclmul,
                 vpclmul: avx512 && has_vpclmul,
                 crc32: has_sse42,
+                aes: has_aes,
+                vaes: avx512 && has_aes && has_vaes,
                 dispatch: false,
             };
             return (feats.effective_target(), feats);
@@ -225,15 +263,17 @@ impl CpuFeatures {
     pub fn format_summary(self) -> String {
         if self.dispatch {
             format!(
-                "dispatch=1 avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={}",
+                "dispatch=1 avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={} aes={} vaes={}",
                 self.avx512 as u8, self.avx2 as u8, self.sha_ni as u8,
-                self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8
+                self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8,
+                self.aes as u8, self.vaes as u8
             )
         } else {
             format!(
-                "avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={}",
+                "avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={} aes={} vaes={}",
                 self.avx512 as u8, self.avx2 as u8, self.sha_ni as u8,
-                self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8
+                self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8,
+                self.aes as u8, self.vaes as u8
             )
         }
     }
@@ -1321,7 +1361,9 @@ impl X86Asm {
         let lbl_no_avx512 = self.new_label();
         let lbl_no_vpclmul = self.new_label();
         let lbl_no_f16c = self.new_label();
+        let lbl_no_aes = self.new_label();
         let lbl_no_vnni = self.new_label();
+        let lbl_no_vaes = self.new_label();
         let lbl_no_bf16 = self.new_label();
 
         self.push(Reg::Rbx);
@@ -1357,6 +1399,12 @@ impl X86Asm {
         self.jcc(Cond::E, lbl_no_f16c);
         self.alu_ri_w(1, Reg::R8, 64, true);       // or r8, 64 (F16C)
         self.bind_label(lbl_no_f16c);
+        // Wave-23 (#7): ECX[25]: AES-NI (bit 9 = 512)
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 25, false);
+        self.jcc(Cond::E, lbl_no_aes);
+        self.alu_ri_w(1, Reg::R8, 512, true);      // or r8, 512 (AES-NI)
+        self.bind_label(lbl_no_aes);
         // Check OSXSAVE (27) + AVX (28) + FMA (12) = 0x1800_1000 before executing XGETBV!
         self.mov_rr32(Reg::Rdx, Reg::Rcx);
         self.alu_ri_w(4, Reg::Rdx, 0x1800_1000u32 as i32, false);
@@ -1421,6 +1469,15 @@ impl X86Asm {
         self.jcc(Cond::E, lbl_no_vnni);
         self.alu_ri_w(1, Reg::R8, 128, true);      // or r8, 128 (AVX512_VNNI)
         self.bind_label(lbl_no_vnni);
+        // Wave-23 (#7): VAES: Leaf 7 subleaf 0 ECX[9] && AES-NI (r8 & 512) && AVX-512 (bit 10 = 1024)
+        self.mov_rr32(Reg::Rdx, Reg::Rcx);
+        self.alu_ri_w(4, Reg::Rdx, 1 << 9, false);
+        self.jcc(Cond::E, lbl_no_vaes);
+        self.mov_rr32(Reg::Rdx, Reg::R8);
+        self.alu_ri_w(4, Reg::Rdx, 512, false);
+        self.jcc(Cond::E, lbl_no_vaes);
+        self.alu_ri_w(1, Reg::R8, 1024, true);     // or r8, 1024 (VAES)
+        self.bind_label(lbl_no_vaes);
         // AVX512_BF16: Leaf 7 subleaf 1 EAX[5] (bit 8 = 256, only if EAX(subleaf 0) >= 1)
         self.mov_ri64(Reg::Rax, 7);
         self.xor_rr32(Reg::Rcx, Reg::Rcx);
@@ -1441,6 +1498,30 @@ impl X86Asm {
         self.pop(Reg::R9);
         self.pop(Reg::R8);
         self.pop(Reg::Rbx);
+    }
+
+    /// Baseline 2-byte `test al, imm8` (`A8 ib`): tests bits in `al` without modifying any register!
+    pub fn test_al_imm8(&mut self, imm: u8) {
+        self.emit(0xA8);
+        self.emit(imm);
+    }
+
+    /// Load cached 11-bit runtime CPUID+XGETBV mask into `rax` (from `.bss[16]`),
+    /// preserving EVERY GPR except `rax` (hot path: 3 insns; cold miss pushes/pops `rcx, rdx`).
+    pub fn emit_load_dispatch_caps_rax_preserve(&mut self) {
+        let lbl_ok = self.new_label();
+        self.mov_load64_rip_bss(Reg::Rax, 16);
+        self.test_rr(Reg::Rax, Reg::Rax);
+        self.jcc(Cond::L, lbl_ok);
+        self.push(Reg::Rcx);
+        self.push(Reg::Rdx);
+        self.emit_runtime_cpuid_probe();
+        self.mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000u64);
+        self.or_rr(Reg::Rcx, Reg::Rax);
+        self.mov_store64_rip_bss(16, Reg::Rcx);
+        self.pop(Reg::Rdx);
+        self.pop(Reg::Rcx);
+        self.bind_label(lbl_ok);
     }
     pub fn ucomiss(&mut self, a: u8, b: u8) {
         self.rex(false, (a >> 3) & 1, 0, (b >> 3) & 1);
@@ -1816,6 +1897,22 @@ impl X86Asm {
         self.emit(imm8);
     }
 
+    /// Wave-23 (#7): AVX-512 4-block VAES encryption round: `vaesenc zmm_dst, zmm_src1, zmm_src2`
+    /// Encoding: `EVEX.512.66.0F38.WIG DC /r`
+    pub fn vaesenc_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(2, 1, 2, false, dst, src1, src2, 0, false);
+        self.emit(0xDC);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// Wave-23 (#7): AVX-512 4-block VAES final encryption round: `vaesenclast zmm_dst, zmm_src1, zmm_src2`
+    /// Encoding: `EVEX.512.66.0F38.WIG DD /r`
+    pub fn vaesenclast_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(2, 1, 2, false, dst, src1, src2, 0, false);
+        self.emit(0xDD);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
     /// AVX-512 512-bit bitwise XOR: `vpxorq zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F.W1 EF /r`)
     pub fn vpxorq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
         self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
@@ -1993,6 +2090,51 @@ impl X86Asm {
         self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
         self.emit(0x0F); self.emit(0xDB);
         self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SSE2 bitwise OR: `por dst, src` (`66 [REX] 0F EB /r`)
+    pub fn por_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0xEB);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SSE2 packed 64-bit shift left: `psllq dst, imm8` (`66 [REX] 0F 73 /6 ib`)
+    pub fn psllq_imm_xmm(&mut self, dst: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, (dst >> 3) & 1);
+        self.emit(0x0F); self.emit(0x73);
+        self.emit(0xC0 | (6 << 3) | (dst & 7));
+        self.emit(imm8);
+    }
+    /// SSE2 packed 64-bit shift right logical: `psrlq dst, imm8` (`66 [REX] 0F 73 /2 ib`)
+    pub fn psrlq_imm_xmm(&mut self, dst: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, (dst >> 3) & 1);
+        self.emit(0x0F); self.emit(0x73);
+        self.emit(0xC0 | (2 << 3) | (dst & 7));
+        self.emit(imm8);
+    }
+    /// Wave-23 (#7): Hardware AES-NI standard encryption round: `aesenc dst, src` (`66 [REX] 0F 38 DC /r`)
+    pub fn aesenc_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x38); self.emit(0xDC);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// Wave-23 (#7): Hardware AES-NI final encryption round: `aesenclast dst, src` (`66 [REX] 0F 38 DD /r`)
+    pub fn aesenclast_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x38); self.emit(0xDD);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// Wave-23 (#7): Hardware AES-NI round-key assist: `aeskeygenassist dst, src, imm8` (`66 [REX] 0F 3A DF /r ib`)
+    pub fn aeskeygenassist_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x3A); self.emit(0xDF);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit(imm8);
     }
     /// SSE2 byte-shift right: `psrldq dst, imm8` (`66 [REX] 0F 73 /3 ib`)
     pub fn psrldq_xmm(&mut self, dst: u8, imm8: u8) {

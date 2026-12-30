@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v1.2-pi — Freestanding <= 96 KiB Static UDS-PTY Thin Attach Client (`raisin-pi-attach`)
+module raisin_pi_attach;
+import stdlib::os;
+
+theorem attach_buf_4k : (4 * 1024) == 4096 := by refl;
+
+@verify(checked)
+fn att_eq(a: Slice<u8>, alen: u64, b: Slice<u8>) -> bool effect(pure) {
+    if alen != b.len || alen > a.len { return false; }
+    for i in 0..alen {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+@verify(checked)
+fn attach_self_test() -> u64 effect(io) {
+    arena a(4096u64) {
+        let mut old_m: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        if os::os_suppress_sigpipe(old_m) != 0i64 { return 1u64; }
+        let epfd: i64 = os::os_epoll_create();
+        if epfd < 0i64 { return 2u64; }
+        let lfd: i64 = os::os_unix_listen("/tmp/raisin_pi_attach_self.sock", 4u32);
+        if lfd < 0i64 { let _c: i64 = os::os_fd_close(epfd); return 3u64; }
+        let cfd: i64 = os::os_unix_connect("/tmp/raisin_pi_attach_self.sock");
+        let afd: i64 = os::os_unix_accept(lfd);
+        if cfd < 0i64 || afd < 0i64 { return 4u64; }
+        if os::os_fd_write(cfd, "ATTACH_PING", 0u64, 11u64) != 11i64 { return 5u64; }
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        if os::os_fd_read(afd, buf, 0u64, 64u64) != 11i64 { return 6u64; }
+        if !att_eq(buf, 11u64, "ATTACH_PING") { return 7u64; }
+        let _c1: i64 = os::os_fd_close(afd);
+        let _c2: i64 = os::os_fd_close(cfd);
+        let _c3: i64 = os::os_fd_close(lfd);
+        let _c4: i64 = os::os_fd_close(epfd);
+    }
+    return 0u64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    let argc: u64 = os::arg_count();
+    if argc <= 1u64 {
+        return attach_self_test();
+    }
+    arena a(8192u64) {
+        let mut old_m: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        let _sm: i64 = os::os_suppress_sigpipe(old_m);
+
+        let mut arg1: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let l1: i64 = os::arg_copy(1u64, arg1);
+        if l1 <= 0i64 { return 1u64; }
+        if att_eq(arg1, l1 as u64, "--self-test") {
+            let rc: u64 = attach_self_test();
+            if rc == 0u64 {
+                let _p: i64 = os::os_print("RAISIN_PI_ATTACH_OK\n");
+            }
+            return rc;
+        }
+
+        // Connect to AF_UNIX Zygote socket and relay bidirectional PTY/stdin bytes via epoll
+        let sock_fd: i64 = os::os_unix_connect(arg1[0..(l1 as u64)]);
+        if sock_fd < 0i64 { return 2u64; }
+
+        let mut is_ping: bool = false;
+        if argc >= 3u64 {
+            let mut arg2: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+            let l2: i64 = os::arg_copy(2u64, arg2);
+            if l2 > 0i64 && att_eq(arg2, l2 as u64, "--ping") { is_ping = true; }
+        }
+
+        let epfd: i64 = os::os_epoll_create();
+        if epfd < 0i64 { let _c: i64 = os::os_fd_close(sock_fd); return 3u64; }
+        let _ec: i64 = os::os_epoll_ctl(epfd, os::EPOLL_CTL_ADD, sock_fd, os::EPOLLIN | os::EPOLLHUP | os::EPOLLRDHUP, 1u64);
+
+        let mut io_buf: MutSlice<u8> = a.alloc_slice::<u8>(4096u64);
+        let mut ev_out: MutSlice<u32> = a.alloc_slice::<u32>(4u64);
+        let mut data_out: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+
+        if is_ping {
+            let _w: i64 = os::os_fd_write(sock_fd, "PING\n", 0u64, 5u64);
+            let nr: i64 = os::os_epoll_wait(epfd, ev_out, data_out, 4u64, 2000i64);
+            if nr > 0i64 {
+                let n: i64 = os::os_fd_read(sock_fd, io_buf, 0u64, 4096u64);
+                if n > 0i64 {
+                    let _out: i64 = os::os_print(io_buf[0..(n as u64)]);
+                }
+            }
+        } else {
+            let mut iters: u64 = 0u64;
+            while iters < 256u64 {
+                let sin: i64 = os::os_stdin_read_timeout(10u64, io_buf);
+                if sin > 0i64 {
+                    let _w: i64 = os::os_fd_write(sock_fd, io_buf, 0u64, sin as u64);
+                }
+                let nr: i64 = os::os_epoll_wait(epfd, ev_out, data_out, 4u64, 10i64);
+                if nr > 0i64 {
+                    let n: i64 = os::os_fd_read(sock_fd, io_buf, 0u64, 4096u64);
+                    if n <= 0i64 { break; }
+                    let _out: i64 = os::os_print(io_buf[0..(n as u64)]);
+                }
+                iters = iters +% 1u64;
+            }
+        }
+        let _c1: i64 = os::os_fd_close(epfd);
+        let _c2: i64 = os::os_fd_close(sock_fd);
+    }
+    return 0u64;
+}

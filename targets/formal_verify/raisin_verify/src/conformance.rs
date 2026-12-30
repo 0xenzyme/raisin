@@ -652,6 +652,44 @@ pub fn run_conformance(formal_dir: &Path) -> Result<ConformanceReport, String> {
         ));
     }
 
+    // Wave-22 (`VER-023`): Also execute shared cross-repo `verify/conformance/slab_abi_v1.tsv`
+    // (`28/28` vectors) live against frozen `Specs.Contracts.V20_22Contracts` via `Proofs.V21ExtentAndSlabAbi`!
+    if let Some(repo_root) = formal_dir.parent() {
+        let tsv_path = repo_root.join("verify/conformance/slab_abi_v1.tsv");
+        let v21_proof = formal_dir.join("Proofs/V21ExtentAndSlabAbi.lean");
+        if tsv_path.is_file() && v21_proof.is_file() {
+            let lake_bin = find_lake_bin();
+            let tmp_lean = std::env::temp_dir().join(format!(
+                "raisin_slab_tsv_conf_{}.lean",
+                std::process::id()
+            ));
+            let driver = format!(
+                "import Proofs.V21ExtentAndSlabAbi\ndef main : IO UInt32 := Proofs.V21ExtentAndSlabAbi.verifySlabAbiTsvFile \"{}\"\n",
+                tsv_path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            fs::write(&tmp_lean, driver)
+                .map_err(|e| format!("write {}: {}", tmp_lean.display(), e))?;
+            let out = Command::new(&lake_bin)
+                .args(["env", "lean", "--run"])
+                .arg(&tmp_lean)
+                .current_dir(formal_dir)
+                .output()
+                .map_err(|e| format!("spawn {} for slab_abi_v1.tsv: {}", lake_bin, e))?;
+            let _ = fs::remove_file(&tmp_lean);
+            let sout = String::from_utf8_lossy(&out.stdout);
+            let serr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() || !sout.contains("SLAB_ABI_TSV_OK checked=28/28") {
+                report.mismatches.push(format!(
+                    "slab_abi_v1.tsv Lean 4 conformance failed: stdout=`{}` stderr=`{}`",
+                    sout.trim(),
+                    serr.trim()
+                ));
+            } else {
+                report.total_cases += 28;
+            }
+        }
+    }
+
     Ok(report)
 }
 

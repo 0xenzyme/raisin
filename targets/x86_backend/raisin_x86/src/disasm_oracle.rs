@@ -1655,4 +1655,132 @@ fn main() -> i32 effect(io) {
         assert!(dis.contains("syscall"), "missing SYS_clone/SYS_futex/SYS_exit:\n{}", dis);
         assert!(dis.contains("cpuid"), "missing extended CPUID:\n{}", dis);
     }
+
+    #[test]
+    fn oracle_verifies_v120_wave23_aesni_vaes_vpclmul_and_scalar_hygiene() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::elf64::emit_elf64_obj;
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        // 1. Exact byte-encoding oracle for Wave-23 (#7) AES-NI + 4-block VAES + PCLMUL/VPCLMUL instructions
+        let mut a = X86Asm::new();
+        a.aesenc_xmm(0, 1);
+        a.aesenclast_xmm(2, 3);
+        a.aeskeygenassist_xmm(4, 5, 0x01);
+        a.vaesenc_zmm(0, 0, 1);
+        a.vaesenclast_zmm(2, 2, 3);
+        a.pclmulqdq_xmm(4, 7, 0x01);
+        a.vpclmulqdq_zmm(0, 0, 1, 0x00);
+        a.por_xmm(0, 2);
+        a.psllq_imm_xmm(0, 1);
+        a.psrlq_imm_xmm(4, 63);
+        a.vzeroupper();
+        a.ret();
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v120_aes");
+        let dis = disassemble_and_check_clean(&obj, "v120_aes").join("\n");
+        for tok in ["aesenc", "aesenclast", "aeskeygenassist", "vaesenc", "vaesenclast", "pclmulqdq", "vpclmulqdq", "psllq", "psrlq"] {
+            assert!(dis.contains(tok), "Wave-23 disasm missing `{}`:\n{}", tok, dis);
+        }
+
+        // 2. End-to-end ISA hygiene across scalar / avx2 / avx512 / dispatch
+        let src = r#"
+module m_v120_aes;
+@verify(checked)
+fn test_ops() -> i64 effect(pure) {
+    arena a(4096u64) {
+        let mut st: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let mut rk: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let mut rk2: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let _r0: i64 = crypto::aes_keygen(rk, 0u64, rk2, 0u64, 1u8);
+        let _r1: i64 = crypto::aes_enc(st, 0u64, rk2, 0u64);
+        let _r2: i64 = crypto::aes_enc_last(st, 0u64, rk2, 0u64);
+        let _r3: i64 = crypto::vaes_enc4(st, 0u64, rk2, 0u64);
+        let _r4: i64 = crypto::vaes_enc4_last(st, 0u64, rk2, 0u64);
+        let _r5: i64 = crypto::ghash_mul(st, 0u64, rk2, 0u64);
+        return _r0 +% _r1 +% _r2 +% _r3 +% _r4 +% _r5;
+    }
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        let ps = prove_module(&mut mir).unwrap();
+        assert_eq!(ps.unproven_ops, 0);
+        optimize_module(&mut mir, OptLevel::O2);
+
+        let cm_sc = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Scalar), OptLevel::O2).unwrap();
+        let d_sc = disassemble_and_check_clean(&emit_elf64_obj(&cm_sc), "aes_scalar").join("\n");
+        for bad in ["aesenc", "vaes", "pclmul", "ymm", "zmm"] {
+            assert!(!d_sc.contains(bad), "scalar AES leaked `{}`:\n{}", bad, d_sc);
+        }
+
+        let cm_a2 = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Avx2), OptLevel::O2).unwrap();
+        let d_a2 = disassemble_and_check_clean(&emit_elf64_obj(&cm_a2), "aes_avx2").join("\n");
+        assert!(d_a2.contains("aesenc") && d_a2.contains("aeskeygenassist") && d_a2.contains("pclmulqdq"));
+        assert!(!d_a2.contains("zmm") && !d_a2.contains("vaesenc"), "avx2 AES must not emit ZMM/VAES:\n{}", d_a2);
+
+        let cm_512 = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Avx512), OptLevel::O2).unwrap();
+        let d_512 = disassemble_and_check_clean(&emit_elf64_obj(&cm_512), "aes_avx512").join("\n");
+        assert!(d_512.contains("vaesenc") && d_512.contains("vaesenclast") && d_512.contains("vpclmulqdq"));
+
+        let cm_dp = compile_module_x86_with_features(&mir, CpuFeatures::dispatch(), OptLevel::O2).unwrap();
+        let d_dp = disassemble_and_check_clean(&emit_elf64_obj(&cm_dp), "aes_dispatch").join("\n");
+        assert!(d_dp.contains("cpuid") && d_dp.contains("vaesenc") && d_dp.contains("aesenc") && d_dp.contains("vpclmulqdq") && d_dp.contains("pclmulqdq"));
+    }
+
+    #[test]
+    fn oracle_verifies_true_dispatch_all_kernels_and_zero_unguarded_vzeroupper() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::elf64::emit_elf64_obj;
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        let src = r#"
+module m_true_dispatch;
+@verify(checked)
+fn test_all() -> u64 effect(pure) {
+    arena a(16384u64) {
+        let mut st: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let mut rk: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut nonce: MutSlice<u8> = a.alloc_slice::<u8>(12u64);
+        let mut aad: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(2048u64);
+        let mut out: MutSlice<u8> = a.alloc_slice::<u8>(2048u64);
+        let mut tag: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let mut poly: MutSlice<u8> = a.alloc_slice::<u8>(48u64);
+        let r0: i64 = crypto::sha256_compress(st, buf, 0u64, 2u64);
+        let r1: i64 = crypto::chacha20_xor(rk, nonce, 1u32, buf, 0u64, out, 0u64, 256u64);
+        let r2: i64 = crypto::poly1305_blocks(poly, buf, 0u64, 32u64, 1u64);
+        let r3: i64 = crypto::aead_chacha20_poly1305_seal(rk, 0u64, nonce, 0u64, aad, 0u64, 12u64, buf, 0u64, 256u64, out, 0u64, tag, 0u64);
+        let r4: i64 = crypto::aead_chacha20_poly1305_open(rk, 0u64, nonce, 0u64, aad, 0u64, 12u64, out, 0u64, 256u64, buf, 0u64, tag, 0u64);
+        let c1: u32 = crc::crc32c_slice(0u32, buf, 0u64, 1024u64);
+        let c2: u32 = crc::crc32_ieee(0u32, buf, 0u64, 128u64);
+        let c3: u32 = crc32c_u64(c1, 0x123456789abcdef0u64);
+        let m: u64 = simd::eq_mask_u8(buf, 0u64, 0u8);
+        let r5: i64 = crypto::vaes_enc4(st, 0u64, rk, 0u64);
+        let r6: i64 = crypto::ghash_mul(st, 0u64, rk, 0u64);
+        return (r0 +% r1 +% r2 +% r3 +% r4 +% r5 +% r6) as u64 +% (c1 as u64) +% (c2 as u64) +% (c3 as u64) +% m;
+    }
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        let ps = prove_module(&mut mir).unwrap();
+        assert_eq!(ps.unproven_ops, 0);
+        optimize_module(&mut mir, OptLevel::O2);
+
+        // 1. `--cpu scalar`: ZERO SSE4.2 / AVX / AVX-512 / SHA-NI / AES-NI / PCLMUL / vzeroupper!
+        let cm_sc = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Scalar), OptLevel::O2).unwrap();
+        let d_sc = disassemble_and_check_clean(&emit_elf64_obj(&cm_sc), "true_dispatch_scalar").join("\n");
+        for bad in ["sha256", "crc32", "pclmul", "aesenc", "vaes", "vprold", "vpmuludq", "vpcmpeqb", "vzeroupper", "ymm", "zmm"] {
+            assert!(!d_sc.contains(bad), "scalar leaked `{}`:\n{}", bad, d_sc);
+        }
+
+        // 2. `--cpu dispatch`: MUST emit ALL hardware fast-paths AND keep `used_avx == false` (no unguarded epilogue vzeroupper!)
+        let cm_dp = compile_module_x86_with_features(&mir, CpuFeatures::dispatch(), OptLevel::O2).unwrap();
+        for fi in &cm_dp.funcs {
+            assert!(!fi.used_avx, "dispatch fn `{}` must not set used_avx (each AVX arm does its own vzeroupper!)", fi.name);
+        }
+        let d_dp = disassemble_and_check_clean(&emit_elf64_obj(&cm_dp), "true_dispatch_all").join("\n");
+        for want in ["cpuid", "sha256rnds2", "vprold", "vpmuludq", "vpclmulqdq", "pclmulqdq", "crc32", "vaesenc", "aesenc", "vpmovmskb", "vpcmpeqb", "vzeroupper"] {
+            assert!(d_dp.contains(want), "dispatch missing hardware fast-path `{}`!", want);
+        }
+    }
 }

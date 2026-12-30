@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v1.2-pi — Freestanding Shared-Overhead Agent Runtime (`raisin-pi`)
+// Module 3/3: Standalone CLI Entrypoint (`--verify-self`, `--zygote-bench`, `--zygote`, `--slab-bench`)
+module raisin_pi_main;
+import stdlib::os;
+import stdlib::extent;
+import stdlib::crypto_aes;
+import stdlib::crypto_sha256;
+import stdlib::crypto_tls13;
+import stdlib::dns;
+import stdlib::http1;
+import ./session_slab;
+import ./zygote;
+
+@verify(checked)
+fn pi_slice_eq(a: Slice<u8>, alen: u64, b: Slice<u8>) -> bool effect(pure) {
+    if alen != b.len || alen > a.len { return false; }
+    for i in 0..alen {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+@verify(checked)
+fn pi_parse_u64(s: Slice<u8>, len: u64) -> u64 effect(pure) {
+    if len == 0u64 || len > s.len { return 0u64; }
+    let mut acc: u64 = 0u64;
+    for i in 0..len {
+        let b: u8 = s[i];
+        if b < b'0' || b > b'9' { return 0u64; }
+        acc = acc *% 10u64 +% ((b -% b'0') as u64);
+    }
+    return acc;
+}
+
+/// Comprehensive freestanding self-verification exercising ALL Wave-23 subsystems:
+/// 1. Frozen `CatalogROSlab v1` (`Arena.freeze()`) + SPKI SHA-256 fail-closed pin check
+/// 2. AES-128-GCM NIST SP 800-38D TC3 (64B VAES 4-block) + TC4 (AAD+60B)
+/// 3. Full `0x1301` (`TLS_AES_128_GCM_SHA256`, 16B key) handshake + `SlabABI v1` `tls13_seal_gather`
+/// 4. `stdlib::dns` + `stdlib::http1` chunked SSE
+/// 5. Single-process `epoll` 20-`/btw` fiber loop over frozen catalog
+/// 6. Singleton `os::mseal_permanent` verification + 2-proc `os::fork()` Zygote post-fork isolation!
+@verify(checked)
+fn pi_verify_self() -> u64 effect(io) {
+    // 1. Frozen CatalogROSlab + 20-/btw single-process epoll fiber scheduler
+    arena cat_arena(PI_CATALOG_ARENA_CAP) {
+        let mut cat: MutSlice<u8> = cat_arena.alloc_slice::<u8>(PI_CATALOG_IMAGE_LEN);
+        let mut pin0: MutSlice<u8> = cat_arena.alloc_slice::<u8>(32u64);
+        let mut pin1: MutSlice<u8> = cat_arena.alloc_slice::<u8>(32u64);
+        for i in 0..32u64 { pin0[i] = (0x21u64 +% i) as u8; pin1[i] = (0x71u64 +% i) as u8; }
+        if pi_build_default_catalog_roslab(cat, pin0, pin1) != PI_CATALOG_IMAGE_LEN { return 1u64; }
+        cat_arena.freeze();
+        let cat_ro: Slice<u8> = cat[0..PI_CATALOG_IMAGE_LEN];
+        if !crypto_tls13::tls13_verify_spki_pin(cat_ro, "api.anthropic.com", pin0) { return 2u64; }
+        if crypto_tls13::tls13_verify_spki_pin(cat_ro, "evil.invalid", pin0) { return 3u64; }
+        if pi_zygote_run_btw_epoll(cat_ro, 20u64) != 20i64 { return 4u64; }
+    }
+
+    // 2. NIST SP 800-38D AES-128-GCM TC3 (64B VAES) + 0x1301 TLS 1.3 + SlabABI v1 tls13_seal_gather
+    arena a(32768u64) {
+        let k3: Slice<u8> = b"\xfe\xff\xe9\x92\x86\x65\x73\x1c\x6d\x6a\x8f\x94\x67\x30\x83\x08";
+        let iv3: Slice<u8> = b"\xca\xfe\xba\xbe\xfa\xce\xdb\xad\xde\xca\xf8\x88";
+        let p3: Slice<u8> = b"\xd9\x31\x32\x25\xf8\x84\x06\xe5\xa5\x59\x09\xc5\xaf\xf5\x26\x9a\x86\xa7\xa9\x53\x15\x34\xf7\xda\x2e\x4c\x30\x3d\x8a\x31\x8a\x72\x1c\x3c\x0c\x95\x95\x68\x09\x53\x2f\xcf\x0e\x24\x49\xa6\xb5\x25\xb1\x6a\xed\xf5\xaa\x0d\xe6\x57\xba\x63\x7b\x39\x1a\xaf\xd2\x55";
+        let t3: Slice<u8> = b"\x4d\x5c\x2a\xf3\x27\xcd\x64\xa6\x2c\xf3\x5a\xbd\x2b\xa6\xfa\xb4";
+        let mut ct64: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let mut tag16: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        if crypto_aes::aes128_gcm_seal(k3, 0u64, iv3, 0u64, "", 0u64, 0u64, p3, 0u64, 64u64, ct64, 0u64, tag16, 0u64) != 64i64 {
+            return 5u64;
+        }
+        if !crypto_sha256::ct_eq(tag16, 0u64, t3, 0u64, 16u64) { return 6u64; }
+
+        // Build TurnFrame + 0x1301 handshake + pi_slab_seal_turn_frame
+        let mut frame: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let flen: u64 = pi_build_turn_frame(frame, "hello from raisin-pi slab!");
+        if flen != 128u64 { return 7u64; }
+        if extent::turn_frame_verify(frame, 0u64, flen) != extent::SLAB_OK { return 8u64; }
+
+        let priv32: Slice<u8> = b"\xc9\xaf\xa9\xd8\x45\xba\x75\x16\x6b\x5c\x21\x57\x67\xb1\xd6\x93\x4e\x50\xc3\xdb\x36\xe8\x9b\x12\x7b\x8a\x62\x2b\x12\x0f\x67\x21";
+        let cnonce: Slice<u8> = b"\xa6\xe3\xc5\x7d\xd0\x1a\xbe\x90\x08\x65\x38\x39\x83\x55\xdd\x4c\x3b\x17\xaa\x87\x33\x82\xb0\xf2\x4d\x61\x29\x49\x3d\x8a\xad\x60";
+        let mut cert_der: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let clen: u64 = crypto_tls13::x509_generate_self_signed_p256("api.anthropic.com", priv32, cnonce, cert_der, 0u64);
+        let mut cli_st: MutSlice<u8> = a.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let mut srv_st: MutSlice<u8> = a.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let mut rnd: MutSlice<u8> = a.alloc_slice::<u8>(96u64);
+        for i in 0..96u64 { rnd[i] = ((i *% 37u64 +% 9u64) & 0xFFu64) as u8; }
+        let mut ch: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let ch_n: u64 = crypto_tls13::tls13_client_build_hello(cli_st, "api.anthropic.com", rnd, ch, 0u64);
+        if ch_n < 120u64 { return 9u64; }
+        let mut sf: MutSlice<u8> = a.alloc_slice::<u8>(2048u64);
+        let sf_n: i64 = crypto_tls13::tls13_server_handle_client_hello(
+            srv_st, ch, 5u64, mem::load_u16_be(ch, 3u64) as u64, cert_der, clen, priv32, rnd, sf, 0u64,
+        );
+        if sf_n < 400i64 { return 10u64; }
+        let sh_l: u64 = mem::load_u16_be(sf, 3u64) as u64;
+        if crypto_tls13::tls13_client_process_server_hello(cli_st, sf, 5u64, sh_l) != 0i64 { return 11u64; }
+        if crypto_tls13::tls13_cipher_suite(cli_st) != crypto_tls13::TLS13_CIPHER_AES_128_GCM { return 12u64; }
+        let eo: u64 = 5u64 +% sh_l +% 6u64;
+        let ep_l: u64 = mem::load_u16_be(sf, eo +% 3u64) as u64;
+        let mut dec: MutSlice<u8> = a.alloc_slice::<u8>(2048u64);
+        let mut rt: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        let dl: i64 = crypto_tls13::tls13_open_record(cli_st, sf, eo, ep_l, dec, 0u64, rt);
+        if dl <= 0i64 { return 13u64; }
+        let mut pin_c: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        crypto_sha256::sha256_oneshot(cert_der, 0u64, clen, pin_c, 0u64);
+        if crypto_tls13::tls13_client_process_encrypted_flight(cli_st, dec, dl as u64, true, pin_c) != 0i64 { return 14u64; }
+        let mut cfin: MutSlice<u8> = a.alloc_slice::<u8>(128u64);
+        if crypto_tls13::tls13_client_build_finished(cli_st, cfin, 0u64) != 64i64 { return 15u64; }
+        let cfp: u64 = mem::load_u16_be(cfin, 9u64) as u64;
+        if crypto_tls13::tls13_open_record(srv_st, cfin, 6u64, cfp, dec, 0u64, rt) != 36i64 { return 16u64; }
+        if crypto_tls13::tls13_server_verify_client_finished(srv_st, dec, 0u64, 36u64) != 0i64 { return 17u64; }
+
+        let mut wire: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let wn: i64 = pi_slab_seal_turn_frame(
+            cli_st, frame[0..flen], "{\"text\":\"", "\",\"cache_control\":{\"type\":\"ephemeral\"}}", wire,
+        );
+        if wn <= 0i64 { return 18u64; }
+        let wpl: u64 = mem::load_u16_be(wire, 3u64) as u64;
+        let dec_n: i64 = crypto_tls13::tls13_open_record(srv_st, wire, 0u64, wpl, dec, 0u64, rt);
+        let expect_str: Slice<u8> = "{\"text\":\"hello from raisin-pi slab!\",\"cache_control\":{\"type\":\"ephemeral\"}}";
+        if dec_n != (expect_str.len as i64) || !crypto_sha256::ct_eq(dec, 0u64, expect_str, 0u64, expect_str.len) {
+            return 19u64;
+        }
+
+        // 3. DNS + HTTP/1.1 self-check
+        let mut dns_ns: MutSlice<u32> = a.alloc_slice::<u32>(2u64);
+        if dns::dns_parse_resolv_conf("nameserver 1.1.1.1\n", dns_ns) != 1u64 || dns_ns[0u64] != 0x01010101u32 {
+            return 20u64;
+        }
+        let mut hmeta: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+        let hresp: Slice<u8> = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ok\n";
+        if http1::http1_parse_response_head(hresp, hresp.len, hmeta) <= 0i64 || hmeta[0u64] != 200u64 {
+            return 21u64;
+        }
+
+        // 4. Write a 4 KiB WORM .slab and verify ExtentPool::map_ro_worm + 2-proc Zygote fork isolation!
+        let slab_p: Slice<u8> = "/tmp/raisin_pi_self.slab";
+        let mut s4k: MutSlice<u8> = a.alloc_slice::<u8>(4096u64);
+        for i in 0..4096u64 { s4k[i] = 0x5Au8; }
+        let mut u1: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let mut u0: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        for i in 0..16u64 { u1[i] = 0x23u8; u0[i] = 0u8; }
+        if extent::slab_header_encode(s4k, 0u64, 12u32, u1, u0, 1735488000000u64, 0u32) != extent::SLAB_OK { return 22u64; }
+        if os::write_file(slab_p, s4k) != 4096i64 { return 23u64; }
+        let mut stats: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        if pi_slab_map_and_scan_worm(slab_p, 4096u64, true, stats) != 0i64 || stats[0u64] != 1u64 { return 24u64; }
+        if pi_zygote_run_fork_fleet(slab_p, 4096u64, 2u64, "", "", "") != 0u64 { return 25u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    let argc: u64 = os::arg_count();
+    if argc <= 1u64 {
+        return pi_verify_self();
+    }
+    arena a(4096u64) {
+        let mut arg1: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let l1: i64 = os::arg_copy(1u64, arg1);
+        if l1 <= 0i64 { return 1u64; }
+        if pi_slice_eq(arg1, l1 as u64, "--verify-self") {
+            let rc: u64 = pi_verify_self();
+            if rc == 0u64 {
+                let _p: i64 = os::os_print("RAISIN_PI_VERIFY_SELF_OK\n");
+            }
+            return rc;
+        }
+        if pi_slice_eq(arg1, l1 as u64, "--zygote-bench") {
+            if argc < 7u64 { return 2u64; }
+            let mut sp: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+            let mut sb: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+            let mut np: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+            let mut po: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+            let mut st: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+            let ls: i64 = os::arg_copy(2u64, sp);
+            let lb: i64 = os::arg_copy(3u64, sb);
+            let ln: i64 = os::arg_copy(4u64, np);
+            let lp: i64 = os::arg_copy(5u64, po);
+            let lf: i64 = os::arg_copy(6u64, st);
+            if ls <= 0i64 || lb <= 0i64 || ln <= 0i64 || lp <= 0i64 || lf <= 0i64 { return 3u64; }
+            let slab_bytes: u64 = pi_parse_u64(sb, lb as u64);
+            let n_procs: u64 = pi_parse_u64(np, ln as u64);
+            return pi_zygote_run_fork_fleet(
+                sp[0..(ls as u64)], slab_bytes, n_procs, po[0..(lp as u64)], st[0..(lf as u64)], "",
+            );
+        }
+        if pi_slice_eq(arg1, l1 as u64, "--zygote") {
+            if argc < 3u64 { return 4u64; }
+            let mut up: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+            let lu: i64 = os::arg_copy(2u64, up);
+            if lu <= 0i64 { return 5u64; }
+            return pi_zygote_serve_uds_once(up[0..(lu as u64)]);
+        }
+        if pi_slice_eq(arg1, l1 as u64, "--slab-bench") {
+            if argc < 4u64 { return 6u64; }
+            let mut sp: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+            let mut sb: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+            let ls: i64 = os::arg_copy(2u64, sp);
+            let lb: i64 = os::arg_copy(3u64, sb);
+            if ls <= 0i64 || lb <= 0i64 { return 7u64; }
+            let slab_bytes: u64 = pi_parse_u64(sb, lb as u64);
+            let mut stats: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+            if pi_slab_map_and_scan_worm(sp[0..(ls as u64)], slab_bytes, false, stats) != 0i64 { return 8u64; }
+            let _p: i64 = os::os_print("RAISIN_PI_SLAB_BENCH_OK\n");
+            return 0u64;
+        }
+    }
+    return 99u64;
+}

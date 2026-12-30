@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v1.2-pi — Freestanding Shared-Overhead Agent Runtime (`raisin-pi`)
+// Module 1/3: Parent-Chained `SlabABI v1` ExtentPool + `tls13_seal_gather` Framing
+module raisin_pi_session_slab;
+import stdlib::os;
+import stdlib::extent;
+import stdlib::crypto_tls13;
+
+const PI_MAX_EXTENTS: u64 = 8u64;
+const PI_PAGE_SIZE: u64 = 4096u64;
+
+theorem pi_slab_page_aligned : (64 * 64) == 4096 := by refl;
+
+/// Build a valid 64B-aligned `SlabABI v1` `TurnFrameHeaderV1` + 1 `ContentAtomV1` + payload into `out_frame`.
+/// Returns total padded frame bytes (`>= 128`), or 0 on error.
+@verify(checked)
+fn pi_build_turn_frame(out_frame: MutSlice<u8>, payload: Slice<u8>) -> u64 effect(pure) {
+    let payload_off: u64 = extent::TURN_FRAME_HEADER_LEN +% extent::CONTENT_ATOM_LEN; // 80B
+    let raw_total: u64 = payload_off +% payload.len;
+    let total_padded: u64 = extent::align_up_64(raw_total);
+    if total_padded > out_frame.len || total_padded < 128u64 { return 0u64; }
+    for i in 0..total_padded { out_frame[i] = 0u8; }
+
+    // Write 1 ContentAtomV1 at offset 64..80
+    mem::store_u16_le(out_frame, 64u64, 1u32); // kind = text
+    mem::store_u16_le(out_frame, 66u64, 1u32); // flags = cacheable
+    mem::store_u32_le(out_frame, 68u64, payload_off as u32);
+    mem::store_u32_le(out_frame, 72u64, payload.len as u32);
+    let acrc: u32 = extent::slab_crc32c(0u32, payload, 0u64, payload.len);
+    mem::store_u32_le(out_frame, 76u64, acrc);
+
+    // Copy payload at offset 80..80+payload.len
+    if payload.len > 0u64 {
+        let _cp: i64 = mem::copy(out_frame, payload_off, payload, 0u64, payload.len);
+    }
+
+    // Populate 64B TurnFrameHeaderV1
+    let payload_region_len: u64 = extent::CONTENT_ATOM_LEN +% payload.len;
+    mem::store_u32_le(out_frame, 0u64, extent::FRAME_MAGIC_U32);
+    mem::store_u16_le(out_frame, 4u64, 1u32); // record_kind = Turn
+    mem::store_u16_le(out_frame, 6u64, 1u32); // role = user
+    mem::store_u32_le(out_frame, 8u64, total_padded as u32);
+    mem::store_u32_le(out_frame, 12u64, payload_region_len as u32);
+    mem::store_u32_le(out_frame, 16u64, 1u32); // atom_count = 1
+    // utf8 span points directly at payload
+    mem::store_u32_le(out_frame, 36u64, payload_off as u32);
+    mem::store_u32_le(out_frame, 40u64, payload.len as u32);
+    let pcrc: u32 = extent::slab_crc32c(0u32, out_frame, 64u64, payload_region_len);
+    mem::store_u32_le(out_frame, 56u64, pcrc);
+    let hcrc: u32 = extent::slab_crc32c(0u32, out_frame, 0u64, 60u64);
+    mem::store_u32_le(out_frame, 60u64, hcrc);
+    return total_padded;
+}
+
+/// Zero-copy map a disk WORM `.slab` via `ExtentPool::map_ro_worm` (immediately closes FD -> 0 lingering FDs!),
+/// fault every 4 KiB page inside `with_extent` strictly read-only (`100%` `Shared_Clean`), and verify header/checksum.
+/// Writes `[pages_touched, page_byte_sum]` into `out_stats[0..2]`. Returns `0` on success, `< 0` on error.
+@verify(checked)
+fn pi_slab_map_and_scan_worm(
+    slab_path: Slice<u8>,
+    slab_bytes: u64,
+    verify_header: bool,
+    out_stats: MutSlice<u64>,
+) -> i64 effect(io) {
+    if slab_bytes < PI_PAGE_SIZE || out_stats.len < 2u64 { return -22i64; }
+    let ro_fd: i64 = os::os_open_fd(slab_path, os::O_RDONLY | os::O_NOFOLLOW | os::O_CLOEXEC, 0u32);
+    if ro_fd < 0i64 { return ro_fd; }
+    let n_pages: u64 = slab_bytes / PI_PAGE_SIZE;
+    let mut sum: u64 = 0u64;
+    let mut hdr_rc: u64 = extent::SLAB_OK;
+    extent_pool ep(PI_MAX_EXTENTS) {
+        let mrc: i64 = ep.map_ro_worm(0u64, ro_fd, slab_bytes);
+        if mrc != 0i64 { return mrc; }
+        with_extent(ep, 0u64, 0u64, slab_bytes) as view {
+            if verify_header {
+                hdr_rc = extent::slab_header_verify(view, 0u64);
+            }
+            for p in 0..n_pages {
+                sum = sum +% (view[p *% PI_PAGE_SIZE] as u64);
+            }
+        }
+        let _u: i64 = ep.unmap(0u64);
+    }
+    if verify_header && hdr_rc != extent::SLAB_OK { return -5i64; }
+    out_stats[0u64] = n_pages;
+    out_stats[1u64] = sum;
+    return 0i64;
+}
+
+/// Zero-copy `SlabABI v1` TurnFrame scatter-gather -> `tls13_seal_gather_buf` streaming AEAD encryption.
+/// Returns wire ciphertext length (`> 0`) or `< 0` on invalid frame / buffer error.
+@verify(checked)
+fn pi_slab_seal_turn_frame(
+    tls_st: MutSlice<u8>,
+    frame: Slice<u8>,
+    prefix: Slice<u8>,
+    cache_ctrl_suffix: Slice<u8>,
+    wire_out: MutSlice<u8>,
+) -> i64 effect(pure) {
+    arena pa(256u64) {
+        let mut spans: MutSlice<u64> = pa.alloc_slice::<u64>(16u64);
+        disjoint_check(frame, spans);
+        let n_spans: u64 = extent::slab_build_scatter_plan(frame, 0u32, spans);
+        if n_spans == 0xFFFFFFFFFFFFFFFFu64 || n_spans == 0u64 { return -22i64; }
+        return crypto_tls13::tls13_seal_gather_buf(
+            tls_st, frame, spans, n_spans, prefix, cache_ctrl_suffix, wire_out, 0u64,
+        );
+    }
+}

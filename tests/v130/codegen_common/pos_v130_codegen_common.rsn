@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module pos_v130_codegen_common;
+
+import stdlib::extent;
+
+@export("plt027_verify_hdr")
+@verify(checked)
+fn plt027_verify_hdr(buf: Slice<u8>, off: u64) -> u64 effect(pure) {
+    return extent::slab_header_verify(buf, off);
+}
+
+@test
+fn test_plt027_header_and_freeze_surface() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let mut uuid: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        for i in 0..16u64 { uuid[i] = (i +% 1u64) as u8; }
+        let rc: u64 = extent::slab_header_encode(buf, 0u64, 16u32, uuid, uuid, 1735500000000u64, 0u32);
+        if rc != 0u64 { return 1u64; }
+        let ro: Slice<u8> = buf[0..64];
+        if plt027_verify_hdr(ro, 0u64) != 0u64 { return 2u64; }
+    }
+    return 0u64;
+}

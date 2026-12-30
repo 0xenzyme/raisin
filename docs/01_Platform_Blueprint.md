@@ -240,3 +240,75 @@ budget_enforcement: empirical
   - estimate_basis: stdlib/dataframe_v2.rsn (~1,050 LOC) + stdlib/io_table.rsn (~800 LOC) + tests/v019/ & PLT-021.sh (~250 LOC)
   - capability: raisin_v100_sci_dataframe_v2_simd_io_complete
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-022] Wave-21 `v1.0.1` Prover Hardening (`#52`, `#49`–`#51`, `#53`, `#56`), TLS 1.3 Validated ALPN (`#55`) & Complete Zero-Alloc `stdlib::json` (`#54`): Execute Wave-21 per `docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md`: (1) Fix P0 `#52` in `platform/raisin_prove_opt/src/prover.rs` (selective `ensures`-field DBM binding + **1-pivot Fourier-Motzkin transitive edge splice** before deleting dead DBM nodes so `>= 32` 4-field struct bindings stay well under 128-node cap with zero lost transitive bounds); (2) Fix all 5 P1 Prover completeness bugs (`#49` finite-lattice `slice_len_intervals: HashMap<VReg, Interval>` CFG meet with `0` fresh VRegs in `meet_in_place` + `E_POSTCONDITION_UNPROVEN`, `#50` guard-to-diff propagation in `tighten_with_aliases`, `#51` `Shr`/`Shl` transfers strictly guarded by `!ty.is_signed() && li.lo >= 0 && k < bit_width`, `#53` `Ne(a,b)` refining `a <= b` to `a < b`, `#56` intersecting `insert_interval` + bounded fixpoint `ingest_contract`); (3) Fix `#55` in `stdlib/crypto_tls13.rsn` (`tls13_client_build_hello_ex` wire-validated ALPN, default `http/1.1`, public state helpers, server `EncryptedExtensions` ALPN check); (4) Close `#54` in `stdlib/json.rsn` (all 6 readers incl. `json_array_numbers` + RFC-8259-escaping writers incl. `json_copy_members_except`) + `tests/v101/` & `PLT-022.sh`
+  - layer: L55
+  - depends_on: [PLT-021, top#M-022]
+  - owned_paths: platform/raisin_prove_opt/src/prover.rs, stdlib/crypto_tls13.rsn, stdlib/json.rsn, tests/v101/, verify/gates/PLT-022.sh
+  - oracle: verify/gates/PLT-022.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 960
+  - estimate_basis: prover.rs #52 FM-splice+#49-#51+#53+#56 (~280) + crypto_tls13.rsn #55 (~80) + stdlib/json.rsn #54 (~380) + tests/v101/ & PLT-022.sh (~220)
+  - capability: raisin_v101_prover_tls_json_closure
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-023] Wave-22A `v1.1-mem` Compiler Core — `#8` `MirType::Array` Runtime Indexing + Strided `Table`, `ExtentPool`/`with_extent` & `ArenaFreeze` (`F02` Sibling-Alias & All-Mutation Prover): Execute Wave-22 compiler core per `docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md`: (1) Close `#8` frontend/MIR/RefEval/prover (`MirType::Array { elem: PrimType, len: u32 }`, `1 <= len <= 4096`, runtime-indexed `ArrayLoad`/`ArrayStore` with DBM `BoundsProof` `0 <= idx < len`, packed `align_up_8(len * elem.byte_size())`, strided `row * len + idx` `SoaColumn` in `Table<T>`, `SROA` exclusion for runtime-indexed arrays, C99 header ABI); (2) Add `MirType::ExtentPool(Option<String>)`, 5 MIR ops (`ExtentPoolInit/Destroy`, `ExtentMapRo`, `ExtentUnmap`, `ExtentSlice` bracketed by `LeaseEnter`/`LeaseExit` unwinding on early `return`/`break`), `ArenaFreeze`, and VM/UDS/`#25` `OsOp` variants (`rt_sigprocmask`, `signalfd`, `eventfd`, `timerfd_*`, `setsockopt`/`getsockopt`, `udp_gso_gro`, `unix_listen`/`unix_connect`, `sendmsg_scm_rights`/`recvmsg_scm_rights`, `mmap_ro_fd`, `munmap`, `mprotect`, `madvise`, `mseal_permanent`, `memfd_create`, `ftruncate`, `fallocate`) in `platform/raisin_core/`; (3) Extend `platform/raisin_prove_opt/src/` (unify `ExtentPool`/`ExtentUnmap` into `fn_resets`+`leased_regions`; track monotone `frozen_regions` + `fn_freezes`, **rejecting `F02` call-site overlap between `args[ri]` (`ri ∈ fn_freezes[cid]`) and ANY sibling `MutSlice`/`Table`/`Arena` arg** while keeping `Slice` legal, and guarding `Store`, `SimdStore`, `ByteStore*`, `Atomic` write/RMW, `MemCopy`, crypto `dst`s, `OsCall` `MutSlice`s, `ArenaAlloc*`, `ArenaReset`) + `tests/v110/compiler/` & `PLT-023.sh`
+  - layer: L58
+  - depends_on: [PLT-022, top#M-023]
+  - owned_paths: platform/raisin_core/src/, platform/raisin_prove_opt/src/, tests/v110/compiler/, verify/gates/PLT-023.sh
+  - oracle: verify/gates/PLT-023.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 1150
+  - estimate_basis: #8 MirType::Array + ArrayLoad/Store + SoA + SROA (~360) + ExtentPool/ArenaFreeze/OsOp/RefEval (~380) + prover.rs F02 freeze/lease checks (~220) + tests/v110/compiler/ & PLT-023.sh (~190)
+  - capability: raisin_v110_compiler_array_extent_freeze
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-024] Wave-22B `v1.1-mem` Platform Stdlib — Complete `#25` Linux Daemon/GSO/GRO/UDS Syscalls (`stdlib/os.rsn`), Shared `SlabABI v1` (`stdlib/extent.rsn`) & `<= 6`-GPR C-ABI `stdlib/slab_kernel.rsn`: Execute Wave-22 stdlib platform per `docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md`: (1) Expose complete `#25` wrappers in `stdlib/os.rsn` (`rt_sigprocmask`, `signalfd`, `eventfd`, `timerfd_create/settime`, `setsockopt`/`getsockopt`, **`UDP_SEGMENT` (GSO) + `UDP_GRO`**, `unix_listen`/`unix_connect`, **`sendmsg_scm_rights` + `recvmsg_scm_rights`**, TCP `MSG_NOSIGNAL`, `mmap_ro_fd`, `munmap`, `mprotect`, `madvise`, `mseal_permanent` singleton-only, `memfd_create`, `fallocate`); (2) Implement byte-exact Little-Endian `SlabABI v1` codecs (`64B` `SlabHeaderV1`, `64B` `TurnFrameHeaderV1`, `16B` `ContentAtomV1`, `64B` `SpineHeaderV1`, **exact `32B` zero-padding `SpineEntryV1`**, `256B` `BranchManifestV1`, `CatalogROSlab v1`) in `stdlib/extent.rsn`; (3) Implement `@export` `<= 6`-GPR C-ABI `stdlib/slab_kernel.rsn` (`raisin_slab_verify_frame`, `raisin_slab_scan_spine`, `raisin_slab_crc32c`, `raisin_slab_scatter_plan`) matching `verify/conformance/slab_abi_v1.tsv` 100% + `tests/v110/stdlib/` & `PLT-024.sh`
+  - layer: L59
+  - depends_on: [PLT-023]
+  - owned_paths: stdlib/os.rsn, stdlib/extent.rsn, stdlib/slab_kernel.rsn, tests/v110/stdlib/, verify/gates/PLT-024.sh
+  - oracle: verify/gates/PLT-024.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 920
+  - estimate_basis: stdlib/os.rsn complete #25+VM+UDS (~280) + stdlib/extent.rsn SlabABI v1 (~260) + stdlib/slab_kernel.rsn <=6-GPR C-ABI (~190) + tests/v110/stdlib/ & PLT-024.sh (~190)
+  - capability: raisin_v110_stdlib_os_extent_slab_kernel
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-025] Wave-23A `v1.2-pi` Crypto & Net Platform — Complete `#7` (`AES-NI` + 4-Block `VAES` + `PCLMULQDQ`/`VPCLMULQDQ` GCM), Production TLS 1.3 (`16B`-Key `0x1301`, RSA-2048/P-256 + `.roslab` SPKI Pins, `tls13_seal_gather`), `stdlib/dns.rsn` & `stdlib/http1.rsn`: Execute Wave-23 crypto/net platform per `docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md`: (1) Add `AesEnc`/`AesEncLast`/`AesKeyGen`/`VaesEnc4`/`GhashMul` MIR intrinsics + `stdlib/crypto_aes.rsn` + `--cpu dispatch` scalar fallback (honestly closing `#7` incl. VAES!); (2) Upgrade `stdlib/crypto_tls13.rsn`: derive **16-byte** HKDF traffic key for `0x1301` (`TLS_AES_128_GCM_SHA256`) vs `32B` for `0x1303`, implement `RSA-2048` (`e=65537`) + `P-256` `CertificateVerify`, enforce fail-closed `.roslab` SPKI SHA-256 pin allowlist, handle post-handshake `NewSessionTicket` (`0x04`) + `16 KiB` multi-record HS buffer, and implement **`tls13_seal_gather`** streaming AEAD splicer (gathers `TurnFrame` `ContentAtomV1` slices + dynamic `cache_control` into a reusable `16 KiB` plaintext block -> AEAD seal -> `os::tcp_write`, NEVER plaintext `tcp_writev2` over TLS!); (3) Add zero-alloc `stdlib/dns.rsn` (`/etc/resolv.conf` UDP/TCP resolver) and `stdlib/http1.rsn` (chunked/SSE parser) + `tests/v120/net/` & `PLT-025.sh`
+  - layer: L62
+  - depends_on: [PLT-024, top#M-024]
+  - owned_paths: platform/raisin_core/src/, stdlib/crypto_aes.rsn, stdlib/crypto_tls13.rsn, stdlib/dns.rsn, stdlib/http1.rsn, tests/v120/net/, verify/gates/PLT-025.sh
+  - oracle: verify/gates/PLT-025.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 1180
+  - estimate_basis: AES-NI/VAES MIR+stdlib (#7, ~380) + crypto_tls13.rsn 16B key/RSA-P256/SPKI/NewSessionTicket/tls13_seal_gather (~360) + dns.rsn & http1.rsn (~260) + tests/v120/net/ & PLT-025.sh (~180)
+  - capability: raisin_v120_aes_vaes_tls13_http1_dns
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-026] Wave-23B `v1.2-pi` Freestanding Zygote `tools/raisin_pi/` Shared-Overhead Agent Runtime & `<= 96 KiB` UDS-PTY Attach Client: Execute Wave-23 application leaf per `docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md`: build freestanding pure-`.rsn` `tools/raisin_pi/{main,zygote,session_slab,attach}.rsn`: pre-load shared `~/.zenpi/catalog.roslab` (dynamic profiles, skills, provider SPKI SHA-256 pins) into `Arena.freeze()` + singleton `os::mseal_permanent`; support BOTH single-process `epoll` `/btw` fibers AND zero-CoW `os::fork()` Zygote sandboxes over Parent-Chained `ExtentPool` (`SlabABI v1`) with mandatory post-`fork()` teardown of inherited `epfd`/`sigfd`/`listen_fd`, fresh `epoll_create1(CLOEXEC)`, and `os::getrandom()` entropy reset (`0` FD races, `0` AES-GCM nonce reuse); add `<= 96 KiB` PSS UDS-PTY thin client (`attach.rsn`) + `tests/v120/raisin_pi/` & `PLT-026.sh`
+  - layer: L63
+  - depends_on: [PLT-025]
+  - owned_paths: tools/raisin_pi/, tests/v120/raisin_pi/, verify/gates/PLT-026.sh
+  - oracle: verify/gates/PLT-026.sh
+  - tier: T3
+  - budget: loc<2400
+  - est_loc: 1320
+  - estimate_basis: tools/raisin_pi/{main,zygote,session_slab,attach}.rsn (~1,080) + tests/v120/raisin_pi/ & PLT-026.sh (~240)
+  - capability: raisin_v120_zygote_raisin_pi
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-027] Wave-24 Rule-of-Two Codegen Platform Promotion (`platform/raisin_core/src/codegen_common.rs`): promote target-neutral backend infrastructure into `platform/raisin_core/` so BOTH `x86` (`targets/x86_backend/`) and `arm` (`targets/arm64_backend/`) share ONE canonical implementation with **zero `x86 <-> arm` sibling leaf imports** (net saving `~1,400 LOC`): (1) C99 `--emit header` prototype generator (`emit_c_header`, arch-neutral SysV x86-64 / AAPCS64 flat C-ABI rules); (2) parameterized ELF64 `ET_EXEC`/`ET_REL` layout helpers (`EM_X86_64=62` | `EM_AARCH64=183`, `p_align=4K|64K`, 64B `.rodata`, `.note.GNU-stack`); (3) DWARF v4 `.debug_line` builder; (4) shared `ArenaFreeze` `compute_frozen_arena_exclusions` analysis (forbidding Tier-1 stack-arena promotion across BOTH x86-64 and ARM64); (5) `TargetArch` (`X86_64Linux | Arm64Linux | Arm64MacOS`) & `ArmCpuFeatures` metadata + `tests/v130/codegen_common/` & `PLT-027.sh`
+  - layer: L67
+  - depends_on: [PLT-026, top#M-026]
+  - owned_paths: platform/raisin_core/src/codegen_common.rs, platform/raisin_core/src/lib.rs, tests/v130/codegen_common/, verify/gates/PLT-027.sh
+  - oracle: verify/gates/PLT-027.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 860
+  - estimate_basis: codegen_common.rs C99 header + parameterized ELF64 + DWARF + frozen-arena analysis (~580) + lib.rs wiring (~40) + tests/v130/codegen_common/ & PLT-027.sh (~240)
+  - capability: raisin_v130_codegen_common_rule_of_two
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

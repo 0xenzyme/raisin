@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::compiler::twins::v110_freeze_post_write_ok;
+
+fn ok() -> u8 effect(pure) {
+    let mut ans: u8 = 0u8;
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        s[0] = 7u8;
+        a.freeze();
+        let ro: Slice<u8> = s[0..16];
+        ans = ro[0];
+    }
+    return ans;
+}

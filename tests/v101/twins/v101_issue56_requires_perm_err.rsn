@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARITH_OVERFLOW")
+module tests::v101::twins::v101_issue56_requires_perm_err;
+
+fn bad(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure)
+    requires(end <= len)
+    requires(at <= end)
+{
+    let mut s: u64 = 0u64;
+    let n: u64 = end - at;
+    for i in 0..n {
+        let idx: u64 = at + i;
+        s = s +% idx;
+    }
+    return s;
+}

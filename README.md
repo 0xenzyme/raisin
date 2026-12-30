@@ -2,15 +2,15 @@
 
 # 🍇 Raisin
 
-**Better Rust + Better Lean — Self-Hosted Unified `.rsn` Systems Language, Formal Proof Kernel & Direct Native x86-64 / AVX-512 Compiler**
+**Better Rust + Better Lean — Self-Hosted Unified `.rsn` Systems Language, Formal Proof Kernel & Direct Native x86-64 / AVX-512 + AArch64 / NEON / Apple Silicon Mach-O Compiler**
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0%20(MIT%20No%20Claude)-crimson.svg)](LICENSE)
 [![Ring-0 Dependencies](https://img.shields.io/badge/Ring--0-0%20External%20Crates-2ea44f.svg)](#architecture)
 [![Zero Python](https://img.shields.io/badge/Toolchain-0%20Python%20Files-0969da.svg)](#quick-start)
 [![Self-Hosted](https://img.shields.io/badge/Bootstrap-3--Stage%20Bit--Exact%20(4.56%20ms)-ec4899.svg)](#self-hosting-3-stage-fixed-point-bootstrap)
-[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-856%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
-[![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%205%20%26%20Zen%204%20AVX--512%20%C2%B7%20EPYC%20AVX2-f97316.svg)](#unified-benchmark--assurance-grand-table)
-[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-75%2F75%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
+[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-962%2B%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
+[![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%205%20%26%20Zen%204%20%C2%B7%20EPYC%20%C2%B7%20Apple%20Silicon%20ARM64-f97316.svg)](#unified-benchmark--assurance-grand-table)
+[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-Wave%2024%20v1.3--arm64%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
 
 [Why Raisin](#why-raisin) · [Unified `.rsn` Showcase](#unified-rsn-in-60-seconds) · [Self-Hosting](#self-hosting-3-stage-fixed-point-bootstrap) · [Developer Guide](docs/GUIDE.md) · [Grand Table](#unified-benchmark--assurance-grand-table) · [Architecture](#architecture) · [Quick Start](#quick-start) · [License (MITNC)](#license)
 
@@ -18,7 +18,12 @@
 
 ---
 
-**Raisin `v1.0-sci`** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) general-purpose, numerical & systems programming language, self-hosted compiler, mechanized proof kernel, and **standalone pure-`.rsn` Lean 4.29 independent kernel proof checker (`raisin-lean`)** where **a complete 51-module pure-`.rsn` Scientific Stack (4-prefix Netlib BLAS + OpenBLAS/MKL/cuBLAS superset + Parallel AI-GEMM + Core LAPACK + True N-D NumPy + Full SciPy + Industrial DataFrame v2 + SIMD CSV/NDJSON/Arrow IPC), systems kernels, bare-metal Linux CPU-pooled WebRTC/STUN/TLS 1.3 engines, hardware-accelerated pure-`.rsn` cryptography, interactive freestanding CLI/TUI apps, zero-cost design patterns, mechanized theorems, and differential tests all live natively in `.rsn`**.
+**Raisin `v1.3-arm64`** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) general-purpose, numerical & systems programming language, self-hosted compiler, mechanized proof kernel, and **standalone pure-`.rsn` Lean 4.29 independent kernel proof checker (`raisin-lean`)** with **dual native backends — x86-64 / AVX2 / AVX-512 / VAES (`raisin`) AND Native AArch64 / NEON / ARMv8 Crypto / Apple Silicon Mach-O (`raisin-arm64`, `#24`)** — where **56 pure-`.rsn` stdlib modules (4-prefix Netlib BLAS + OpenBLAS/MKL/cuBLAS superset + Parallel AI-GEMM + Core LAPACK + True N-D NumPy + Full SciPy + Industrial DataFrame v2 + SIMD CSV/NDJSON/Arrow IPC + AES-128-GCM / TLS 1.3 `0x1301` & `0x1303` / RSA-2048 / DNS / HTTP1 / JSON / SlabABI v1), freestanding MikroTik ARM64 & Zen 4 Zygote runtimes (`tools/raisin_pi/`), bare-metal Linux CPU-pooled WebRTC/STUN engines, mechanized theorems, and differential tests all live natively in `.rsn`**.
+
+- **🍓 `v1.3-arm64` Native AArch64 Backend (`#24`), MikroTik 128 MB Flash (`235.8 KiB` Static ELF64) & Apple Silicon Mach-O FFI ([`verify/GRAND_TABLE_V130_ARM64.md`](verify/GRAND_TABLE_V130_ARM64.md) · [`docs/OPEN_ISSUES_SUMMARY.md`](docs/OPEN_ISSUES_SUMMARY.md))**:
+  - **MikroTik 128 MB Flash & Multi-Page `aarch64` Linux**: Zero-crate `raisin-arm64` compiles all **56/56** stdlib modules for `aarch64-linux` (`p_align = 64 KiB` across `4K`/`16K`/`64K` kernels, ARMv8.0-A `ldaxr`/`stlxr` `0-SIGILL` baseline for Cortex-A53/A72, `AT_HWCAP`-gated ARMv8 Crypto + LSE `--cpu dispatch`, `0` `x18` clobbers), producing freestanding `raisin-pi-arm64` (**`235.8 KiB`**, `19.9×` smaller than `4.5 MiB` Rust), `attach` (**`7.1 KiB`**), and a `FROM scratch` RouterOS container bundle (**`247.5 KiB`**, `0.19%` of 128 MB flash!).
+  - **Native Apple Silicon (`aarch64-apple-darwin`) Mach-O `MH_OBJECT` FFI**: Direct Ring-0 Mach-O `.o` writer (`0` Linux `svc #0`, `0` `x18`) linked with Apple `cc`/`ld` and executed natively on Apple Silicon with 100% bit-exact parity across `verify/conformance/slab_abi_v1.tsv` (`raisin_slab_kernel_arm64.o`) and FIPS 180-4 SHA-256 / NIST SP 800-38D AES-128-GCM / RFC 8439 ChaCha20-Poly1305 / CRC32-IEEE / NEON `eq_mask_u8` / atomics + `[u64; 4]` / `fsqrt` under BOTH `--cpu apple-silicon` AND `--cpu baseline`!
+  - **x86-64 True `--cpu dispatch` Hardening & `12/13` Issues Closed (`#7`, `#8`, `#24`, `#25`, `#49`–`#56`)**: Fixed x86-64 `--cpu dispatch` across all 5 crypto/CRC/SIMD hot kernels + AVX2-gated `vzeroupper` (`0-SIGILL` verified live on Zen 4 `50.228` & EPYC 7B12 `50.55`: **`18.1×`** SHA-256 & **`223.5×`** CRC32C on EPYC under `--cpu dispatch`, **`517×`** CRC32C & **`8.2×`** SHA-256 on Zen 4!). Certified by `Proofs.V24Arm64Refinement.v24_all_sound` (external `leanchecker` + strict axiom allowlist), `252/252` regressions, `117/117` disk twins, `170/170` live pass mutants (`0` survivors, `100.00/100`).
 
 It compiles directly in memory from multi-file `.rsn` → Arena AST → Auto-SoA `FlatSSA-MIR` → `<3 ms` always-on `i128`-DBM/Region/Alias Prover → linear-scan register-allocated **x86-64 / VEX AVX2 / EVEX AVX-512 3-segment ELF64** machine code (`ET_EXEC` `.text`/`.rodata`/`.bss` & `ET_REL`) — driven exclusively by native Ring-0 binaries (`raisin`, `raisin-verify`, and the self-hosted `.rsn` compiler in `bootstrap/raisin_self/`).
 

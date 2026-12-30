@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::arm64_crypto_probe;
+
+import stdlib::crypto_sha256;
+import stdlib::crypto_aes;
+
+// Pure Apple Silicon Mach-O FFI kernel exercising SHA-256, AES-128-GCM, ChaCha20-Poly1305,
+// CRC32C, CRC32-IEEE, NEON SimdEqMaskU8, Atomics (LL/SC & LSE), FP fsqrt, and [T; N] fixed arrays.
+
+@export("arm64_probe_sha256")
+fn arm64_probe_sha256(msg: Slice<u8>, out: inout MutSlice<u8>) -> u64 effect(pure) {
+    if out.len < 32u64 { return 1u64; }
+    crypto_sha256::sha256_oneshot(msg, 0u64, msg.len, out, 0u64);
+    return 0u64;
+}
+
+@export("arm64_probe_aes128_gcm")
+fn arm64_probe_aes128_gcm(
+    key: Slice<u8>,
+    nonce: Slice<u8>,
+    pt: Slice<u8>,
+    ct_out: inout MutSlice<u8>,
+    tag_out: inout MutSlice<u8>,
+) -> i64 effect(pure) {
+    if key.len < 16u64 || nonce.len < 12u64 || ct_out.len < pt.len || tag_out.len < 16u64 {
+        return -1i64;
+    }
+    let aad: Slice<u8> = pt[0..0];
+    return crypto_aes::aes128_gcm_seal(key, 0u64, nonce, 0u64, aad, 0u64, 0u64, pt, 0u64, pt.len, ct_out, 0u64, tag_out, 0u64);
+}
+
+@export("arm64_probe_chacha_aead")
+fn arm64_probe_chacha_aead(
+    key: Slice<u8>,
+    nonce: Slice<u8>,
+    pt: Slice<u8>,
+    ct_out: inout MutSlice<u8>,
+    tag_out: inout MutSlice<u8>,
+) -> i64 effect(pure) {
+    if key.len < 32u64 || nonce.len < 12u64 || ct_out.len < pt.len || tag_out.len < 16u64 {
+        return -1i64;
+    }
+    let aad: Slice<u8> = pt[0..0];
+    return crypto::aead_chacha20_poly1305_seal(key, 0u64, nonce, 0u64, aad, 0u64, 0u64, pt, 0u64, pt.len, ct_out, 0u64, tag_out, 0u64);
+}
+
+@export("arm64_probe_crc32_ieee")
+fn arm64_probe_crc32_ieee(buf: Slice<u8>) -> u32 effect(pure) {
+    return crc::crc32_ieee(0xFFFFFFFFu32, buf, 0u64, buf.len) ^ 0xFFFFFFFFu32;
+}
+
+@export("arm64_probe_eq_mask")
+fn arm64_probe_eq_mask(buf: Slice<u8>, needle: u8) -> u64 effect(pure) {
+    if buf.len < 64u64 { return 0u64; }
+    return simd::eq_mask_u8(buf, 0u64, needle);
+}
+
+@export("arm64_probe_atomics_and_array")
+fn arm64_probe_atomics_and_array(ctr: inout MutSlice<u64>) -> u64 effect(pure) {
+    if ctr.len < 2u64 { return 0u64; }
+    atomic::store_u64(ctr, 0u64, 100u64);
+    let old: u64 = atomic::fetch_add_u64(ctr, 0u64, 23u64);
+    let prev: u64 = atomic::cas_u64(ctr, 0u64, 123u64, 777u64);
+    let cur: u64 = atomic::load_u64(ctr, 0u64);
+    let mut arr: [u64; 4] = [10u64, 20u64, 30u64, 40u64];
+    arr[2] = arr[2] +% 5u64;
+    let sum: u64 = arr[0] +% arr[1] +% arr[2] +% arr[3];
+    // Expect old(100) + prev(123) + cur(777) + sum(105) = 1105
+    return old +% prev +% cur +% sum;
+}
+
+@export("arm64_probe_fp_sqrt")
+fn arm64_probe_fp_sqrt(x: f64) -> f64 effect(pure) {
+    return intrinsic::sqrt_f64(x);
+}

@@ -1,0 +1,144 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v1.2-pi",
+  "branch": "zenpi",
+  "wave": "wave23_v120_raisin_pi",
+  "status": "PASS",
+  "blueprint": "docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md",
+  "grand_table": "verify/GRAND_TABLE_V120_PI.md",
+  "gates_passed": [
+    "verify/gates/PLT-025.sh",
+    "verify/gates/PLT-026.sh",
+    "verify/gates/X86-024.sh",
+    "verify/gates/VER-024.sh",
+    "verify/gates/M-025.sh"
+  ],
+  "ring0_invariants": {
+    "python_files_in_repo": 0,
+    "external_crates_in_cargo_lock": 0,
+    "io_uring_references": 0,
+    "frozen_v20_22_contracts_diff_empty": true,
+    "frozen_slab_abi_v1_tsv_diff_empty": true,
+    "lean_sorry_count": 0,
+    "lean_custom_axiom_count": 0,
+    "grand_table_lint_passed": true
+  },
+  "issues_closed_cumulative": {
+    "closed_count": 11,
+    "total_tracked": 13,
+    "closed_wave21": ["#52", "#49", "#50", "#51", "#53", "#56", "#55", "#54"],
+    "closed_wave22": ["#8", "#25"],
+    "closed_wave23": ["#7"],
+    "remaining_open": ["#9", "#24"],
+    "wave23_receipts": {
+      "#7": {
+        "priority": "P2",
+        "status": "RESOLVED_ON_ZENPI_WAVE23",
+        "files": [
+          "platform/raisin_core/src/mir.rs",
+          "platform/raisin_core/src/ref_eval.rs",
+          "platform/raisin_prove_opt/src/prover.rs",
+          "platform/raisin_prove_opt/src/opt.rs",
+          "targets/x86_backend/raisin_x86/src/asm_x86.rs",
+          "targets/x86_backend/raisin_x86/src/lower_x86.rs",
+          "targets/x86_backend/raisin_x86/src/regalloc.rs",
+          "targets/x86_backend/raisin_x86/src/disasm_oracle.rs",
+          "stdlib/crypto_aes.rsn",
+          "stdlib/crypto_tls13.rsn",
+          "stdlib/dns.rsn",
+          "stdlib/http1.rsn",
+          "tests/v120/net/pos_v120_aes_tls13_dns_http1.rsn"
+        ],
+        "summary": "Hardware AES-NI (AESENC/AESENCLAST/AESKEYGENASSIST) + 512-bit 4-block VAES (VAESENC/VAESENCLAST) + PCLMULQDQ/VPCLMULQDQ GHASH with 11-bit runtime CPUID --cpu dispatch & 0-SIGILL non-VAES/scalar fallback, prover E_ARENA_WRITE_FROZEN checks on all crypto dst slices, NIST SP 800-38D AES-128-GCM TC1-4 KATs, 16B-key 0x1301 TLS_AES_128_GCM_SHA256 + RSA-2048/P-256 + fail-closed .roslab SPKI pins + NewSessionTicket 0x04 skip + tls13_seal_gather streaming AEAD splicer",
+        "regression_ids": ["M237", "M238", "M239", "M240", "M241", "M242"],
+        "mutant_ids": ["MUT-159", "MUT-160", "MUT-161", "MUT-162", "MUT-163"],
+        "lean_theorems": ["aes128_gcm_counter_no_wrap", "aes128_gcm_counter_wrap_counterexample", "tls13_0x1301_key_len_is_16", "tls13_0x1303_key_len_is_32", "tls13_seal_gather_exact_plaintext"]
+      }
+    }
+  },
+  "raisin_pi_runtime": {
+    "sources": [
+      "tools/raisin_pi/session_slab.rsn",
+      "tools/raisin_pi/zygote.rsn",
+      "tools/raisin_pi/main.rsn",
+      "tools/raisin_pi/attach.rsn"
+    ],
+    "artifacts": {
+      "raisin_pi_x86_64_path": "verify/artifacts/raisin-pi-x86_64",
+      "raisin_pi_x86_64_bytes": 307200,
+      "raisin_pi_attach_x86_64_path": "verify/artifacts/raisin-pi-attach-x86_64",
+      "raisin_pi_attach_x86_64_bytes": 16384,
+      "attach_budget_bytes": 98304,
+      "attach_within_budget": true
+    },
+    "post_fork_isolation_guarantees": [
+      "tears_down_inherited_parent_epfd_sigfd_listen_fd",
+      "creates_fresh_child_epoll_cloexec",
+      "reseeds_entropy_via_os_getrandom_zero_nonce_reuse",
+      "reads_frozen_arena_catalog_roslab_with_zero_cow_dirty",
+      "maps_shared_worm_slab_via_extent_pool_zero_lingering_fds"
+    ],
+    "regression_ids": ["M243", "M244"],
+    "mutant_ids": ["MUT-164"]
+  },
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "frozen_contract": "formal/Specs/Contracts/V20_22Contracts.lean",
+    "frozen_tsv": "verify/conformance/slab_abi_v1.tsv",
+    "new_proof_module": "formal/Proofs/V22AesAndZygote.lean",
+    "master_theorem": "Proofs.V22AesAndZygote.v22_all_sound",
+    "v22_public_theorems": 28,
+    "lean_public_theorem_count": 943,
+    "lean_total_theorem_count": 1087,
+    "external_leanchecker_passed": true,
+    "live_conformance_runner_passed": true,
+    "skip_lean_used": false,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 244,
+    "regression_total": 244,
+    "disk_twins_passed": 117,
+    "disk_twins_total": 117,
+    "live_pass_mutants_killed": 164,
+    "live_pass_mutants_total": 164,
+    "mutation_kill": 408,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "x86_64_differential_and_silicon": {
+    "corpus_files_verified": 321,
+    "corpus_pos_files": 205,
+    "corpus_neg_files": 116,
+    "corpus_twins": 116,
+    "refeval_tests_passed": 543,
+    "refeval_traps_passed": 36,
+    "inline_theorems_verified": 833,
+    "profiles_cross_compiled_elf_and_obj": ["scalar", "avx2", "avx512", "dispatch"],
+    "isa_hygiene": "PASS (0 AES/VAES/PCLMUL/YMM/ZMM in scalar .o, 0 ZMM/VAES/VPCLMUL in avx2 .o, vaesenc+vpclmulqdq in avx512 .o, cpuid in dispatch ELF)",
+    "live_linux_silicon": {
+      "zen4_vaes_host": "sansha@192.168.50.228 (AMD Ryzen 9 7945HX, Linux 7.0, aes+vaes+pclmulqdq+vpclmulqdq+avx512f)",
+      "zen4_profiles_executed": ["scalar", "avx2", "avx512", "dispatch"],
+      "zen4_result": "4/4 NIST AES-128-GCM + VAES + RSA-2048 PSS exit 0 + raisin-pi/attach live AF_UNIX roundtrip OK",
+      "epyc_non_vaes_host": "sansha@192.168.50.55 (AMD EPYC, Linux 6.8, aes+pclmulqdq+avx2, NO vaes)",
+      "epyc_profiles_executed": ["scalar", "avx2", "dispatch"],
+      "epyc_result": "3/3 exit 0 (0-SIGILL non-VAES dispatch fallback) + raisin-pi/attach self-tests OK"
+    },
+    "live_200proc_zygote_smaps_rollup_pss": {
+      "host": "sansha@192.168.50.228 (Linux 7.0)",
+      "shared_slab_kib": 102400,
+      "frozen_catalog_arena_kib": 64,
+      "concurrent_processes": 200,
+      "min_shared_clean_kib": 102400,
+      "shared_prefix_hit_pct": 100.0,
+      "frozen_cow_dirty_kib": 0,
+      "max_private_dirty_kib": 16,
+      "sum_pss_kib": 105799,
+      "marginal_pss_kib_per_proc": 16.995,
+      "marginal_pss_kib_budget": 450,
+      "max_open_fds_per_child": 5,
+      "spawn_200_procs_ms": 103,
+      "status": "PASS (26x under 450 KiB marginal PSS budget, 0 CoW dirty faults on frozen Arena.freeze() pages)"
+    }
+  }
+}

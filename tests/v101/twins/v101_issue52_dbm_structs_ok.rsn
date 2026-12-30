@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue52_dbm_structs_ok;
+
+struct Pair4 { a: u64, b: u64, c: u64, d: u64 }
+
+fn mk(buf: Slice<u8>, len: u64) -> Pair4 effect(pure)
+    requires(buf.len >= len)
+    ensures(result.a <= len)
+{
+    return Pair4 { a: len, b: 1u64, c: 2u64, d: 3u64 };
+}
+
+fn use_buf(buf: Slice<u8>, len: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+{
+    return len;
+}
+
+fn ok(buf: Slice<u8>, len: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+{
+    let m0: Pair4 = mk(buf, len); let m1: Pair4 = mk(buf, len); let m2: Pair4 = mk(buf, len); let m3: Pair4 = mk(buf, len);
+    let m4: Pair4 = mk(buf, len); let m5: Pair4 = mk(buf, len); let m6: Pair4 = mk(buf, len); let m7: Pair4 = mk(buf, len);
+    let m8: Pair4 = mk(buf, len); let m9: Pair4 = mk(buf, len); let m10: Pair4 = mk(buf, len); let m11: Pair4 = mk(buf, len);
+    let m12: Pair4 = mk(buf, len); let m13: Pair4 = mk(buf, len); let m14: Pair4 = mk(buf, len); let m15: Pair4 = mk(buf, len);
+    let m16: Pair4 = mk(buf, len); let m17: Pair4 = mk(buf, len); let m18: Pair4 = mk(buf, len); let m19: Pair4 = mk(buf, len);
+    let m20: Pair4 = mk(buf, len); let m21: Pair4 = mk(buf, len); let m22: Pair4 = mk(buf, len); let m23: Pair4 = mk(buf, len);
+    let m24: Pair4 = mk(buf, len); let m25: Pair4 = mk(buf, len); let m26: Pair4 = mk(buf, len); let m27: Pair4 = mk(buf, len);
+    let m28: Pair4 = mk(buf, len); let m29: Pair4 = mk(buf, len); let m30: Pair4 = mk(buf, len); let m31: Pair4 = mk(buf, len);
+    return m0.a +% m15.b +% m31.c +% use_buf(buf, len);
+}

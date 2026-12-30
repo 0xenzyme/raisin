@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::dns;
+import stdlib::os;
+
+// Pure `.rsn` Zero-Alloc `/etc/resolv.conf` Parser & RFC-1035 DNS A/AAAA UDP/TCP Resolver (Wave-23 `PLT-025`)
+
+const DNS_QTYPE_A: u32 = 1u32;
+const DNS_QTYPE_AAAA: u32 = 28u32;
+const DNS_CLASS_IN: u32 = 1u32;
+const DNS_PORT: u32 = 53u32;
+
+const DNS_ERR_BAD_NAME: i64 = -1i64;
+const DNS_ERR_BUF_SMALL: i64 = -2i64;
+const DNS_ERR_TRUNCATED: i64 = -3i64;
+const DNS_ERR_TXID: i64 = -4i64;
+const DNS_ERR_RCODE: i64 = -5i64;
+const DNS_ERR_PTR_LOOP: i64 = -6i64;
+
+theorem dns_header_12b : (2 + 2 + 2 + 2 + 2 + 2) == 12 := by refl;
+
+/// Parse an ASCII dotted IPv4 literal `s[off..end]` into host-order `u32` (returns true iff valid).
+@verify(checked)
+fn dns_parse_ipv4_slice(s: Slice<u8>, off: u64, end: u64, out_ip: MutSlice<u32>, out_idx: u64) -> bool effect(pure) {
+    if off >= end || end > s.len || out_idx >= out_ip.len { return false; }
+    let mut p: u64 = off;
+    let mut acc: u32 = 0u32;
+    let mut octets: u64 = 0u64;
+    while octets < 4u64 {
+        if p >= end { return false; }
+        let mut val: u32 = 0u32;
+        let mut digits: u64 = 0u64;
+        while p < end {
+            let b: u8 = s[p];
+            if b >= b'0' && b <= b'9' {
+                val = val *% 10u32 +% ((b -% b'0') as u32);
+                if val > 255u32 { return false; }
+                digits = digits +% 1u64;
+                p = p +% 1u64;
+            } else {
+                break;
+            }
+        }
+        if digits == 0u64 || digits > 3u64 { return false; }
+        acc = (acc << 8u32) | val;
+        octets = octets +% 1u64;
+        if octets < 4u64 {
+            if p >= end || s[p] != b'.' { return false; }
+            p = p +% 1u64;
+        }
+    }
+    if p != end { return false; }
+    out_ip[out_idx] = acc;
+    return true;
+}
+
+/// Zero-alloc `/etc/resolv.conf` parser: extracts IPv4 `nameserver A.B.C.D` entries into `out_servers`.
+/// Returns number of valid IPv4 nameservers parsed (`<= out_servers.len`).
+@verify(checked)
+fn dns_parse_resolv_conf(text: Slice<u8>, out_servers: MutSlice<u32>) -> u64 effect(pure) {
+    let mut count: u64 = 0u64;
+    let mut pos: u64 = 0u64;
+    let kw: Slice<u8> = "nameserver";
+    while pos < text.len && count < out_servers.len {
+        let mut line_end: u64 = pos;
+        while line_end < text.len && text[line_end] != 10u8 {
+            line_end = line_end +% 1u64;
+        }
+        let mut p: u64 = pos;
+        while p < line_end && (text[p] == b' ' || text[p] == 9u8) {
+            p = p +% 1u64;
+        }
+        if p < line_end && text[p] != b'#' && text[p] != b';' {
+            if line_end -% p > 10u64 {
+                let mut m: bool = true;
+                for k in 0..10u64 {
+                    if text[p +% k] != kw[k] { m = false; }
+                }
+                let sep: u8 = text[p +% 10u64];
+                if m && (sep == b' ' || sep == 9u8) {
+                    let mut ap: u64 = p +% 10u64;
+                    while ap < line_end && (text[ap] == b' ' || text[ap] == 9u8) {
+                        ap = ap +% 1u64;
+                    }
+                    let mut aend: u64 = ap;
+                    while aend < line_end
+                        && text[aend] != b' ' && text[aend] != 9u8
+                        && text[aend] != 13u8 && text[aend] != b'#'
+                    {
+                        aend = aend +% 1u64;
+                    }
+                    if dns_parse_ipv4_slice(text, ap, aend, out_servers, count) {
+                        count = count +% 1u64;
+                    }
+                }
+            }
+        }
+        if line_end < text.len { pos = line_end +% 1u64; } else { pos = text.len; }
+    }
+    return count;
+}
+
+/// Encode an RFC-1035 DNS query packet (A or AAAA, RD=1) into `out[0..]`.
+/// Returns wire packet length (`>= 17`) on success, `< 0` on error.
+@verify(checked)
+fn dns_encode_query(qname: Slice<u8>, qtype: u32, txid: u32, out: MutSlice<u8>) -> i64 effect(pure) {
+    if qname.len == 0u64 || qname.len > 253u64 { return DNS_ERR_BAD_NAME; }
+    if out.len < 18u64 +% qname.len { return DNS_ERR_BUF_SMALL; }
+    // 12-byte RFC 1035 header
+    mem::store_u16_be(out, 0u64, txid & 0xFFFFu32);
+    mem::store_u16_be(out, 2u64, 0x0100u32); // Standard query, RD=1
+    mem::store_u16_be(out, 4u64, 1u32);      // QDCOUNT = 1
+    mem::store_u16_be(out, 6u64, 0u32);      // ANCOUNT = 0
+    mem::store_u16_be(out, 8u64, 0u32);      // NSCOUNT = 0
+    mem::store_u16_be(out, 10u64, 0u32);     // ARCOUNT = 0
+
+    let mut wp: u64 = 12u64;
+    let mut i: u64 = 0u64;
+    while i < qname.len {
+        let mut lab_end: u64 = i;
+        while lab_end < qname.len && qname[lab_end] != b'.' {
+            lab_end = lab_end +% 1u64;
+        }
+        let lab_len: u64 = lab_end -% i;
+        if lab_len == 0u64 {
+            if lab_end +% 1u64 == qname.len { break; } // trailing dot allowed
+            return DNS_ERR_BAD_NAME;
+        }
+        if lab_len > 63u64 { return DNS_ERR_BAD_NAME; }
+        if wp +% 1u64 +% lab_len >= out.len { return DNS_ERR_BUF_SMALL; }
+        out[wp] = lab_len as u8;
+        wp = wp +% 1u64;
+        for j in 0..lab_len {
+            out[wp +% j] = qname[i +% j];
+        }
+        wp = wp +% lab_len;
+        if lab_end < qname.len { i = lab_end +% 1u64; } else { i = qname.len; }
+    }
+    if wp +% 5u64 > out.len { return DNS_ERR_BUF_SMALL; }
+    out[wp] = 0u8; // root terminator
+    wp = wp +% 1u64;
+    mem::store_u16_be(out, wp, qtype & 0xFFFFu32); wp = wp +% 2u64;
+    mem::store_u16_be(out, wp, DNS_CLASS_IN); wp = wp +% 2u64;
+    return wp as i64;
+}
+
+/// Skip an RFC-1035 domain name (handling `0xC0` compression pointers safely with loop cap <= 16).
+/// Returns new offset immediately after the name, or `< 0` on malformed/looping packet.
+@verify(checked)
+fn dns_skip_name(pkt: Slice<u8>, pkt_len: u64, start: u64) -> i64 effect(pure) {
+    if pkt_len > pkt.len || start >= pkt_len { return DNS_ERR_TRUNCATED; }
+    let mut p: u64 = start;
+    let mut steps: u64 = 0u64;
+    while p < pkt_len && steps < 64u64 {
+        let b: u8 = pkt[p];
+        if b == 0u8 {
+            return (p +% 1u64) as i64;
+        }
+        let hi2: u8 = b & 0xC0u8;
+        if hi2 == 0xC0u8 {
+            if p +% 2u64 > pkt_len { return DNS_ERR_TRUNCATED; }
+            let target: u64 = (((b & 0x3Fu8) as u64) << 8u64) | (pkt[p +% 1u64] as u64);
+            if target >= pkt_len || target >= p { return DNS_ERR_PTR_LOOP; }
+            return (p +% 2u64) as i64;
+        }
+        if hi2 != 0u8 { return DNS_ERR_BAD_NAME; }
+        let lab: u64 = b as u64;
+        if p +% 1u64 +% lab > pkt_len { return DNS_ERR_TRUNCATED; }
+        p = p +% 1u64 +% lab;
+        steps = steps +% 1u64;
+    }
+    return DNS_ERR_PTR_LOOP;
+}
+
+/// Decode an RFC-1035 DNS response packet, validating QR=1, TXID, RCODE==0, and extracting
+/// A (IPv4 -> `out_ipv4`) and AAAA (IPv6 16B records -> `out_ipv6`) answers.
+/// Returns `((a_count << 16) | aaaa_count)` as `i64` (>= 0), or `< 0` on error.
+@verify(checked)
+fn dns_decode_response(
+    pkt: Slice<u8>,
+    pkt_len: u64,
+    expect_txid: u32,
+    out_ipv4: MutSlice<u32>,
+    out_ipv6: MutSlice<u8>,
+) -> i64 effect(pure) {
+    if pkt_len < 12u64 || pkt_len > pkt.len { return DNS_ERR_TRUNCATED; }
+    let txid: u32 = mem::load_u16_be(pkt, 0u64);
+    if txid != (expect_txid & 0xFFFFu32) { return DNS_ERR_TXID; }
+    let flags: u32 = mem::load_u16_be(pkt, 2u64);
+    if (flags & 0x8000u32) == 0u32 { return DNS_ERR_RCODE; } // Must be QR=1 response
+    if (flags & 0x000Fu32) != 0u32 { return DNS_ERR_RCODE; } // RCODE != NOERROR
+    let qdcount: u64 = mem::load_u16_be(pkt, 4u64) as u64;
+    let ancount: u64 = mem::load_u16_be(pkt, 6u64) as u64;
+
+    let mut p: u64 = 12u64;
+    for _q in 0..qdcount {
+        let next: i64 = dns_skip_name(pkt, pkt_len, p);
+        if next < 0i64 { return next; }
+        p = next as u64;
+        if p +% 4u64 > pkt_len { return DNS_ERR_TRUNCATED; }
+        p = p +% 4u64; // QTYPE + QCLASS
+    }
+
+    let mut a_cnt: u64 = 0u64;
+    let mut aaaa_cnt: u64 = 0u64;
+    for _a in 0..ancount {
+        let next: i64 = dns_skip_name(pkt, pkt_len, p);
+        if next < 0i64 { return next; }
+        p = next as u64;
+        if p +% 10u64 > pkt_len { return DNS_ERR_TRUNCATED; }
+        let rtype: u32 = mem::load_u16_be(pkt, p);
+        let rclass: u32 = mem::load_u16_be(pkt, p +% 2u64);
+        let rdlen: u64 = mem::load_u16_be(pkt, p +% 8u64) as u64;
+        p = p +% 10u64;
+        if p +% rdlen > pkt_len { return DNS_ERR_TRUNCATED; }
+        if rclass == DNS_CLASS_IN && rtype == DNS_QTYPE_A && rdlen == 4u64 {
+            if a_cnt < out_ipv4.len {
+                out_ipv4[a_cnt] = mem::load_u32_be(pkt, p);
+                a_cnt = a_cnt +% 1u64;
+            }
+        } else if rclass == DNS_CLASS_IN && rtype == DNS_QTYPE_AAAA && rdlen == 16u64 {
+            let v6_off: u64 = aaaa_cnt *% 16u64;
+            if v6_off +% 16u64 <= out_ipv6.len {
+                let _cp: i64 = mem::copy(out_ipv6, v6_off, pkt, p, 16u64);
+                aaaa_cnt = aaaa_cnt +% 1u64;
+            }
+        }
+        p = p +% rdlen;
+    }
+    return ((a_cnt << 16u64) | (aaaa_cnt & 0xFFFFu64)) as i64;
+}
+
+/// Live UDP DNS query helper (`server_ipv4` in host byte order, `timeout_us` wait).
+@verify(checked)
+fn dns_query_udp(
+    server_ipv4: u32,
+    qname: Slice<u8>,
+    qtype: u32,
+    txid: u32,
+    timeout_us: u64,
+    out_ipv4: MutSlice<u32>,
+    out_ipv6: MutSlice<u8>,
+) -> i64 effect(io) {
+    let fd: i64 = os::os_udp_bind(0u32, 0u32, 65536u32, false);
+    if fd < 0i64 { return fd; }
+    let mut res: i64 = DNS_ERR_TRUNCATED;
+    arena da(2048u64) {
+        let mut qbuf: MutSlice<u8> = da.alloc_slice::<u8>(512u64);
+        let mut rbuf: MutSlice<u8> = da.alloc_slice::<u8>(1024u64);
+        let mut peer_out: MutSlice<u64> = da.alloc_slice::<u64>(1u64);
+        let qlen: i64 = dns_encode_query(qname, qtype, txid, qbuf);
+        if qlen > 0i64 {
+            let dst_peer: u64 = ((server_ipv4 as u64) << 32u64) | (DNS_PORT as u64);
+            let sent: i64 = os::os_udp_sendto(fd, qbuf, qlen as u64, dst_peer);
+            if sent == qlen {
+                let ready: i64 = os::os_udp_poll(fd, timeout_us);
+                if ready > 0i64 {
+                    let rlen: i64 = os::os_udp_recvfrom(fd, rbuf, peer_out);
+                    if rlen > 0i64 {
+                        res = dns_decode_response(rbuf, rlen as u64, txid, out_ipv4, out_ipv6);
+                    }
+                }
+            }
+        }
+    }
+    let _cl: i64 = os::os_fd_close(fd);
+    return res;
+}
+
+@test
+@verify(checked)
+fn test_dns_resolv_conf_and_rfc1035_roundtrip() -> u64 effect(pure) {
+    arena a(2048u64) {
+        let conf: Slice<u8> = "# comment\nsearch example.local\nnameserver 1.1.1.1\n  nameserver\t8.8.4.4 # backup\nnameserver 2001:4860:4860::8888\n";
+        let mut ns: MutSlice<u32> = a.alloc_slice::<u32>(4u64);
+        let cnt: u64 = dns_parse_resolv_conf(conf, ns);
+        if cnt != 2u64 { return 1u64; }
+        if ns[0u64] != 0x01010101u32 || ns[1u64] != 0x08080404u32 { return 2u64; }
+
+        let mut q: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let qlen: i64 = dns_encode_query("api.anthropic.com", DNS_QTYPE_A, 0x1234u32, q);
+        if qlen != 35i64 { return 3u64; }
+        if q[12u64] != 3u8 || q[16u64] != 9u8 || q[26u64] != 3u8 || q[30u64] != 0u8 { return 4u64; }
+
+        // Craft synthetic RFC-1035 response with 1 A (93.184.216.34) + 1 AAAA using 0xC00C compression pointer!
+        let mut resp: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let _c: i64 = mem::copy(resp, 0u64, q, 0u64, 35u64);
+        mem::store_u16_be(resp, 2u64, 0x8180u32); // QR=1, RD=1, RA=1, NOERROR
+        mem::store_u16_be(resp, 6u64, 2u32);      // ANCOUNT=2
+        let mut p: u64 = 35u64;
+        // Answer 1: ptr 0xC00C, TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, 93.184.216.34
+        mem::store_u16_be(resp, p, 0xC00Cu32); p = p +% 2u64;
+        mem::store_u16_be(resp, p, DNS_QTYPE_A); p = p +% 2u64;
+        mem::store_u16_be(resp, p, DNS_CLASS_IN); p = p +% 2u64;
+        mem::store_u32_be(resp, p, 60u32); p = p +% 4u64;
+        mem::store_u16_be(resp, p, 4u32); p = p +% 2u64;
+        resp[p] = 93u8; resp[p +% 1u64] = 184u8; resp[p +% 2u64] = 216u8; resp[p +% 3u64] = 34u8;
+        p = p +% 4u64;
+        // Answer 2: ptr 0xC00C, TYPE=AAAA(28), CLASS=IN(1), TTL=60, RDLEN=16, 2606:2800::1
+        mem::store_u16_be(resp, p, 0xC00Cu32); p = p +% 2u64;
+        mem::store_u16_be(resp, p, DNS_QTYPE_AAAA); p = p +% 2u64;
+        mem::store_u16_be(resp, p, DNS_CLASS_IN); p = p +% 2u64;
+        mem::store_u32_be(resp, p, 60u32); p = p +% 4u64;
+        mem::store_u16_be(resp, p, 16u32); p = p +% 2u64;
+        for k in 0..16u64 { resp[p +% k] = 0u8; }
+        resp[p] = 0x26u8; resp[p +% 1u64] = 0x06u8; resp[p +% 15u64] = 0x01u8;
+        p = p +% 16u64;
+
+        let mut v4: MutSlice<u32> = a.alloc_slice::<u32>(4u64);
+        let mut v6: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let rc: i64 = dns_decode_response(resp, p, 0x1234u32, v4, v6);
+        if rc != ((1i64 << 16i64) | 1i64) { return 5u64; }
+        if v4[0u64] != 0x5DB8D822u32 { return 6u64; }
+        if v6[0u64] != 0x26u8 || v6[15u64] != 0x01u8 { return 7u64; }
+
+        // Wrong TXID rejected
+        if dns_decode_response(resp, p, 0x9999u32, v4, v6) != DNS_ERR_TXID { return 8u64; }
+    }
+    return 0u64;
+}

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_WRITE_FROZEN")
+module tests::v110::compiler::twins::v110_freeze_post_write_err;
+
+fn bad() -> void effect(pure) {
+    arena a(4096u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        a.freeze();
+        s[0] = 7u8;
+    }
+}

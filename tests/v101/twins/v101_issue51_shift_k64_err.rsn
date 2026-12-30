@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v101::twins::v101_issue51_shift_k64_err;
+
+fn bad(lut: Slice<u8>, v: u64) -> u8 effect(pure)
+    requires(lut.len >= 16u64)
+    requires(v < 256u64)
+{
+    return lut[v >> 64u64];
+}

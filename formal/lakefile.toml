@@ -1,5 +1,5 @@
 name = "RaisinFormal"
-defaultTargets = ["RaisinFormal", "V05Soundness", "V06Soundness", "V07Soundness", "V071Soundness", "V09Soundness", "V10Soundness", "V11Soundness", "V12Soundness", "V13Soundness", "V14Soundness", "V15Soundness", "V16Soundness", "V17Soundness", "V18Soundness", "V19Soundness"]
+defaultTargets = ["RaisinFormal", "V05Soundness", "V06Soundness", "V07Soundness", "V071Soundness", "V09Soundness", "V10Soundness", "V11Soundness", "V12Soundness", "V13Soundness", "V14Soundness", "V15Soundness", "V16Soundness", "V17Soundness", "V18Soundness", "V19Soundness", "V20_22Contracts", "V20ProverHardening", "V21ExtentAndSlabAbi", "V22AesAndZygote", "V24Arm64Contracts", "V24Arm64Refinement"]
 
 [[lean_lib]]
 name = "RaisinFormal"
@@ -64,3 +64,27 @@ roots = ["Specs.V18Soundness"]
 [[lean_lib]]
 name = "V19Soundness"
 roots = ["Specs.V19Soundness"]
+
+[[lean_lib]]
+name = "V20_22Contracts"
+roots = ["Specs.Contracts.V20_22Contracts"]
+
+[[lean_lib]]
+name = "V20ProverHardening"
+roots = ["Proofs.V20ProverHardening"]
+
+[[lean_lib]]
+name = "V21ExtentAndSlabAbi"
+roots = ["Proofs.V21ExtentAndSlabAbi"]
+
+[[lean_lib]]
+name = "V22AesAndZygote"
+roots = ["Proofs.V22AesAndZygote"]
+
+[[lean_lib]]
+name = "V24Arm64Contracts"
+roots = ["Specs.Contracts.V24Arm64Contracts"]
+
+[[lean_lib]]
+name = "V24Arm64Refinement"
+roots = ["Proofs.V24Arm64Refinement"]

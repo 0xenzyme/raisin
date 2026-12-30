@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v101::twins::v101_issue51_shift_signed_ok;
+
+fn ok(v: u64) -> u64 effect(pure)
+    requires(v < 256u64)
+    ensures(result < 16u64)
+{
+    return v >> 4u64;
+}

@@ -1,0 +1,148 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v1.1-mem",
+  "branch": "zenpi",
+  "wave": "wave22_v110_extent_ffi",
+  "status": "PASS",
+  "blueprint": "docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md",
+  "gates_passed": [
+    "verify/gates/PLT-023.sh",
+    "verify/gates/PLT-024.sh",
+    "verify/gates/X86-023.sh",
+    "verify/gates/VER-023.sh",
+    "verify/gates/M-024.sh"
+  ],
+  "ring0_invariants": {
+    "python_files_in_repo": 0,
+    "external_crates_in_cargo_lock": 0,
+    "io_uring_references": 0,
+    "frozen_v20_22_contracts_diff_empty": true,
+    "frozen_slab_abi_v1_tsv_diff_empty": true,
+    "lean_sorry_count": 0,
+    "lean_custom_axiom_count": 0
+  },
+  "issues_closed_cumulative": {
+    "closed_count": 10,
+    "total_tracked": 13,
+    "closed_wave21": ["#52", "#49", "#50", "#51", "#53", "#56", "#55", "#54"],
+    "closed_wave22": ["#8", "#25"],
+    "remaining_open": ["#9", "#7", "#24"],
+    "wave22_receipts": {
+      "#8": {
+        "priority": "P1",
+        "status": "RESOLVED_ON_ZENPI_WAVE22",
+        "files": [
+          "platform/raisin_core/src/ast.rs",
+          "platform/raisin_core/src/parser.rs",
+          "platform/raisin_core/src/mir.rs",
+          "platform/raisin_core/src/ref_eval.rs",
+          "platform/raisin_prove_opt/src/prover.rs",
+          "platform/raisin_prove_opt/src/opt.rs",
+          "targets/x86_backend/raisin_x86/src/lower_x86.rs",
+          "targets/x86_backend/raisin_x86/src/regalloc.rs",
+          "tests/v110/compiler/pos_v110_compiler_core.rsn"
+        ],
+        "summary": "MirType::Array { elem: PrimType, len: u32 } (1..=4096) with runtime ArrayLoad/ArrayStore + DBM BoundsProof, packed align_up_8(len * elem.byte_size()) struct layout, strided row * len + idx SoaColumn in Table<T>, SROA exclusion, RefEval & native x86-64 lowering",
+        "regression_ids": ["M229", "M230"],
+        "mutant_ids": ["MUT-151", "MUT-152"],
+        "lean_theorems": ["strided_table_array_offset_in_bounds", "strided_table_array_offset_injective", "packed_array_align_up_8_sufficient"]
+      },
+      "#25": {
+        "priority": "P2",
+        "status": "RESOLVED_ON_ZENPI_WAVE22",
+        "files": [
+          "platform/raisin_core/src/mir.rs",
+          "platform/raisin_core/src/ref_eval.rs",
+          "stdlib/os.rsn",
+          "targets/x86_backend/raisin_x86/src/lower_x86.rs"
+        ],
+        "summary": "Complete Linux daemon/networking/UDS/VM syscalls: rt_sigprocmask (+ SIGPIPE suppression), signalfd4, eventfd2, timerfd_create/settime, setsockopt/getsockopt, UDP_SEGMENT (GSO) + UDP_GRO, AF_UNIX listen/accept/connect, sendmsg_scm_rights/recvmsg_scm_rights, TCP MSG_NOSIGNAL, mmap_ro_fd/munmap/mprotect/madvise/mseal_permanent/memfd_create/ftruncate/fallocate/pwrite/open_fd/fd_add_seals",
+        "regression_ids": ["M235"],
+        "mutant_ids": ["MUT-157"]
+      }
+    }
+  },
+  "extent_pool_arena_freeze_and_ffi": {
+    "extent_pool_ops": ["ExtentPoolInit", "ExtentPoolDestroy", "ExtentMapRo(sealed|worm|flock)", "ExtentUnmap", "ExtentSlice(LeaseEnter/LeaseExit)"],
+    "arena_freeze_safety": {
+      "p0_trap_03_zero_sys_mseal_in_arena_freeze": true,
+      "p0_trap_04_frozen_arenas_excluded_from_stack_buf": true,
+      "p0_trap_05_f02_sibling_mutslice_alias_rejected": true,
+      "p0_trap_05_ro_slice_sibling_allowed": true,
+      "regression_ids": ["M231", "M232", "M233", "M234"],
+      "mutant_ids": ["MUT-153", "MUT-154", "MUT-155", "MUT-156"]
+    },
+    "ffi_artifacts": {
+      "object_path": "verify/artifacts/raisin_slab_kernel_x86_64.o",
+      "header_path": "verify/artifacts/raisin_slab_kernel.h",
+      "object_size_bytes": 6848,
+      "pie_clean_relocations": 0,
+      "exports_le_6_gprs": [
+        "raisin_slab_verify_frame (4 GPRs)",
+        "raisin_slab_scan_spine (4 GPRs)",
+        "raisin_slab_crc32c (3 GPRs)",
+        "raisin_slab_scatter_plan (5 GPRs)"
+      ],
+      "tsv_golden_vectors_verified_in_rsn": "28/28",
+      "tsv_golden_vectors_verified_in_c_ffi_driver": "17/17 (0-byte parity on Zen 4 & EPYC)",
+      "tsv_golden_vectors_verified_in_lean4": "28/28"
+    }
+  },
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "frozen_contract": "formal/Specs/Contracts/V20_22Contracts.lean",
+    "frozen_tsv": "verify/conformance/slab_abi_v1.tsv",
+    "new_proof_module": "formal/Proofs/V21ExtentAndSlabAbi.lean",
+    "master_theorem": "Proofs.V21ExtentAndSlabAbi.v21_all_sound",
+    "v21_public_theorems": 32,
+    "lean_public_theorem_count": 915,
+    "lean_total_theorem_count": 1056,
+    "external_leanchecker_passed": true,
+    "live_conformance_runner_passed": true,
+    "live_slab_abi_tsv_lean_checked": "28/28",
+    "skip_lean_used": false,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 236,
+    "regression_total": 236,
+    "disk_twins_passed": 114,
+    "disk_twins_total": 114,
+    "live_pass_mutants_killed": 158,
+    "live_pass_mutants_total": 158,
+    "mutation_kill": 394,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "x86_64_differential_and_silicon": {
+    "corpus_files_verified": 310,
+    "corpus_pos_files": 197,
+    "corpus_neg_files": 113,
+    "corpus_twins": 113,
+    "refeval_tests_passed": 522,
+    "refeval_traps_passed": 36,
+    "inline_theorems_verified": 797,
+    "profiles_cross_compiled_elf_and_obj": ["scalar", "avx2", "avx512", "dispatch"],
+    "isa_hygiene": "PASS (0 YMM/ZMM in scalar ELF, 0 ZMM in avx2 ELF)",
+    "live_linux_silicon": {
+      "zen4_avx512_host": "sansha@192.168.50.228 (AMD Ryzen 9 7945HX, Linux 7.0)",
+      "zen4_profiles_executed": ["scalar", "avx2", "avx512", "dispatch"],
+      "zen4_result": "4/4 exit 0 + gcc PIE FFI 17/17 exit 0",
+      "epyc_avx2_host": "sansha@192.168.50.55 (x86_64 Linux EPYC, Linux 6.8)",
+      "epyc_profiles_executed": ["scalar", "avx2", "dispatch"],
+      "epyc_result": "3/3 exit 0 + gcc PIE FFI 17/17 exit 0"
+    },
+    "live_multiproc_smaps_rollup_pss": {
+      "host": "sansha@192.168.50.228 (Linux 7.0)",
+      "shared_slab_kib": 16384,
+      "concurrent_processes": 16,
+      "min_shared_clean_kib": 16384,
+      "shared_prefix_hit_pct": 100.0,
+      "max_private_dirty_kib": 8,
+      "sum_pss_kib": 16528,
+      "marginal_pss_kib_per_proc": 9,
+      "budget_marginal_pss_kib": 450,
+      "status": "PASS (50x under 450 KiB marginal PSS budget)"
+    }
+  }
+}

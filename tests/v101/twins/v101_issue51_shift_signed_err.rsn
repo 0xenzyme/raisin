@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_POSTCONDITION_UNPROVEN")
+module tests::v101::twins::v101_issue51_shift_signed_err;
+
+fn bad_signed(x: i64) -> i64 effect(pure)
+    requires(x < 256i64)
+    ensures(result >= 0i64)
+{
+    return x >> 4i64;
+}

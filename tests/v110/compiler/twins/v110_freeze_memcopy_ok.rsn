@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v110::compiler::twins::v110_freeze_memcopy_ok;
+
+fn ok(src: Slice<u8>) -> i64 effect(pure) requires(src.len >= 8u64) {
+    let mut n: i64 = 0i64;
+    arena a(4096u64) {
+        let mut dst: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        n = mem::copy(dst, 0u64, src, 0u64, 8u64);
+        a.freeze();
+    }
+    return n;
+}

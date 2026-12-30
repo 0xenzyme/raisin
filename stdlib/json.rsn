@@ -102,3 +102,878 @@ fn test_json_structural_scanner() -> u64 effect(pure) {
     if st2.valid { return 7u64; }
     return 0u64;
 }
+
+// ========================================================================= //
+// Wave-21 (#54): Complete Zero-Alloc RFC-8259 JSON Slice Readers & Writers
+// ========================================================================= //
+
+const JSON_NOT_FOUND: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+struct JsonSpan {
+    start: u64,
+    end: u64,
+    found: bool,
+}
+
+struct JsonNumResult {
+    val_i64: i64,
+    val_u64: u64,
+    is_neg: bool,
+    ok: bool,
+}
+
+@verify(checked)
+fn json_is_ws(c: u8) -> bool effect(pure) {
+    return c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8;
+}
+
+@verify(checked)
+fn json_skip_ws(doc: Slice<u8>, pos: u64, end: u64) -> u64 effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = pos;
+    while p < lim && json_is_ws(doc[p]) {
+        p = p +% 1u64;
+    }
+    return p;
+}
+
+@verify(checked)
+fn json_hex_nibble(c: u8) -> i64 effect(pure) {
+    if c >= b'0' && c <= b'9' { return (c -% b'0') as i64; }
+    if c >= b'a' && c <= b'f' { return ((c -% b'a') +% 10u8) as i64; }
+    if c >= b'A' && c <= b'F' { return ((c -% b'A') +% 10u8) as i64; }
+    return -1i64;
+}
+
+@verify(checked)
+fn json_parse_hex4(doc: Slice<u8>, pos: u64, end: u64) -> i64 effect(pure) {
+    if pos > end || end > doc.len || end -% pos < 4u64 { return -1i64; }
+    let h0: i64 = json_hex_nibble(doc[pos]);
+    let h1: i64 = json_hex_nibble(doc[pos +% 1u64]);
+    let h2: i64 = json_hex_nibble(doc[pos +% 2u64]);
+    let h3: i64 = json_hex_nibble(doc[pos +% 3u64]);
+    if h0 < 0i64 || h1 < 0i64 || h2 < 0i64 || h3 < 0i64 { return -1i64; }
+    return (h0 << 12i64) | (h1 << 8i64) | (h2 << 4i64) | h3;
+}
+
+// Validate & scan one RFC-8259 JSON string starting at `doc[pos] == '"'`.
+// Returns offset immediately after closing `"`, or `JSON_NOT_FOUND`.
+@verify(checked)
+fn json_scan_string_end(doc: Slice<u8>, pos: u64, end: u64) -> u64 effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    if pos >= lim || doc[pos] != 0x22u8 { return JSON_NOT_FOUND; }
+    let mut p: u64 = pos +% 1u64;
+    while p < lim {
+        let c: u8 = doc[p];
+        if c == 0x22u8 {
+            return p +% 1u64;
+        }
+        if c < 0x20u8 {
+            return JSON_NOT_FOUND; // RFC-8259 forbids unescaped control characters
+        }
+        if c == 0x5Cu8 {
+            p = p +% 1u64;
+            if p >= lim { return JSON_NOT_FOUND; }
+            let e: u8 = doc[p];
+            if e == 0x22u8 || e == 0x5Cu8 || e == 0x2Fu8 || e == b'b' || e == b'f'
+                || e == b'n' || e == b'r' || e == b't'
+            {
+                p = p +% 1u64;
+            } else if e == b'u' {
+                if json_parse_hex4(doc, p +% 1u64, lim) < 0i64 { return JSON_NOT_FOUND; }
+                p = p +% 5u64;
+            } else {
+                return JSON_NOT_FOUND;
+            }
+        } else {
+            p = p +% 1u64;
+        }
+    }
+    return JSON_NOT_FOUND;
+}
+
+// Validate & scan one RFC-8259 JSON number starting at `pos`. Returns end offset or `JSON_NOT_FOUND`.
+@verify(checked)
+fn json_scan_number_end(doc: Slice<u8>, pos: u64, end: u64) -> u64 effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = pos;
+    if p < lim && doc[p] == b'-' { p = p +% 1u64; }
+    if p >= lim { return JSON_NOT_FOUND; }
+    let d0: u8 = doc[p];
+    if d0 == b'0' {
+        p = p +% 1u64;
+    } else if d0 >= b'1' && d0 <= b'9' {
+        p = p +% 1u64;
+        while p < lim && doc[p] >= b'0' && doc[p] <= b'9' { p = p +% 1u64; }
+    } else {
+        return JSON_NOT_FOUND;
+    }
+    if p < lim && doc[p] == b'.' {
+        p = p +% 1u64;
+        if p >= lim || doc[p] < b'0' || doc[p] > b'9' { return JSON_NOT_FOUND; }
+        while p < lim && doc[p] >= b'0' && doc[p] <= b'9' { p = p +% 1u64; }
+    }
+    if p < lim && (doc[p] == b'e' || doc[p] == b'E') {
+        p = p +% 1u64;
+        if p < lim && (doc[p] == b'+' || doc[p] == b'-') { p = p +% 1u64; }
+        if p >= lim || doc[p] < b'0' || doc[p] > b'9' { return JSON_NOT_FOUND; }
+        while p < lim && doc[p] >= b'0' && doc[p] <= b'9' { p = p +% 1u64; }
+    }
+    return p;
+}
+
+// Zero-alloc iterative RFC-8259 JSON value scanner (supports nesting up to depth 64).
+// Skips leading whitespace from `pos` and returns offset right after the value, or `JSON_NOT_FOUND`.
+@verify(checked)
+fn json_value_end(doc: Slice<u8>, pos: u64, end: u64) -> u64 effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = json_skip_ws(doc, pos, lim);
+    if p >= lim { return JSON_NOT_FOUND; }
+
+    let mut depth: u64 = 0u64;
+    let mut stack_is_obj: u64 = 0u64;
+    let mut expect_value: bool = true;
+
+    while true {
+        if expect_value {
+            p = json_skip_ws(doc, p, lim);
+            if p >= lim { return JSON_NOT_FOUND; }
+            let c: u8 = doc[p];
+            if c == b'{' {
+                if depth >= 64u64 { return JSON_NOT_FOUND; }
+                stack_is_obj = stack_is_obj | (1u64 << depth);
+                depth = depth +% 1u64;
+                p = json_skip_ws(doc, p +% 1u64, lim);
+                if p >= lim { return JSON_NOT_FOUND; }
+                if doc[p] == b'}' {
+                    p = p +% 1u64;
+                    depth = depth -% 1u64;
+                    expect_value = false;
+                } else {
+                    let ke: u64 = json_scan_string_end(doc, p, lim);
+                    if ke == JSON_NOT_FOUND { return JSON_NOT_FOUND; }
+                    p = json_skip_ws(doc, ke, lim);
+                    if p >= lim || doc[p] != b':' { return JSON_NOT_FOUND; }
+                    p = p +% 1u64;
+                    expect_value = true;
+                }
+            } else if c == b'[' {
+                if depth >= 64u64 { return JSON_NOT_FOUND; }
+                stack_is_obj = stack_is_obj & (0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << depth));
+                depth = depth +% 1u64;
+                p = json_skip_ws(doc, p +% 1u64, lim);
+                if p >= lim { return JSON_NOT_FOUND; }
+                if doc[p] == b']' {
+                    p = p +% 1u64;
+                    depth = depth -% 1u64;
+                    expect_value = false;
+                } else {
+                    expect_value = true;
+                }
+            } else if c == 0x22u8 {
+                let se: u64 = json_scan_string_end(doc, p, lim);
+                if se == JSON_NOT_FOUND { return JSON_NOT_FOUND; }
+                p = se;
+                expect_value = false;
+            } else if c == b't' {
+                if lim -% p < 4u64 || doc[p +% 1u64] != b'r' || doc[p +% 2u64] != b'u' || doc[p +% 3u64] != b'e' {
+                    return JSON_NOT_FOUND;
+                }
+                p = p +% 4u64;
+                expect_value = false;
+            } else if c == b'f' {
+                if lim -% p < 5u64 || doc[p +% 1u64] != b'a' || doc[p +% 2u64] != b'l'
+                    || doc[p +% 3u64] != b's' || doc[p +% 4u64] != b'e'
+                {
+                    return JSON_NOT_FOUND;
+                }
+                p = p +% 5u64;
+                expect_value = false;
+            } else if c == b'n' {
+                if lim -% p < 4u64 || doc[p +% 1u64] != b'u' || doc[p +% 2u64] != b'l' || doc[p +% 3u64] != b'l' {
+                    return JSON_NOT_FOUND;
+                }
+                p = p +% 4u64;
+                expect_value = false;
+            } else if c == b'-' || (c >= b'0' && c <= b'9') {
+                let ne: u64 = json_scan_number_end(doc, p, lim);
+                if ne == JSON_NOT_FOUND { return JSON_NOT_FOUND; }
+                p = ne;
+                expect_value = false;
+            } else {
+                return JSON_NOT_FOUND;
+            }
+        } else {
+            if depth == 0u64 { return p; }
+            p = json_skip_ws(doc, p, lim);
+            if p >= lim { return JSON_NOT_FOUND; }
+            let in_obj: bool = ((stack_is_obj >> (depth -% 1u64)) & 1u64) != 0u64;
+            let c: u8 = doc[p];
+            if in_obj {
+                if c == b'}' {
+                    p = p +% 1u64;
+                    depth = depth -% 1u64;
+                } else if c == b',' {
+                    p = json_skip_ws(doc, p +% 1u64, lim);
+                    let ke: u64 = json_scan_string_end(doc, p, lim);
+                    if ke == JSON_NOT_FOUND { return JSON_NOT_FOUND; }
+                    p = json_skip_ws(doc, ke, lim);
+                    if p >= lim || doc[p] != b':' { return JSON_NOT_FOUND; }
+                    p = p +% 1u64;
+                    expect_value = true;
+                } else {
+                    return JSON_NOT_FOUND;
+                }
+            } else {
+                if c == b']' {
+                    p = p +% 1u64;
+                    depth = depth -% 1u64;
+                } else if c == b',' {
+                    p = p +% 1u64;
+                    expect_value = true;
+                } else {
+                    return JSON_NOT_FOUND;
+                }
+            }
+        }
+    }
+    return JSON_NOT_FOUND;
+}
+
+// Helper: encode Unicode scalar `cp` as UTF-8 into `out[off..]`. Returns bytes written (1..4) or -2 if full.
+@verify(checked)
+fn json_emit_utf8(cp: u32, out: MutSlice<u8>, off: u64) -> i64 effect(pure) {
+    if cp < 0x80u32 {
+        if off >= out.len { return -2i64; }
+        out[off] = cp as u8;
+        return 1i64;
+    }
+    if cp < 0x800u32 {
+        if off > out.len || out.len -% off < 2u64 { return -2i64; }
+        out[off] = (0xC0u32 | (cp >> 6u32)) as u8;
+        out[off +% 1u64] = (0x80u32 | (cp & 0x3Fu32)) as u8;
+        return 2i64;
+    }
+    if cp < 0x10000u32 {
+        if off > out.len || out.len -% off < 3u64 { return -2i64; }
+        out[off] = (0xE0u32 | (cp >> 12u32)) as u8;
+        out[off +% 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as u8;
+        out[off +% 2u64] = (0x80u32 | (cp & 0x3Fu32)) as u8;
+        return 3i64;
+    }
+    if off > out.len || out.len -% off < 4u64 { return -2i64; }
+    out[off] = (0xF0u32 | (cp >> 18u32)) as u8;
+    out[off +% 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)) as u8;
+    out[off +% 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)) as u8;
+    out[off +% 3u64] = (0x80u32 | (cp & 0x3Fu32)) as u8;
+    return 4i64;
+}
+
+// Unescape RFC-8259 JSON string in `doc[start..end]` into `out[out_off..]`.
+// Supports `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` (incl. UTF-16 surrogate pairs).
+// Returns decoded byte length (>= 0), -1 on malformed JSON string, or -2 on insufficient `out` capacity.
+@verify(checked)
+fn json_string_copy(
+    doc: Slice<u8>,
+    start: u64,
+    end: u64,
+    out: MutSlice<u8>,
+    out_off: u64,
+) -> i64 effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = json_skip_ws(doc, start, lim);
+    if p >= lim || doc[p] != 0x22u8 { return -1i64; }
+    p = p +% 1u64;
+    let mut wp: u64 = out_off;
+    while p < lim {
+        let c: u8 = doc[p];
+        if c == 0x22u8 {
+            return (wp -% out_off) as i64;
+        }
+        if c < 0x20u8 { return -1i64; }
+        if c == 0x5Cu8 {
+            p = p +% 1u64;
+            if p >= lim { return -1i64; }
+            let e: u8 = doc[p];
+            if e == b'u' {
+                let h: i64 = json_parse_hex4(doc, p +% 1u64, lim);
+                if h < 0i64 { return -1i64; }
+                p = p +% 5u64;
+                let mut cp: u32 = h as u32;
+                if cp >= 0xDC00u32 && cp <= 0xDFFFu32 { return -1i64; } // lone low surrogate
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    if lim -% p < 6u64 || doc[p] != 0x5Cu8 || doc[p +% 1u64] != b'u' { return -1i64; }
+                    let lo: i64 = json_parse_hex4(doc, p +% 2u64, lim);
+                    if lo < 0xDC00i64 || lo > 0xDFFFi64 { return -1i64; }
+                    p = p +% 6u64;
+                    cp = 0x10000u32 +% ((cp -% 0xD800u32) << 10u32) +% ((lo as u32) -% 0xDC00u32);
+                }
+                let nw: i64 = json_emit_utf8(cp, out, wp);
+                if nw < 0i64 { return nw; }
+                wp = wp +% (nw as u64);
+            } else {
+                let mut dec: u8 = 0u8;
+                if e == 0x22u8 { dec = 0x22u8; }
+                else if e == 0x5Cu8 { dec = 0x5Cu8; }
+                else if e == 0x2Fu8 { dec = 0x2Fu8; }
+                else if e == b'b' { dec = 0x08u8; }
+                else if e == b'f' { dec = 0x0Cu8; }
+                else if e == b'n' { dec = 0x0Au8; }
+                else if e == b'r' { dec = 0x0Du8; }
+                else if e == b't' { dec = 0x09u8; }
+                else { return -1i64; }
+                if wp >= out.len { return -2i64; }
+                out[wp] = dec;
+                wp = wp +% 1u64;
+                p = p +% 1u64;
+            }
+        } else {
+            if wp >= out.len { return -2i64; }
+            out[wp] = c;
+            wp = wp +% 1u64;
+            p = p +% 1u64;
+        }
+    }
+    return -1i64;
+}
+
+// Compare decoded RFC-8259 string `doc[str_start..str_end]` against raw UTF-8 `key` with zero heap allocation.
+@verify(checked)
+fn json_string_eq(doc: Slice<u8>, str_start: u64, str_end: u64, key: Slice<u8>) -> bool effect(pure) {
+    if str_end <= str_start +% 1u64 || str_end > doc.len { return false; }
+    if doc[str_start] != 0x22u8 || doc[str_end -% 1u64] != 0x22u8 { return false; }
+    let mut p: u64 = str_start +% 1u64;
+    let body_end: u64 = str_end -% 1u64;
+    let mut ki: u64 = 0u64;
+    arena ua(16u64) {
+        let mut utf8_tmp: MutSlice<u8> = ua.alloc_slice::<u8>(4u64);
+        while p < body_end {
+            let c: u8 = doc[p];
+            if c == 0x5Cu8 {
+                p = p +% 1u64;
+                if p >= body_end { return false; }
+                let e: u8 = doc[p];
+                if e == b'u' {
+                    let h: i64 = json_parse_hex4(doc, p +% 1u64, body_end);
+                    if h < 0i64 { return false; }
+                    p = p +% 5u64;
+                    let mut cp: u32 = h as u32;
+                    if cp >= 0xDC00u32 && cp <= 0xDFFFu32 { return false; }
+                    if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                        if body_end -% p < 6u64 || doc[p] != 0x5Cu8 || doc[p +% 1u64] != b'u' { return false; }
+                        let lo: i64 = json_parse_hex4(doc, p +% 2u64, body_end);
+                        if lo < 0xDC00i64 || lo > 0xDFFFi64 { return false; }
+                        p = p +% 6u64;
+                        cp = 0x10000u32 +% ((cp -% 0xD800u32) << 10u32) +% ((lo as u32) -% 0xDC00u32);
+                    }
+                    let nw: i64 = json_emit_utf8(cp, utf8_tmp, 0u64);
+                    if nw <= 0i64 { return false; }
+                    let nwu: u64 = nw as u64;
+                    if ki +% nwu > key.len { return false; }
+                    for j in 0..nwu {
+                        if key[ki +% j] != utf8_tmp[j] { return false; }
+                    }
+                    ki = ki +% nwu;
+                } else {
+                    let mut dec: u8 = 0u8;
+                    if e == 0x22u8 { dec = 0x22u8; }
+                    else if e == 0x5Cu8 { dec = 0x5Cu8; }
+                    else if e == 0x2Fu8 { dec = 0x2Fu8; }
+                    else if e == b'b' { dec = 0x08u8; }
+                    else if e == b'f' { dec = 0x0Cu8; }
+                    else if e == b'n' { dec = 0x0Au8; }
+                    else if e == b'r' { dec = 0x0Du8; }
+                    else if e == b't' { dec = 0x09u8; }
+                    else { return false; }
+                    if ki >= key.len || key[ki] != dec { return false; }
+                    ki = ki +% 1u64;
+                    p = p +% 1u64;
+                }
+            } else {
+                if ki >= key.len || key[ki] != c { return false; }
+                ki = ki +% 1u64;
+                p = p +% 1u64;
+            }
+        }
+    }
+    return ki == key.len;
+}
+
+// Look up member `key` in top-level JSON object `doc[obj_start..obj_end]`.
+@verify(checked)
+fn json_member(doc: Slice<u8>, obj_start: u64, obj_end: u64, key: Slice<u8>) -> JsonSpan effect(pure) {
+    let mut lim: u64 = obj_end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = json_skip_ws(doc, obj_start, lim);
+    if p >= lim || doc[p] != b'{' {
+        return JsonSpan { start: 0u64, end: 0u64, found: false };
+    }
+    p = json_skip_ws(doc, p +% 1u64, lim);
+    if p < lim && doc[p] == b'}' {
+        return JsonSpan { start: 0u64, end: 0u64, found: false };
+    }
+    while p < lim {
+        let ks: u64 = p;
+        let ke: u64 = json_scan_string_end(doc, ks, lim);
+        if ke == JSON_NOT_FOUND {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        p = json_skip_ws(doc, ke, lim);
+        if p >= lim || doc[p] != b':' {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        let vs: u64 = json_skip_ws(doc, p +% 1u64, lim);
+        let ve: u64 = json_value_end(doc, vs, lim);
+        if ve == JSON_NOT_FOUND {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        if json_string_eq(doc, ks, ke, key) {
+            return JsonSpan { start: vs, end: ve, found: true };
+        }
+        p = json_skip_ws(doc, ve, lim);
+        if p >= lim { return JsonSpan { start: 0u64, end: 0u64, found: false }; }
+        if doc[p] == b'}' {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        if doc[p] != b',' {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        p = json_skip_ws(doc, p +% 1u64, lim);
+    }
+    return JsonSpan { start: 0u64, end: 0u64, found: false };
+}
+
+// Helper: look up 0-based element `idx` in JSON array `doc[arr_start..arr_end]`.
+@verify(checked)
+fn json_array_elem(doc: Slice<u8>, arr_start: u64, arr_end: u64, idx: u64) -> JsonSpan effect(pure) {
+    let mut lim: u64 = arr_end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = json_skip_ws(doc, arr_start, lim);
+    if p >= lim || doc[p] != b'[' {
+        return JsonSpan { start: 0u64, end: 0u64, found: false };
+    }
+    p = json_skip_ws(doc, p +% 1u64, lim);
+    if p < lim && doc[p] == b']' {
+        return JsonSpan { start: 0u64, end: 0u64, found: false };
+    }
+    let mut cur: u64 = 0u64;
+    while p < lim {
+        let vs: u64 = json_skip_ws(doc, p, lim);
+        let ve: u64 = json_value_end(doc, vs, lim);
+        if ve == JSON_NOT_FOUND {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        if cur == idx {
+            return JsonSpan { start: vs, end: ve, found: true };
+        }
+        cur = cur +% 1u64;
+        p = json_skip_ws(doc, ve, lim);
+        if p >= lim || doc[p] == b']' {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        if doc[p] != b',' {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        p = p +% 1u64;
+    }
+    return JsonSpan { start: 0u64, end: 0u64, found: false };
+}
+
+// Dot-path lookup (`"a.b.c"` or `"items.0.name"` or single key `"ver"`) over `doc`.
+@verify(checked)
+fn json_find(doc: Slice<u8>, path: Slice<u8>) -> JsonSpan effect(pure) {
+    let rs: u64 = json_skip_ws(doc, 0u64, doc.len);
+    let re: u64 = json_value_end(doc, rs, doc.len);
+    if re == JSON_NOT_FOUND {
+        return JsonSpan { start: 0u64, end: 0u64, found: false };
+    }
+    if path.len == 0u64 {
+        return JsonSpan { start: rs, end: re, found: true };
+    }
+    let mut cur_s: u64 = rs;
+    let mut cur_e: u64 = re;
+    let mut pos: u64 = 0u64;
+    while pos <= path.len {
+        let mut dot: u64 = pos;
+        while dot < path.len && path[dot] != b'.' {
+            dot = dot +% 1u64;
+        }
+        let seg: Slice<u8> = path[pos..dot];
+        let lead: u64 = json_skip_ws(doc, cur_s, cur_e);
+        if lead >= cur_e {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        if doc[lead] == b'{' {
+            let sp: JsonSpan = json_member(doc, cur_s, cur_e, seg);
+            if !sp.found { return sp; }
+            cur_s = sp.start;
+            cur_e = sp.end;
+        } else if doc[lead] == b'[' {
+            if seg.len == 0u64 {
+                return JsonSpan { start: 0u64, end: 0u64, found: false };
+            }
+            let mut idx: u64 = 0u64;
+            for j in 0..seg.len {
+                let d: u8 = seg[j];
+                if d < b'0' || d > b'9' {
+                    return JsonSpan { start: 0u64, end: 0u64, found: false };
+                }
+                idx = idx *% 10u64 +% ((d -% b'0') as u64);
+            }
+            let sp: JsonSpan = json_array_elem(doc, cur_s, cur_e, idx);
+            if !sp.found { return sp; }
+            cur_s = sp.start;
+            cur_e = sp.end;
+        } else {
+            return JsonSpan { start: 0u64, end: 0u64, found: false };
+        }
+        if dot >= path.len { break; }
+        pos = dot +% 1u64;
+    }
+    return JsonSpan { start: cur_s, end: cur_e, found: true };
+}
+
+// Parse exact integer JSON number in `doc[start..end]` (supports full `i64::MIN..=u64::MAX`, rejects leading zeros & overflow).
+@verify(checked)
+fn json_number(doc: Slice<u8>, start: u64, end: u64) -> JsonNumResult effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = json_skip_ws(doc, start, lim);
+    if p >= lim {
+        return JsonNumResult { val_i64: 0i64, val_u64: 0u64, is_neg: false, ok: false };
+    }
+    let mut neg: bool = false;
+    if doc[p] == b'-' {
+        neg = true;
+        p = p +% 1u64;
+    }
+    if p >= lim || doc[p] < b'0' || doc[p] > b'9' {
+        return JsonNumResult { val_i64: 0i64, val_u64: 0u64, is_neg: false, ok: false };
+    }
+    let first: u8 = doc[p];
+    let mut acc: u64 = (first -% b'0') as u64;
+    p = p +% 1u64;
+    if first == b'0' {
+        if p < lim && doc[p] >= b'0' && doc[p] <= b'9' {
+            return JsonNumResult { val_i64: 0i64, val_u64: 0u64, is_neg: false, ok: false }; // leading zero forbidden
+        }
+    } else {
+        while p < lim && doc[p] >= b'0' && doc[p] <= b'9' {
+            let dig: u64 = (doc[p] -% b'0') as u64;
+            if neg {
+                if acc > 922337203685477580u64 || (acc == 922337203685477580u64 && dig > 8u64) {
+                    return JsonNumResult { val_i64: 0i64, val_u64: 0u64, is_neg: true, ok: false };
+                }
+            } else {
+                if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && dig > 5u64) {
+                    return JsonNumResult { val_i64: 0i64, val_u64: 0u64, is_neg: false, ok: false };
+                }
+            }
+            acc = acc *% 10u64 +% dig;
+            p = p +% 1u64;
+        }
+    }
+    p = json_skip_ws(doc, p, lim);
+    if p != lim {
+        return JsonNumResult { val_i64: 0i64, val_u64: 0u64, is_neg: neg, ok: false };
+    }
+    if neg {
+        let vi: i64 = (0u64 -% acc) as i64;
+        return JsonNumResult { val_i64: vi, val_u64: 0u64, is_neg: acc != 0u64, ok: true };
+    }
+    return JsonNumResult { val_i64: acc as i64, val_u64: acc, is_neg: false, ok: true };
+}
+
+// Parse JSON array of signed 64-bit integers in `doc[start..end]` into `out[0..count]`.
+// Returns count written (>= 0), -1 on malformed array/element, or -2 if `out` capacity exceeded.
+@verify(checked)
+fn json_array_numbers(
+    doc: Slice<u8>,
+    start: u64,
+    end: u64,
+    out: MutSlice<i64>,
+    max_out: u64,
+) -> i64 effect(pure) {
+    let mut lim: u64 = end;
+    if lim > doc.len { lim = doc.len; }
+    let mut cap: u64 = max_out;
+    if cap > out.len { cap = out.len; }
+    let mut p: u64 = json_skip_ws(doc, start, lim);
+    if p >= lim || doc[p] != b'[' { return -1i64; }
+    p = json_skip_ws(doc, p +% 1u64, lim);
+    if p < lim && doc[p] == b']' {
+        let tail: u64 = json_skip_ws(doc, p +% 1u64, lim);
+        if tail != lim { return -1i64; }
+        return 0i64;
+    }
+    let mut count: u64 = 0u64;
+    while p < lim {
+        let vs: u64 = json_skip_ws(doc, p, lim);
+        let ve: u64 = json_scan_number_end(doc, vs, lim);
+        if ve == JSON_NOT_FOUND { return -1i64; }
+        let nr: JsonNumResult = json_number(doc, vs, ve);
+        if !nr.ok { return -1i64; }
+        if !nr.is_neg && nr.val_u64 > 9223372036854775807u64 { return -1i64; }
+        if count >= cap { return -2i64; }
+        out[count] = nr.val_i64;
+        count = count +% 1u64;
+        p = json_skip_ws(doc, ve, lim);
+        if p >= lim { return -1i64; }
+        if doc[p] == b']' {
+            let tail: u64 = json_skip_ws(doc, p +% 1u64, lim);
+            if tail != lim { return -1i64; }
+            return count as i64;
+        }
+        if doc[p] != b',' { return -1i64; }
+        p = p +% 1u64;
+    }
+    return -1i64;
+}
+
+// Streaming Writer: write decimal `u64` into `out[off..]`. Returns bytes written (1..20) or -1 if full.
+@verify(checked)
+fn json_put_u64(out: MutSlice<u8>, off: u64, val: u64) -> i64 effect(pure) {
+    if off >= out.len { return -1i64; }
+    if val == 0u64 {
+        out[off] = b'0';
+        return 1i64;
+    }
+    arena da(32u64) {
+        let mut rev: MutSlice<u8> = da.alloc_slice::<u8>(24u64);
+        let mut n: u64 = 0u64;
+        let mut v: u64 = val;
+        while v > 0u64 {
+            rev[n] = (b'0' +% ((v % 10u64) as u8));
+            v = v / 10u64;
+            n = n +% 1u64;
+        }
+        if out.len -% off < n { return -1i64; }
+        for i in 0..n {
+            out[off +% i] = rev[n -% 1u64 -% i];
+        }
+        return n as i64;
+    }
+}
+
+// Streaming Writer: write decimal `i64` (including `i64::MIN`) into `out[off..]`. Returns bytes written or -1.
+@verify(checked)
+fn json_put_i64(out: MutSlice<u8>, off: u64, val: i64) -> i64 effect(pure) {
+    if val < 0i64 {
+        if off >= out.len { return -1i64; }
+        out[off] = b'-';
+        let mag: u64 = 0u64 -% (val as u64);
+        let nw: i64 = json_put_u64(out, off +% 1u64, mag);
+        if nw < 0i64 { return -1i64; }
+        return 1i64 +% nw;
+    }
+    return json_put_u64(out, off, val as u64);
+}
+
+@verify(checked)
+fn json_hex_lower(nib: u8) -> u8 effect(pure) {
+    let v: u8 = nib & 0x0Fu8;
+    if v < 10u8 { return b'0' +% v; }
+    return b'a' +% (v -% 10u8);
+}
+
+// Streaming Writer: write RFC-8259-escaped quoted JSON string `"..."` into `out[off..]`.
+// Escapes `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all other control chars `< 0x20` as `\u00XX`.
+// Returns bytes written (>= 2) or -1 if `out` has insufficient capacity.
+@verify(checked)
+fn json_put_string(out: MutSlice<u8>, off: u64, s: Slice<u8>) -> i64 effect(pure) {
+    if off >= out.len { return -1i64; }
+    let mut wp: u64 = off;
+    out[wp] = 0x22u8;
+    wp = wp +% 1u64;
+    for i in 0..s.len {
+        let c: u8 = s[i];
+        if c == 0x22u8 || c == 0x5Cu8 || c == 0x08u8 || c == 0x0Cu8
+            || c == 0x0Au8 || c == 0x0Du8 || c == 0x09u8
+        {
+            if wp > out.len || out.len -% wp < 2u64 { return -1i64; }
+            out[wp] = 0x5Cu8;
+            if c == 0x22u8 { out[wp +% 1u64] = 0x22u8; }
+            else if c == 0x5Cu8 { out[wp +% 1u64] = 0x5Cu8; }
+            else if c == 0x08u8 { out[wp +% 1u64] = b'b'; }
+            else if c == 0x0Cu8 { out[wp +% 1u64] = b'f'; }
+            else if c == 0x0Au8 { out[wp +% 1u64] = b'n'; }
+            else if c == 0x0Du8 { out[wp +% 1u64] = b'r'; }
+            else { out[wp +% 1u64] = b't'; }
+            wp = wp +% 2u64;
+        } else if c < 0x20u8 {
+            if wp > out.len || out.len -% wp < 6u64 { return -1i64; }
+            out[wp] = 0x5Cu8;
+            out[wp +% 1u64] = b'u';
+            out[wp +% 2u64] = b'0';
+            out[wp +% 3u64] = b'0';
+            out[wp +% 4u64] = json_hex_lower(c >> 4u8);
+            out[wp +% 5u64] = json_hex_lower(c & 0x0Fu8);
+            wp = wp +% 6u64;
+        } else {
+            if wp >= out.len { return -1i64; }
+            out[wp] = c;
+            wp = wp +% 1u64;
+        }
+    }
+    if wp >= out.len { return -1i64; }
+    out[wp] = 0x22u8;
+    wp = wp +% 1u64;
+    return (wp -% off) as i64;
+}
+
+// Streaming Writer: copy all `"k":v` members of object `doc[obj_start..obj_end]` EXCEPT `exclude_key`
+// into `out[out_off..]` separated by commas (with optional leading comma when `need_leading_comma` is true).
+// Returns bytes written (>= 0), -1 on malformed object, or -2 on insufficient `out` capacity.
+@verify(checked)
+fn json_copy_members_except(
+    doc: Slice<u8>,
+    obj_start: u64,
+    obj_end: u64,
+    exclude_key: Slice<u8>,
+    out: MutSlice<u8>,
+    out_off: u64,
+    need_leading_comma: bool,
+) -> i64 effect(pure) {
+    let mut lim: u64 = obj_end;
+    if lim > doc.len { lim = doc.len; }
+    let mut p: u64 = json_skip_ws(doc, obj_start, lim);
+    if p >= lim || doc[p] != b'{' { return -1i64; }
+    p = json_skip_ws(doc, p +% 1u64, lim);
+    if p < lim && doc[p] == b'}' { return 0i64; }
+    let mut wp: u64 = out_off;
+    let mut emitted_any: bool = need_leading_comma;
+    while p < lim {
+        let ks: u64 = p;
+        let ke: u64 = json_scan_string_end(doc, ks, lim);
+        if ke == JSON_NOT_FOUND { return -1i64; }
+        p = json_skip_ws(doc, ke, lim);
+        if p >= lim || doc[p] != b':' { return -1i64; }
+        let vs: u64 = json_skip_ws(doc, p +% 1u64, lim);
+        let ve: u64 = json_value_end(doc, vs, lim);
+        if ve == JSON_NOT_FOUND { return -1i64; }
+        if !json_string_eq(doc, ks, ke, exclude_key) {
+            let klen: u64 = ke -% ks;
+            let vlen: u64 = ve -% vs;
+            let mut need: u64 = klen +% 1u64 +% vlen;
+            if emitted_any { need = need +% 1u64; }
+            if wp > out.len || out.len -% wp < need { return -2i64; }
+            if emitted_any {
+                out[wp] = b',';
+                wp = wp +% 1u64;
+            }
+            for i in 0..klen { out[wp +% i] = doc[ks +% i]; }
+            wp = wp +% klen;
+            out[wp] = b':';
+            wp = wp +% 1u64;
+            for i in 0..vlen { out[wp +% i] = doc[vs +% i]; }
+            wp = wp +% vlen;
+            emitted_any = true;
+        }
+        p = json_skip_ws(doc, ve, lim);
+        if p >= lim { return -1i64; }
+        if doc[p] == b'}' {
+            return (wp -% out_off) as i64;
+        }
+        if doc[p] != b',' { return -1i64; }
+        p = json_skip_ws(doc, p +% 1u64, lim);
+    }
+    return -1i64;
+}
+
+@test
+@verify(checked)
+fn test_json_readers_and_writers_v101() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let doc: Slice<u8> = "{\"meta\":{\"ver\":42,\"neg\":-9223372036854775808,\"msg\":\"hi\\n\\\"\\\\\\t\\u0041\\u03B1\"},\"nums\":[10,-20,300],\"drop\":\"old\"}";
+        let ve: u64 = json_value_end(doc, 0u64, doc.len);
+        if ve != doc.len { return 1u64; }
+
+        let sp_ver: JsonSpan = json_find(doc, "meta.ver");
+        if !sp_ver.found { return 2u64; }
+        let n_ver: JsonNumResult = json_number(doc, sp_ver.start, sp_ver.end);
+        if !n_ver.ok || n_ver.val_u64 != 42u64 || n_ver.val_i64 != 42i64 { return 3u64; }
+
+        let sp_neg: JsonSpan = json_find(doc, "meta.neg");
+        if !sp_neg.found { return 4u64; }
+        let n_neg: JsonNumResult = json_number(doc, sp_neg.start, sp_neg.end);
+        if !n_neg.ok || !n_neg.is_neg || n_neg.val_i64 != (-9223372036854775807i64 -% 1i64) { return 5u64; }
+
+        let sp_msg: JsonSpan = json_find(doc, "meta.msg");
+        if !sp_msg.found { return 6u64; }
+        let mut decoded: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let dlen: i64 = json_string_copy(doc, sp_msg.start, sp_msg.end, decoded, 0u64);
+        // "hi\n\"\\\tA" (7B) + UTF-8 U+03B1 (0xCE 0xB1, 2B) = 9B
+        if dlen != 9i64 { return 7u64; }
+        if decoded[0u64] != b'h' || decoded[2u64] != 0x0Au8 || decoded[3u64] != 0x22u8
+            || decoded[4u64] != 0x5Cu8 || decoded[5u64] != 0x09u8 || decoded[6u64] != b'A'
+            || decoded[7u64] != 0xCEu8 || decoded[8u64] != 0xB1u8
+        {
+            return 8u64;
+        }
+
+        let sp_nums: JsonSpan = json_member(doc, 0u64, doc.len, "nums");
+        if !sp_nums.found { return 9u64; }
+        let mut arr: MutSlice<i64> = a.alloc_slice::<i64>(8u64);
+        let cnt: i64 = json_array_numbers(doc, sp_nums.start, sp_nums.end, arr, 8u64);
+        if cnt != 3i64 || arr[0u64] != 10i64 || arr[1u64] != -20i64 || arr[2u64] != 300i64 { return 10u64; }
+
+        // Test writers + RFC-8259 escaping round-trip + json_copy_members_except
+        let mut out: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let mut wp: u64 = 0u64;
+        out[wp] = b'{'; wp = wp +% 1u64;
+        let k1: i64 = json_put_string(out, wp, "s");
+        if k1 <= 0i64 { return 11u64; }
+        wp = wp +% (k1 as u64);
+        out[wp] = b':'; wp = wp +% 1u64;
+        let mut raw: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        raw[0u64] = b'a'; raw[1u64] = 0x22u8; raw[2u64] = 0x5Cu8; raw[3u64] = 0x0Au8;
+        raw[4u64] = 0x0Du8; raw[5u64] = 0x09u8; raw[6u64] = 0x01u8; raw[7u64] = b'z';
+        let w_str: i64 = json_put_string(out, wp, raw);
+        if w_str <= 0i64 { return 12u64; }
+        wp = wp +% (w_str as u64);
+        out[wp] = b','; wp = wp +% 1u64;
+        let k2: i64 = json_put_string(out, wp, "n");
+        if k2 <= 0i64 { return 13u64; }
+        wp = wp +% (k2 as u64);
+        out[wp] = b':'; wp = wp +% 1u64;
+        let w_num: i64 = json_put_i64(out, wp, -9223372036854775807i64 -% 1i64);
+        if w_num != 20i64 { return 14u64; }
+        wp = wp +% (w_num as u64);
+        out[wp] = b','; wp = wp +% 1u64;
+        let k3: i64 = json_put_string(out, wp, "u");
+        if k3 <= 0i64 { return 15u64; }
+        wp = wp +% (k3 as u64);
+        out[wp] = b':'; wp = wp +% 1u64;
+        let w_u: i64 = json_put_u64(out, wp, 18446744073709551615u64);
+        if w_u != 20i64 { return 16u64; }
+        wp = wp +% (w_u as u64);
+
+        let copied: i64 = json_copy_members_except(doc, 0u64, doc.len, "drop", out, wp, true);
+        if copied <= 0i64 { return 17u64; }
+        wp = wp +% (copied as u64);
+        out[wp] = b'}'; wp = wp +% 1u64;
+
+        let out_doc: Slice<u8> = out[0u64..wp];
+        if json_value_end(out_doc, 0u64, out_doc.len) != out_doc.len { return 18u64; }
+        // Excluded key must be absent, preserved key must be present, and escaped string must round-trip!
+        let sp_drop: JsonSpan = json_find(out_doc, "drop");
+        if sp_drop.found { return 19u64; }
+        let sp_s: JsonSpan = json_find(out_doc, "s");
+        if !sp_s.found { return 20u64; }
+        let rt_len: i64 = json_string_copy(out_doc, sp_s.start, sp_s.end, decoded, 0u64);
+        if rt_len != 8i64 { return 21u64; }
+        for i in 0..8u64 {
+            if decoded[i] != raw[i] { return 22u64; }
+        }
+        let sp_u: JsonSpan = json_find(out_doc, "u");
+        if !sp_u.found { return 23u64; }
+        let nu: JsonNumResult = json_number(out_doc, sp_u.start, sp_u.end);
+        if !nu.ok || nu.val_u64 != 18446744073709551615u64 { return 24u64; }
+    }
+    return 0u64;
+}

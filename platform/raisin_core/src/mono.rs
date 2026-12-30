@@ -476,6 +476,11 @@ impl<'a> MonoCtx<'a> {
                 for &e in &elems { self.rewrite_expr_in_place(e); }
                 ExprKind::ArrayLit(elems)
             }
+            ExprKind::ArrayRepeat { value, count } => {
+                self.rewrite_expr_in_place(value);
+                self.rewrite_expr_in_place(count);
+                ExprKind::ArrayRepeat { value, count }
+            }
             other => other,
         };
         self.out.exprs[eid as usize] = ExprNode { kind: new_kind, span: sp };
@@ -531,6 +536,18 @@ impl<'a> MonoCtx<'a> {
                 for &s in &body { self.rewrite_stmt_in_place(s); }
                 StmtKind::ArenaScope { name, cap_bytes, body }
             }
+            StmtKind::ExtentPoolScope { name, max_slots, body } => {
+                self.rewrite_expr_in_place(max_slots);
+                for &s in &body { self.rewrite_stmt_in_place(s); }
+                StmtKind::ExtentPoolScope { name, max_slots, body }
+            }
+            StmtKind::WithExtent { pool, slot, off, len, bind, body } => {
+                self.rewrite_expr_in_place(slot);
+                self.rewrite_expr_in_place(off);
+                self.rewrite_expr_in_place(len);
+                for &s in &body { self.rewrite_stmt_in_place(s); }
+                StmtKind::WithExtent { pool, slot, off, len, bind, body }
+            }
             StmtKind::Return { value } => {
                 if let Some(v) = value { self.rewrite_expr_in_place(v); }
                 StmtKind::Return { value }
@@ -552,6 +569,10 @@ impl<'a> MonoCtx<'a> {
             ExprKind::BoolLit(b) => ExprKind::BoolLit(b),
             ExprKind::ByteStrLit(v) => ExprKind::ByteStrLit(v),
             ExprKind::ArrayLit(elems) => ExprKind::ArrayLit(elems.iter().map(|&e| self.clone_expr_subst(e, subst)).collect()),
+            ExprKind::ArrayRepeat { value, count } => ExprKind::ArrayRepeat {
+                value: self.clone_expr_subst(value, subst),
+                count: self.clone_expr_subst(count, subst),
+            },
             ExprKind::Ident(s) => ExprKind::Ident(s),
             ExprKind::GenericIdent { name, type_args } => ExprKind::GenericIdent {
                 name,
@@ -650,6 +671,19 @@ impl<'a> MonoCtx<'a> {
             StmtKind::ArenaScope { name, cap_bytes, body } => StmtKind::ArenaScope {
                 name,
                 cap_bytes: self.clone_expr_subst(cap_bytes, subst),
+                body: body.iter().map(|&s| self.clone_stmt_subst(s, subst)).collect(),
+            },
+            StmtKind::ExtentPoolScope { name, max_slots, body } => StmtKind::ExtentPoolScope {
+                name,
+                max_slots: self.clone_expr_subst(max_slots, subst),
+                body: body.iter().map(|&s| self.clone_stmt_subst(s, subst)).collect(),
+            },
+            StmtKind::WithExtent { pool, slot, off, len, bind, body } => StmtKind::WithExtent {
+                pool,
+                slot: self.clone_expr_subst(slot, subst),
+                off: self.clone_expr_subst(off, subst),
+                len: self.clone_expr_subst(len, subst),
+                bind,
                 body: body.iter().map(|&s| self.clone_stmt_subst(s, subst)).collect(),
             },
             StmtKind::Return { value } => StmtKind::Return {

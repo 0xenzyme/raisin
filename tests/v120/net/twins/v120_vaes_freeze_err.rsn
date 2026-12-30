@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_WRITE_FROZEN")
+module tests::v120::net::twins::v120_vaes_freeze_err;
+
+fn bad(rk: Slice<u8>) -> i64 effect(pure) requires(rk.len >= 16u64) {
+    let mut rc: i64 = 0i64;
+    arena a(4096u64) {
+        let mut b64: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        a.freeze();
+        rc = crypto::vaes_enc4(b64, 0u64, rk, 0u64);
+    }
+    return rc;
+}

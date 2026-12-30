@@ -20,8 +20,43 @@ pub enum Val {
     /// Handle into heap buffer table (buf_id, len, col_count)
     Buf { id: usize, len: u64, cols: u32 },
     Arena { id: usize },
+    /// Wave-22: Lexical read-only mmap extent pool handle
+    ExtentPool { id: usize },
+    /// Wave-22 (#8): Packed value-typed inline fixed-size array `[T; N]`
+    Array { elem: PrimType, len: u32, bytes: Vec<u8> },
     /// v0.3: Flat struct or tagged-union payload enum aggregate
     Agg(Vec<Val>),
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualUnixConn {
+    pub peer_fd: Option<i64>,
+    pub rx_buf: VecDeque<u8>,
+    pub scm_fds: VecDeque<i64>,
+    pub peer_closed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualMemfd {
+    pub data: Vec<u8>,
+    pub seals: u32,
+    pub allow_sealing: bool,
+    pub is_reg: bool,
+    pub path: Option<Vec<u8>>,
+    pub pos: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtentSlotState {
+    pub buf_id: Option<usize>,
+    pub len: u64,
+    pub retained_fd: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtentPoolState {
+    pub slots: Vec<ExtentSlotState>,
+    pub gen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +146,17 @@ pub struct OsHostState {
     pub epolls: BTreeMap<i64, VirtualEpoll>,
     /// v0.11 (#7): virtual runtime CPU capability bitmask (`0` = scalar portable default in RefEval).
     pub cpu_caps: u64,
+    /// Wave-22 (#25 + VM + UDS): virtual signal/event/timer/sockopt/UDS/memfd/VM state
+    pub sigmask: u64,
+    pub signalfds: BTreeMap<i64, u64>,
+    pub eventfds: BTreeMap<i64, u64>,
+    pub timerfds: BTreeMap<i64, (u32, u64, u64)>,
+    pub sock_opts: BTreeMap<(i64, i32, i32), Vec<u8>>,
+    pub unix_listeners: BTreeMap<i64, (Vec<u8>, VecDeque<i64>)>,
+    pub unix_conns: BTreeMap<i64, VirtualUnixConn>,
+    pub memfds: BTreeMap<i64, VirtualMemfd>,
+    pub vm_maps: BTreeMap<u64, (u64, u32, bool)>,
+    pub next_vm_addr: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +166,7 @@ pub struct ArenaState {
     pub cap: u64,
     pub cursor: u64,
     pub gen: u64,
+    pub frozen: bool,
     pub bufs: Vec<usize>,
 }
 
@@ -133,12 +180,18 @@ pub struct EvalHeap {
     pub buf_elem_bytes: Vec<usize>,
     /// F13: Per-buffer owning `(arena_id, alloc_gen)` for strict use-after-reset detection!
     pub buf_arena_tag: Vec<Option<(usize, u64)>>,
+    /// Wave-22: Per-buffer owning `(extent_pool_id, slot_gen)` for extent slice lease/unmap checking!
+    pub buf_extent_tag: Vec<Option<(usize, u64)>>,
     /// F13: Full arena state (capacity, 64B-aligned cursor, monotonic generation, live buffers).
     pub arenas: Vec<ArenaState>,
+    /// Wave-22: Lexical extent pools
+    pub extent_pools: Vec<ExtentPoolState>,
     /// Legacy alias list kept synchronized for inspection.
     pub arena_bufs: Vec<Vec<usize>>,
     /// F13/R3-3: Active LIFO lease stack recording leased arena IDs!
     pub lease_stack: Vec<Vec<usize>>,
+    /// Wave-22: Active LIFO lease stack recording leased extent pool IDs!
+    pub pool_lease_stack: Vec<Vec<usize>>,
     /// v0.3: Deterministic OS syscall host state (`args`, `vfs`, `stdout`, `stderr`, `exit_code`).
     pub os: OsHostState,
 }
@@ -152,6 +205,7 @@ impl EvalHeap {
         self.buf_views.push(None);
         self.buf_elem_bytes.push(eb);
         self.buf_arena_tag.push(None);
+        self.buf_extent_tag.push(None);
         Val::Buf { id, len, cols: 1 }
     }
 
@@ -163,6 +217,7 @@ impl EvalHeap {
         self.buf_views.push(None);
         self.buf_elem_bytes.push(eb);
         self.buf_arena_tag.push(None);
+        self.buf_extent_tag.push(None);
         Val::Buf { id, len, cols: 1 }
     }
 
@@ -184,6 +239,8 @@ impl EvalHeap {
         self.buf_elem_bytes.push(eb);
         let tag = self.buf_arena_tag.get(root_id).copied().flatten();
         self.buf_arena_tag.push(tag);
+        let etag = self.buf_extent_tag.get(root_id).copied().flatten();
+        self.buf_extent_tag.push(etag);
         Ok(Val::Buf { id, len, cols: 1 })
     }
 
@@ -216,26 +273,30 @@ impl EvalHeap {
     pub fn alloc_table(&mut self, layout: &SoaLayout, len: u64) -> Val {
         let id = self.bufs.len();
         let cols: Vec<Vec<u8>> = layout.columns.iter()
-            .map(|c| vec![0u8; (len as usize).saturating_mul(c.elem.byte_size() as usize)])
+            .map(|c| {
+                let stride = c.array_len.unwrap_or(1) as usize;
+                vec![0u8; (len as usize).saturating_mul(stride).saturating_mul(c.elem.byte_size() as usize)]
+            })
             .collect();
         let col_count = cols.len() as u32;
         self.bufs.push(cols);
         self.buf_views.push(None);
         self.buf_elem_bytes.push(layout.columns.first().map(|c| c.elem.byte_size().max(1) as usize).unwrap_or(1));
         self.buf_arena_tag.push(None);
+        self.buf_extent_tag.push(None);
         Val::Buf { id, len, cols: col_count }
     }
 
     pub fn new_arena_with_cap(&mut self, cap: u64) -> Val {
         let id = self.arenas.len();
-        self.arenas.push(ArenaState { base_addr: 0, cap, cursor: 0, gen: 0, bufs: Vec::new() });
+        self.arenas.push(ArenaState { base_addr: 0, cap, cursor: 0, gen: 0, frozen: false, bufs: Vec::new() });
         self.arena_bufs.push(Vec::new());
         Val::Arena { id }
     }
 
     pub fn new_arena_with_base(&mut self, base_addr: u64, cap: u64) -> Val {
         let id = self.arenas.len();
-        self.arenas.push(ArenaState { base_addr, cap, cursor: 0, gen: 0, bufs: Vec::new() });
+        self.arenas.push(ArenaState { base_addr, cap, cursor: 0, gen: 0, frozen: false, bufs: Vec::new() });
         self.arena_bufs.push(Vec::new());
         Val::Arena { id }
     }
@@ -247,6 +308,9 @@ impl EvalHeap {
     /// F07/F13: Checked physical-address 64B-aligned arena allocation matching `lower_x86.rs` bit-for-bit!
     pub fn arena_alloc_bytes(&mut self, aid: usize, raw_bytes: u64) -> Result<u64, String> {
         let ar = self.arenas.get_mut(aid).ok_or_else(|| format!("invalid arena id {}", aid))?;
+        if ar.frozen {
+            return Err(format!("cannot allocate from frozen arena {}", aid));
+        }
         let raw_ptr = ar.base_addr.checked_add(ar.cursor).ok_or("arena base+cursor overflow")?;
         let aligned_ptr = raw_ptr.checked_add(63).ok_or("arena cursor alignment overflow")? & !63u64;
         let aligned_cursor = aligned_ptr - ar.base_addr;
@@ -260,10 +324,26 @@ impl EvalHeap {
     }
 
     /// F13: Reset invalidates all prior handles by incrementing generation & zeroing cursor.
-    /// Rejects reset while arena is leased!
+    /// Rejects reset while arena is leased or frozen!
     pub fn reset_arena(&mut self, aid: usize) -> Result<(), String> {
         if self.lease_stack.iter().any(|frame| frame.contains(&aid)) {
             return Err(format!("cannot reset leased arena {}", aid));
+        }
+        let ar = self.arenas.get_mut(aid).ok_or_else(|| format!("invalid arena id {}", aid))?;
+        if ar.frozen {
+            return Err(format!("cannot reset frozen arena {}", aid));
+        }
+        ar.gen = ar.gen.checked_add(1).ok_or("arena generation overflow")?;
+        ar.cursor = 0;
+        ar.bufs.clear();
+        if let Some(v) = self.arena_bufs.get_mut(aid) { v.clear(); }
+        Ok(())
+    }
+
+    /// Wave-22: Destroy arena on scope exit (`SYS_munmap` is ALWAYS legal even on a frozen arena!).
+    pub fn destroy_arena(&mut self, aid: usize) -> Result<(), String> {
+        if self.lease_stack.iter().any(|frame| frame.contains(&aid)) {
+            return Err(format!("cannot destroy leased arena {}", aid));
         }
         let ar = self.arenas.get_mut(aid).ok_or_else(|| format!("invalid arena id {}", aid))?;
         ar.gen = ar.gen.checked_add(1).ok_or("arena generation overflow")?;
@@ -273,7 +353,16 @@ impl EvalHeap {
         Ok(())
     }
 
-    /// F13/R3-3: Reject unknown buffer IDs AND handles invalidated by `arena.reset()`.
+    pub fn freeze_arena(&mut self, aid: usize) -> Result<(), String> {
+        if self.lease_stack.iter().any(|frame| frame.contains(&aid)) {
+            return Err(format!("cannot freeze leased arena {}", aid));
+        }
+        let ar = self.arenas.get_mut(aid).ok_or_else(|| format!("invalid arena id {}", aid))?;
+        ar.frozen = true;
+        Ok(())
+    }
+
+    /// F13/R3-3: Reject unknown buffer IDs AND handles invalidated by `arena.reset()` or `extent_pool.unmap()`.
     pub fn check_buf_live(&self, bid: usize) -> Result<(), String> {
         if bid >= self.bufs.len() {
             return Err(format!("invalid/unknown buffer id {}", bid));
@@ -283,6 +372,25 @@ impl EvalHeap {
             if ar.gen != *tag_gen {
                 return Err(format!("use-after-reset on arena {} handle (tag gen {} != live gen {})", aid, tag_gen, ar.gen));
             }
+        }
+        if let Some(Some((pid, tag_gen))) = self.buf_extent_tag.get(bid) {
+            let ep = self.extent_pools.get(*pid).ok_or("invalid owning extent pool")?;
+            if ep.gen != *tag_gen {
+                return Err(format!("use-after-unmap on extent pool {} handle", pid));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_buf_writable(&self, bid: usize) -> Result<(), String> {
+        self.check_buf_live(bid)?;
+        if let Some(Some((aid, _))) = self.buf_arena_tag.get(bid) {
+            if self.arenas.get(*aid).is_some_and(|ar| ar.frozen) {
+                return Err(format!("write to frozen arena {} handle (SIGSEGV / E_ARENA_WRITE_FROZEN)", aid));
+            }
+        }
+        if self.buf_extent_tag.get(bid).and_then(|x| *x).is_some() {
+            return Err("write to read-only ExtentPool slice".into());
         }
         Ok(())
     }
@@ -408,7 +516,7 @@ pub fn eval_fn_with_config(
                             let i = as_u64(&regs[idx.ok_or("Atomic Store missing idx")? as usize]) as usize;
                             let v = regs[val.ok_or("Atomic Store missing val")? as usize].clone();
                             let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic Store on non-buf".into()); };
-                            heap.check_buf_live(id)?;
+                            heap.check_buf_writable(id)?;
                             if (i as u64) >= len { return Err(format!("OOB Atomic Store idx={} len={}", i, len)); }
                             let bytes = heap.buf_col_slice_mut(id, 0)?;
                             write_prim(bytes, i, pt, &v)?;
@@ -420,7 +528,7 @@ pub fn eval_fn_with_config(
                             let i = as_u64(&regs[idx.ok_or("Atomic FetchAdd missing idx")? as usize]) as usize;
                             let delta = as_u64(&regs[val.ok_or("Atomic FetchAdd missing val")? as usize]);
                             let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic FetchAdd on non-buf".into()); };
-                            heap.check_buf_live(id)?;
+                            heap.check_buf_writable(id)?;
                             if (i as u64) >= len { return Err(format!("OOB Atomic FetchAdd idx={} len={}", i, len)); }
                             let bytes = heap.buf_col_slice_mut(id, 0)?;
                             let old = as_u64(&read_prim(bytes, i, pt)?);
@@ -436,7 +544,7 @@ pub fn eval_fn_with_config(
                             let exp = as_u64(&regs[val.ok_or("Atomic Cas missing expected")? as usize]);
                             let des = as_u64(&regs[desired.ok_or("Atomic Cas missing desired")? as usize]);
                             let Val::Buf { id, len, .. } = regs[b as usize] else { return Err("Atomic Cas on non-buf".into()); };
-                            heap.check_buf_live(id)?;
+                            heap.check_buf_writable(id)?;
                             if (i as u64) >= len { return Err(format!("OOB Atomic Cas idx={} len={}", i, len)); }
                             let bytes = heap.buf_col_slice_mut(id, 0)?;
                             let cur = as_u64(&read_prim(bytes, i, pt)?);
@@ -469,11 +577,73 @@ pub fn eval_fn_with_config(
                 MirInst::Store { base, index, val, elem, col, .. } => {
                     let idx = as_u64(&regs[*index as usize]) as usize;
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("Store on non-buf".into()); };
-                    heap.check_buf_live(id)?;
+                    heap.check_buf_writable(id)?;
                     if (idx as u64) >= len { return Err(format!("OOB Store idx={} len={}", idx, len)); }
                     let ci = col.unwrap_or(0) as usize;
                     let bytes = heap.buf_col_slice_mut(id, ci)?;
                     write_prim(bytes, idx, *elem, &regs[*val as usize])?;
+                }
+                MirInst::ArrayInit { dst, elem, len, elems, repeat } => {
+                    let n = *len as usize;
+                    let eb = elem.byte_size().max(1) as usize;
+                    let mut bytes = vec![0u8; n.saturating_mul(eb)];
+                    if *repeat {
+                        let v = regs[elems[0] as usize].clone();
+                        for i in 0..n {
+                            write_prim(&mut bytes, i, *elem, &v)?;
+                        }
+                    } else {
+                        for (i, &ev) in elems.iter().enumerate().take(n) {
+                            write_prim(&mut bytes, i, *elem, &regs[ev as usize])?;
+                        }
+                    }
+                    regs[*dst as usize] = Val::Array { elem: *elem, len: *len, bytes };
+                }
+                MirInst::ArrayLoad { dst, base, index, elem, len, .. } => {
+                    let idx = as_u64(&regs[*index as usize]);
+                    if idx >= (*len as u64) {
+                        return Err(format!("OOB ArrayLoad idx={} len={}", idx, len));
+                    }
+                    let Val::Array { bytes, .. } = &regs[*base as usize] else {
+                        return Err("ArrayLoad on non-array".into());
+                    };
+                    regs[*dst as usize] = read_prim(bytes, idx as usize, *elem)?;
+                }
+                MirInst::ArrayStore { base, index, val, elem, len, .. } => {
+                    let idx = as_u64(&regs[*index as usize]);
+                    if idx >= (*len as u64) {
+                        return Err(format!("OOB ArrayStore idx={} len={}", idx, len));
+                    }
+                    let v = regs[*val as usize].clone();
+                    let Val::Array { bytes, .. } = &mut regs[*base as usize] else {
+                        return Err("ArrayStore on non-array".into());
+                    };
+                    write_prim(bytes, idx as usize, *elem, &v)?;
+                }
+                MirInst::TableArrayLoad { dst, base, row, index, elem, col, arr_len, .. } => {
+                    let r = as_u64(&regs[*row as usize]);
+                    let i = as_u64(&regs[*index as usize]);
+                    let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("TableArrayLoad on non-buf".into()); };
+                    heap.check_buf_live(id)?;
+                    if r >= len { return Err(format!("OOB TableArrayLoad row={} len={}", r, len)); }
+                    if i >= (*arr_len as u64) { return Err(format!("OOB TableArrayLoad idx={} arr_len={}", i, arr_len)); }
+                    let flat = (r as usize).checked_mul(*arr_len as usize).and_then(|x| x.checked_add(i as usize))
+                        .ok_or("TableArrayLoad offset overflow")?;
+                    let bytes = heap.buf_col_slice(id, *col as usize)?;
+                    regs[*dst as usize] = read_prim(bytes, flat, *elem)?;
+                }
+                MirInst::TableArrayStore { base, row, index, val, elem, col, arr_len, .. } => {
+                    let r = as_u64(&regs[*row as usize]);
+                    let i = as_u64(&regs[*index as usize]);
+                    let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("TableArrayStore on non-buf".into()); };
+                    heap.check_buf_writable(id)?;
+                    if r >= len { return Err(format!("OOB TableArrayStore row={} len={}", r, len)); }
+                    if i >= (*arr_len as u64) { return Err(format!("OOB TableArrayStore idx={} arr_len={}", i, arr_len)); }
+                    let flat = (r as usize).checked_mul(*arr_len as usize).and_then(|x| x.checked_add(i as usize))
+                        .ok_or("TableArrayStore offset overflow")?;
+                    let v = regs[*val as usize].clone();
+                    let bytes = heap.buf_col_slice_mut(id, *col as usize)?;
+                    write_prim(bytes, flat, *elem, &v)?;
                 }
                 MirInst::SimdBroadcast { dst, scalar, ty } => {
                     let n = ty.lanes as usize;
@@ -509,7 +679,7 @@ pub fn eval_fn_with_config(
                 MirInst::SimdStore { base, index, val, col, ty, .. } => {
                     let idx = as_u64(&regs[*index as usize]) as usize;
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("SimdStore on non-buf".into()); };
-                    heap.check_buf_live(id)?;
+                    heap.check_buf_writable(id)?;
                     let n = ty.lanes as usize;
                     let end = idx.checked_add(n).ok_or("SimdStore index overflow")?;
                     if (end as u64) > len { return Err(format!("OOB SimdStore idx={} lanes={} len={}", idx, n, len)); }
@@ -610,7 +780,9 @@ pub fn eval_fn_with_config(
                     let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaAllocTable on non-arena".into()); };
                     let mut total_bytes = 0u64;
                     for c in &layout.columns {
-                        let cb = n.checked_mul(c.elem.byte_size() as u64).ok_or("ArenaAllocTable col overflow")?;
+                        let elem_stride = (c.array_len.unwrap_or(1) as u64).checked_mul(c.elem.byte_size() as u64)
+                            .ok_or("ArenaAllocTable stride overflow")?;
+                        let cb = n.checked_mul(elem_stride).ok_or("ArenaAllocTable col overflow")?;
                         let aligned_cb = cb.checked_add(63).ok_or("ArenaAllocTable align overflow")? & !63u64;
                         total_bytes = total_bytes.checked_add(aligned_cb).ok_or("ArenaAllocTable total overflow")?;
                     }
@@ -623,9 +795,140 @@ pub fn eval_fn_with_config(
                     }
                     regs[*dst as usize] = v;
                 }
-                MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => {
-                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaReset/Destroy on non-arena".into()); };
+                MirInst::ArenaReset { arena, .. } => {
+                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaReset on non-arena".into()); };
                     heap.reset_arena(aid)?;
+                }
+                MirInst::ArenaDestroy { arena, .. } => {
+                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaDestroy on non-arena".into()); };
+                    heap.destroy_arena(aid)?;
+                }
+                MirInst::ArenaFreeze { arena, .. } => {
+                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaFreeze on non-arena".into()); };
+                    heap.freeze_arena(aid)?;
+                }
+                MirInst::ExtentPoolInit { dst, max_slots, .. } => {
+                    let k = as_u64(&regs[*max_slots as usize]);
+                    if k == 0 || k > 64 {
+                        return Err(format!("trap: ExtentPoolInit invalid slot count {} (must be 1..=64)", k));
+                    }
+                    let pid = heap.extent_pools.len();
+                    heap.extent_pools.push(ExtentPoolState {
+                        slots: vec![ExtentSlotState::default(); k as usize],
+                        gen: 0,
+                    });
+                    regs[*dst as usize] = Val::ExtentPool { id: pid };
+                }
+                MirInst::ExtentPoolDestroy { pool, .. } => {
+                    let Val::ExtentPool { id: pid } = regs[*pool as usize] else { return Err("ExtentPoolDestroy on non-pool".into()); };
+                    if heap.pool_lease_stack.iter().any(|fr| fr.contains(&pid)) {
+                        return Err(format!("cannot destroy leased extent pool {}", pid));
+                    }
+                    let retained: Vec<i64> = {
+                        let ep = heap.extent_pools.get_mut(pid).ok_or("invalid extent pool")?;
+                        ep.gen = ep.gen.wrapping_add(1);
+                        let mut fds = Vec::new();
+                        for sl in &mut ep.slots {
+                            sl.buf_id = None;
+                            sl.len = 0;
+                            if let Some(fd) = sl.retained_fd.take() {
+                                fds.push(fd);
+                            }
+                        }
+                        fds
+                    };
+                    for fd in retained {
+                        heap.os.memfds.remove(&fd);
+                    }
+                }
+                MirInst::ExtentMapRo { dst, pool, slot, fd, len, sealed_only, worm_non_shrinking, .. } => {
+                    const EINVAL: i64 = -22;
+                    const EPERM: i64 = -1;
+                    const EBUSY: i64 = -16;
+                    const EBADF: i64 = -9;
+                    let Val::ExtentPool { id: pid } = regs[*pool as usize] else { return Err("ExtentMapRo on non-pool".into()); };
+                    let sidx = as_u64(&regs[*slot as usize]) as usize;
+                    let fdv = as_u64(&regs[*fd as usize]) as i64;
+                    let req_len = as_u64(&regs[*len as usize]);
+                    let max_k = heap.extent_pools.get(pid).map(|ep| ep.slots.len()).ok_or("invalid extent pool")?;
+                    if sidx >= max_k || req_len == 0 {
+                        regs[*dst as usize] = Val::Int(EINVAL as u64);
+                    } else if heap.extent_pools[pid].slots[sidx].buf_id.is_some() {
+                        regs[*dst as usize] = Val::Int(EBUSY as u64);
+                    } else if let Some(mfd) = heap.os.memfds.get(&fdv).cloned() {
+                        if *sealed_only && (mfd.seals & 0x0A) != 0x0A {
+                            regs[*dst as usize] = Val::Int(EPERM as u64);
+                        } else if !*sealed_only && !mfd.is_reg {
+                            regs[*dst as usize] = Val::Int(EINVAL as u64);
+                        } else if (mfd.data.len() as u64) < req_len {
+                            regs[*dst as usize] = Val::Int(EINVAL as u64);
+                        } else {
+                            let bytes = mfd.data[..req_len as usize].to_vec();
+                            let Val::Buf { id: bid, .. } = heap.alloc_slice_from_bytes(PrimType::U8, bytes) else { unreachable!() };
+                            let pgen = heap.extent_pools[pid].gen;
+                            heap.buf_extent_tag[bid] = Some((pid, pgen));
+                            let retained_fd = if *sealed_only || *worm_non_shrinking {
+                                heap.os.memfds.remove(&fdv);
+                                None
+                            } else {
+                                Some(fdv)
+                            };
+                            heap.extent_pools[pid].slots[sidx] = ExtentSlotState {
+                                buf_id: Some(bid),
+                                len: req_len,
+                                retained_fd,
+                            };
+                            regs[*dst as usize] = Val::Int(0);
+                        }
+                    } else {
+                        regs[*dst as usize] = Val::Int(EBADF as u64);
+                    }
+                }
+                MirInst::ExtentUnmap { dst, pool, slot, .. } => {
+                    const EINVAL: i64 = -22;
+                    let Val::ExtentPool { id: pid } = regs[*pool as usize] else { return Err("ExtentUnmap on non-pool".into()); };
+                    if heap.pool_lease_stack.iter().any(|fr| fr.contains(&pid)) {
+                        return Err(format!("cannot unmap leased extent pool {}", pid));
+                    }
+                    let sidx = as_u64(&regs[*slot as usize]) as usize;
+                    let max_k = heap.extent_pools.get(pid).map(|ep| ep.slots.len()).ok_or("invalid extent pool")?;
+                    if sidx >= max_k {
+                        regs[*dst as usize] = Val::Int(EINVAL as u64);
+                    } else {
+                        let retained = {
+                            let ep = &mut heap.extent_pools[pid];
+                            ep.gen = ep.gen.wrapping_add(1);
+                            let sl = &mut ep.slots[sidx];
+                            sl.buf_id = None;
+                            sl.len = 0;
+                            sl.retained_fd.take()
+                        };
+                        if let Some(fd) = retained {
+                            heap.os.memfds.remove(&fd);
+                        }
+                        regs[*dst as usize] = Val::Int(0);
+                    }
+                }
+                MirInst::ExtentSlice { dst, len_dst, pool, slot, off, len, .. } => {
+                    let Val::ExtentPool { id: pid } = regs[*pool as usize] else { return Err("ExtentSlice on non-pool".into()); };
+                    let sidx = as_u64(&regs[*slot as usize]) as usize;
+                    let off_v = as_u64(&regs[*off as usize]);
+                    let len_v = as_u64(&regs[*len as usize]);
+                    let (bid, sl_len, pgen) = {
+                        let ep = heap.extent_pools.get(pid).ok_or("invalid extent pool")?;
+                        let sl = ep.slots.get(sidx).ok_or("trap: ExtentSlice slot OOB")?;
+                        let bid = sl.buf_id.ok_or("trap: ExtentSlice unmapped slot")?;
+                        (bid, sl.len, ep.gen)
+                    };
+                    if off_v > sl_len || len_v > sl_len - off_v {
+                        return Err(format!("trap: OOB ExtentSlice [{}..+{}] on slot len {}", off_v, len_v, sl_len));
+                    }
+                    let view = heap.alloc_slice_view(bid, PrimType::U8, off_v, len_v)?;
+                    if let Val::Buf { id: vid, .. } = view {
+                        heap.buf_extent_tag[vid] = Some((pid, pgen));
+                    }
+                    regs[*dst as usize] = view;
+                    regs[*len_dst as usize] = Val::Int(len_v);
                 }
                 MirInst::DisjointCheck { a, b, .. } => {
                     if let (Val::Buf { id: id1, len: l1, .. }, Val::Buf { id: id2, len: l2, .. }) = (&regs[*a as usize], &regs[*b as usize]) {
@@ -644,22 +947,28 @@ pub fn eval_fn_with_config(
                 }
                 MirInst::LeaseEnter { targets, .. } => {
                     let mut frame = Vec::new();
+                    let mut pframe = Vec::new();
                     for &t in targets {
                         match regs[t as usize] {
                             Val::Arena { id } => frame.push(id),
+                            Val::ExtentPool { id } => pframe.push(id),
                             Val::Buf { id, .. } => {
                                 heap.check_buf_live(id)?;
                                 if let Some(Some((aid, _))) = heap.buf_arena_tag.get(id) {
                                     frame.push(*aid);
+                                }
+                                if let Some(Some((pid, _))) = heap.buf_extent_tag.get(id) {
+                                    pframe.push(*pid);
                                 }
                             }
                             _ => {}
                         }
                     }
                     heap.lease_stack.push(frame);
+                    heap.pool_lease_stack.push(pframe);
                 }
                 MirInst::LeaseExit { .. } => {
-                    if heap.lease_stack.pop().is_none() {
+                    if heap.lease_stack.pop().is_none() || heap.pool_lease_stack.pop().is_none() {
                         return Err("LeaseExit underflow".into());
                     }
                 }
@@ -746,7 +1055,7 @@ pub fn eval_fn_with_config(
                 MirInst::ByteStoreLe { base, byte_off, val, width, .. } => {
                     let off = as_u64(&regs[*byte_off as usize]);
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("ByteStoreLe on non-buf".into()); };
-                    heap.check_buf_live(id)?;
+                    heap.check_buf_writable(id)?;
                     let w = *width as u64;
                     if !matches!(*width, 2 | 4 | 8) {
                         return Err(format!("invalid ByteStoreLe width {}", width));
@@ -807,7 +1116,7 @@ pub fn eval_fn_with_config(
                 MirInst::ByteStoreBe { base, byte_off, val, width, .. } => {
                     let off = as_u64(&regs[*byte_off as usize]);
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("ByteStoreBe on non-buf".into()); };
-                    heap.check_buf_live(id)?;
+                    heap.check_buf_writable(id)?;
                     let w = *width as u64;
                     if !matches!(*width, 2 | 4 | 8) {
                         return Err(format!("invalid ByteStoreBe width {}", width));
@@ -870,7 +1179,7 @@ pub fn eval_fn_with_config(
                 MirInst::MemCopy { dst, dst_buf, dst_off, src_buf, src_off, len, .. } => {
                     let Val::Buf { id: did, len: dlen, .. } = regs[*dst_buf as usize] else { return Err("MemCopy dst non-buf".into()); };
                     let Val::Buf { id: sid, len: slen, .. } = regs[*src_buf as usize] else { return Err("MemCopy src non-buf".into()); };
-                    heap.check_buf_live(did)?;
+                    heap.check_buf_writable(did)?;
                     heap.check_buf_live(sid)?;
                     let doff = as_u64(&regs[*dst_off as usize]);
                     let soff = as_u64(&regs[*src_off as usize]);
@@ -891,7 +1200,7 @@ pub fn eval_fn_with_config(
                 MirInst::Sha256Compress { dst, st, data, off, blocks, .. } => {
                     let Val::Buf { id: st_id, len: st_len, .. } = regs[*st as usize] else { return Err("Sha256Compress st non-buf".into()); };
                     let Val::Buf { id: d_id, len: d_len, .. } = regs[*data as usize] else { return Err("Sha256Compress data non-buf".into()); };
-                    heap.check_buf_live(st_id)?;
+                    heap.check_buf_writable(st_id)?;
                     heap.check_buf_live(d_id)?;
                     let doff = as_u64(&regs[*off as usize]);
                     let nblk = as_u64(&regs[*blocks as usize]);
@@ -933,7 +1242,7 @@ pub fn eval_fn_with_config(
                     heap.check_buf_live(kid)?;
                     heap.check_buf_live(nid)?;
                     heap.check_buf_live(iid)?;
-                    heap.check_buf_live(oid)?;
+                    heap.check_buf_writable(oid)?;
                     let ctr = as_u64(&regs[*counter as usize]) as u32;
                     let ioff = as_u64(&regs[*in_off as usize]);
                     let ooff = as_u64(&regs[*out_off as usize]);
@@ -962,7 +1271,7 @@ pub fn eval_fn_with_config(
                 MirInst::Poly1305Blocks { dst, st, data, off, blocks, hibit, .. } => {
                     let Val::Buf { id: st_id, len: st_len, .. } = regs[*st as usize] else { return Err("Poly1305Blocks st non-buf".into()); };
                     let Val::Buf { id: d_id, len: d_len, .. } = regs[*data as usize] else { return Err("Poly1305Blocks data non-buf".into()); };
-                    heap.check_buf_live(st_id)?;
+                    heap.check_buf_writable(st_id)?;
                     heap.check_buf_live(d_id)?;
                     let doff = as_u64(&regs[*off as usize]);
                     let nblk = as_u64(&regs[*blocks as usize]);
@@ -1032,8 +1341,8 @@ pub fn eval_fn_with_config(
                     heap.check_buf_live(nid)?;
                     heap.check_buf_live(aid)?;
                     heap.check_buf_live(iid)?;
-                    heap.check_buf_live(oid)?;
-                    heap.check_buf_live(tid)?;
+                    heap.check_buf_writable(oid)?;
+                    if !*is_open { heap.check_buf_writable(tid)?; } else { heap.check_buf_live(tid)?; }
                     let koff = as_u64(&regs[*key_off as usize]);
                     let noff = as_u64(&regs[*nonce_off as usize]);
                     let aoff = as_u64(&regs[*aad_off as usize]);
@@ -1142,6 +1451,88 @@ pub fn eval_fn_with_config(
                                 regs[*dst as usize] = Val::Int(1);
                             }
                         }
+                    }
+                }
+                MirInst::AesEnc { dst, state, state_off, rkey, rkey_off, .. }
+                | MirInst::AesEncLast { dst, state, state_off, rkey, rkey_off, .. } => {
+                    let is_last = matches!(inst, MirInst::AesEncLast { .. });
+                    let Val::Buf { id: sid, len: slen, .. } = regs[*state as usize] else { return Err("AesEnc state non-buf".into()); };
+                    let Val::Buf { id: kid, len: klen, .. } = regs[*rkey as usize] else { return Err("AesEnc rkey non-buf".into()); };
+                    heap.check_buf_writable(sid)?;
+                    heap.check_buf_live(kid)?;
+                    let soff = as_u64(&regs[*state_off as usize]);
+                    let koff = as_u64(&regs[*rkey_off as usize]);
+                    if soff > slen || slen - soff < 16 || koff > klen || klen - koff < 16 {
+                        regs[*dst as usize] = Val::Int((-22i64) as u64);
+                    } else {
+                        let mut st16 = [0u8; 16];
+                        let mut rk16 = [0u8; 16];
+                        st16.copy_from_slice(&heap.buf_col_slice(sid, 0)?[soff as usize..soff as usize + 16]);
+                        rk16.copy_from_slice(&heap.buf_col_slice(kid, 0)?[koff as usize..koff as usize + 16]);
+                        let res = if is_last { aes_enc_last_sw(&st16, &rk16) } else { aes_enc_round_sw(&st16, &rk16) };
+                        heap.buf_col_slice_mut(sid, 0)?[soff as usize..soff as usize + 16].copy_from_slice(&res);
+                        regs[*dst as usize] = Val::Int(16);
+                    }
+                }
+                MirInst::AesKeyGen { dst, prev_key, prev_off, out_key, out_off, rcon, .. } => {
+                    let Val::Buf { id: pid, len: plen, .. } = regs[*prev_key as usize] else { return Err("AesKeyGen prev_key non-buf".into()); };
+                    let Val::Buf { id: oid, len: olen, .. } = regs[*out_key as usize] else { return Err("AesKeyGen out_key non-buf".into()); };
+                    heap.check_buf_live(pid)?;
+                    heap.check_buf_writable(oid)?;
+                    let poff = as_u64(&regs[*prev_off as usize]);
+                    let ooff = as_u64(&regs[*out_off as usize]);
+                    let rc = (as_u64(&regs[*rcon as usize]) & 0xFF) as u8;
+                    if poff > plen || plen - poff < 16 || ooff > olen || olen - ooff < 16 {
+                        regs[*dst as usize] = Val::Int((-22i64) as u64);
+                    } else {
+                        let mut prev16 = [0u8; 16];
+                        prev16.copy_from_slice(&heap.buf_col_slice(pid, 0)?[poff as usize..poff as usize + 16]);
+                        let next16 = aes_keygen_sw(&prev16, rc);
+                        heap.buf_col_slice_mut(oid, 0)?[ooff as usize..ooff as usize + 16].copy_from_slice(&next16);
+                        regs[*dst as usize] = Val::Int(16);
+                    }
+                }
+                MirInst::VaesEnc4 { dst, blocks, blocks_off, rkey, rkey_off, is_last, .. } => {
+                    let Val::Buf { id: bid, len: blen, .. } = regs[*blocks as usize] else { return Err("VaesEnc4 blocks non-buf".into()); };
+                    let Val::Buf { id: kid, len: klen, .. } = regs[*rkey as usize] else { return Err("VaesEnc4 rkey non-buf".into()); };
+                    heap.check_buf_writable(bid)?;
+                    heap.check_buf_live(kid)?;
+                    let boff = as_u64(&regs[*blocks_off as usize]);
+                    let koff = as_u64(&regs[*rkey_off as usize]);
+                    if boff > blen || blen - boff < 64 || koff > klen || klen - koff < 16 {
+                        regs[*dst as usize] = Val::Int((-22i64) as u64);
+                    } else {
+                        let mut b64 = [0u8; 64];
+                        let mut rk16 = [0u8; 16];
+                        b64.copy_from_slice(&heap.buf_col_slice(bid, 0)?[boff as usize..boff as usize + 64]);
+                        rk16.copy_from_slice(&heap.buf_col_slice(kid, 0)?[koff as usize..koff as usize + 16]);
+                        for lane in 0..4 {
+                            let mut st16 = [0u8; 16];
+                            st16.copy_from_slice(&b64[lane * 16..(lane + 1) * 16]);
+                            let res = if *is_last { aes_enc_last_sw(&st16, &rk16) } else { aes_enc_round_sw(&st16, &rk16) };
+                            b64[lane * 16..(lane + 1) * 16].copy_from_slice(&res);
+                        }
+                        heap.buf_col_slice_mut(bid, 0)?[boff as usize..boff as usize + 64].copy_from_slice(&b64);
+                        regs[*dst as usize] = Val::Int(64);
+                    }
+                }
+                MirInst::GhashMul { dst, acc, acc_off, h, h_off, .. } => {
+                    let Val::Buf { id: aid, len: alen, .. } = regs[*acc as usize] else { return Err("GhashMul acc non-buf".into()); };
+                    let Val::Buf { id: hid, len: hlen, .. } = regs[*h as usize] else { return Err("GhashMul h non-buf".into()); };
+                    heap.check_buf_writable(aid)?;
+                    heap.check_buf_live(hid)?;
+                    let aoff = as_u64(&regs[*acc_off as usize]);
+                    let hoff = as_u64(&regs[*h_off as usize]);
+                    if aoff > alen || alen - aoff < 16 || hoff > hlen || hlen - hoff < 16 {
+                        regs[*dst as usize] = Val::Int((-22i64) as u64);
+                    } else {
+                        let mut x16 = [0u8; 16];
+                        let mut h16 = [0u8; 16];
+                        x16.copy_from_slice(&heap.buf_col_slice(aid, 0)?[aoff as usize..aoff as usize + 16]);
+                        h16.copy_from_slice(&heap.buf_col_slice(hid, 0)?[hoff as usize..hoff as usize + 16]);
+                        let res = ghash_mul_sw(&x16, &h16);
+                        heap.buf_col_slice_mut(aid, 0)?[aoff as usize..aoff as usize + 16].copy_from_slice(&res);
+                        regs[*dst as usize] = Val::Int(16);
                     }
                 }
                 MirInst::Call { dst, callee, args: cargs, .. } => {
@@ -2135,7 +2526,21 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
             if heap.os.udp_sockets.remove(&fd).is_some()
                 || heap.os.tcp_listeners.remove(&fd).is_some()
                 || heap.os.epolls.remove(&fd).is_some()
+                || heap.os.signalfds.remove(&fd).is_some()
+                || heap.os.eventfds.remove(&fd).is_some()
+                || heap.os.timerfds.remove(&fd).is_some()
+                || heap.os.unix_listeners.remove(&fd).is_some()
+                || heap.os.memfds.remove(&fd).is_some()
             {
+                for ep in heap.os.epolls.values_mut() { ep.interests.remove(&fd); }
+                Ok(Val::Int(0))
+            } else if let Some(uconn) = heap.os.unix_conns.remove(&fd) {
+                if let Some(pfd) = uconn.peer_fd {
+                    if let Some(peer) = heap.os.unix_conns.get_mut(&pfd) {
+                        peer.peer_closed = true;
+                        peer.peer_fd = None;
+                    }
+                }
                 for ep in heap.os.epolls.values_mut() { ep.interests.remove(&fd); }
                 Ok(Val::Int(0))
             } else if let Some(conn) = heap.os.tcp_conns.remove(&fd) {
@@ -2558,6 +2963,14 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
                     if !c.wr_closed && (mask & 4) != 0 { rev |= 4; }
                 } else if let Some(u) = heap.os.udp_sockets.get(&fd) {
                     if !u.rx_queue.is_empty() && (mask & 1) != 0 { rev |= 1; }
+                } else if let Some(&cnt) = heap.os.eventfds.get(&fd) {
+                    if cnt > 0 && (mask & 1) != 0 { rev |= 1; }
+                    if cnt < u64::MAX - 1 && (mask & 4) != 0 { rev |= 4; }
+                } else if let Some((_, ref q)) = heap.os.unix_listeners.get(&fd) {
+                    if !q.is_empty() && (mask & 1) != 0 { rev |= 1; }
+                } else if let Some(uc) = heap.os.unix_conns.get(&fd) {
+                    if (!uc.rx_buf.is_empty() || uc.peer_closed) && (mask & 1) != 0 { rev |= 1; }
+                    if (mask & 4) != 0 { rev |= 4; }
                 }
                 if rev != 0 { ready.push((rev, data)); }
             }
@@ -2701,6 +3114,438 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
         OsOp::ThreadExit => {
             Ok(Val::Int(0))
         }
+        OsOp::RtSigprocmask => {
+            let how = as_u64(&regs[oargs[0] as usize]) as u32;
+            let mask = as_u64(&regs[oargs[1] as usize]);
+            let Val::Buf { id, len, .. } = regs[oargs[2] as usize] else { return Err("rt_sigprocmask out_old".into()); };
+            heap.check_buf_writable(id)?;
+            let old = heap.os.sigmask;
+            match how {
+                0 => heap.os.sigmask |= mask,        // SIG_BLOCK
+                1 => heap.os.sigmask &= !mask,       // SIG_UNBLOCK
+                2 => heap.os.sigmask = mask,         // SIG_SETMASK
+                _ => return Ok(Val::Int(EINVAL as u64)),
+            }
+            if len >= 1 {
+                let dst = heap.buf_col_slice_mut(id, 0)?;
+                write_u64(dst, 0, old)?;
+            }
+            Ok(Val::Int(0))
+        }
+        OsOp::Signalfd => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let mask = as_u64(&regs[oargs[1] as usize]);
+            if fd == -1 {
+                if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+                let nfd = heap.os.next_fd; heap.os.next_fd += 1;
+                heap.os.signalfds.insert(nfd, mask);
+                Ok(Val::Int(nfd as u64))
+            } else if let Some(entry) = heap.os.signalfds.get_mut(&fd) {
+                *entry = mask;
+                Ok(Val::Int(fd as u64))
+            } else {
+                Ok(Val::Int(EBADF as u64))
+            }
+        }
+        OsOp::Eventfd => {
+            let initval = as_u64(&regs[oargs[0] as usize]);
+            if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+            let nfd = heap.os.next_fd; heap.os.next_fd += 1;
+            heap.os.eventfds.insert(nfd, initval);
+            Ok(Val::Int(nfd as u64))
+        }
+        OsOp::TimerfdCreate => {
+            let clockid = as_u64(&regs[oargs[0] as usize]) as u32;
+            if clockid != 0 && clockid != 1 { return Ok(Val::Int(EINVAL as u64)); }
+            if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+            let nfd = heap.os.next_fd; heap.os.next_fd += 1;
+            heap.os.timerfds.insert(nfd, (clockid, 0, 0));
+            Ok(Val::Int(nfd as u64))
+        }
+        OsOp::TimerfdSettime => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let init_ns = as_u64(&regs[oargs[2] as usize]);
+            let intv_ns = as_u64(&regs[oargs[3] as usize]);
+            let Some(t) = heap.os.timerfds.get_mut(&fd) else { return Ok(Val::Int(EBADF as u64)); };
+            t.1 = if init_ns > 0 { 1 } else { 0 };
+            t.2 = intv_ns;
+            Ok(Val::Int(0))
+        }
+        OsOp::Setsockopt => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let level = as_u64(&regs[oargs[1] as usize]) as i32;
+            let optname = as_u64(&regs[oargs[2] as usize]) as i32;
+            let Val::Buf { id, len, .. } = regs[oargs[3] as usize] else { return Err("setsockopt optval".into()); };
+            let optlen = as_u64(&regs[oargs[4] as usize]);
+            heap.check_buf_live(id)?;
+            if optlen > len { return Ok(Val::Int(EINVAL as u64)); }
+            if !heap.os.udp_sockets.contains_key(&fd) && !heap.os.tcp_conns.contains_key(&fd) && !heap.os.tcp_listeners.contains_key(&fd) {
+                return Ok(Val::Int(EBADF as u64));
+            }
+            let val = heap.buf_col_slice(id, 0)?[..optlen as usize].to_vec();
+            heap.os.sock_opts.insert((fd, level, optname), val);
+            Ok(Val::Int(0))
+        }
+        OsOp::Getsockopt => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let level = as_u64(&regs[oargs[1] as usize]) as i32;
+            let optname = as_u64(&regs[oargs[2] as usize]) as i32;
+            let Val::Buf { id: vid, len: vlen, .. } = regs[oargs[3] as usize] else { return Err("getsockopt out_val".into()); };
+            let Val::Buf { id: lid, len: llen, .. } = regs[oargs[4] as usize] else { return Err("getsockopt out_len".into()); };
+            heap.check_buf_writable(vid)?;
+            heap.check_buf_writable(lid)?;
+            if llen < 1 { return Ok(Val::Int(EINVAL as u64)); }
+            if !heap.os.udp_sockets.contains_key(&fd) && !heap.os.tcp_conns.contains_key(&fd) && !heap.os.tcp_listeners.contains_key(&fd) {
+                return Ok(Val::Int(EBADF as u64));
+            }
+            let stored = heap.os.sock_opts.get(&(fd, level, optname)).cloned().unwrap_or_else(|| vec![0u8; 4]);
+            let copy_n = stored.len().min(vlen as usize);
+            heap.buf_col_slice_mut(vid, 0)?[..copy_n].copy_from_slice(&stored[..copy_n]);
+            let lbytes = heap.buf_col_slice_mut(lid, 0)?;
+            write_u32(lbytes, 0, copy_n as u32)?;
+            Ok(Val::Int(0))
+        }
+        OsOp::UdpSetGso => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let gso_sz = as_u64(&regs[oargs[1] as usize]) as u32;
+            if gso_sz > 65535 { return Ok(Val::Int(EINVAL as u64)); }
+            if !heap.os.udp_sockets.contains_key(&fd) { return Ok(Val::Int(EBADF as u64)); }
+            heap.os.sock_opts.insert((fd, 17, 103), (gso_sz as i32).to_le_bytes().to_vec());
+            Ok(Val::Int(0))
+        }
+        OsOp::UdpSetGro => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let en = if as_u64(&regs[oargs[1] as usize]) != 0 { 1i32 } else { 0i32 };
+            if !heap.os.udp_sockets.contains_key(&fd) { return Ok(Val::Int(EBADF as u64)); }
+            heap.os.sock_opts.insert((fd, 17, 104), en.to_le_bytes().to_vec());
+            Ok(Val::Int(0))
+        }
+        OsOp::UnixListen => {
+            let Val::Buf { id, len, .. } = regs[oargs[0] as usize] else { return Err("unix_listen path".into()); };
+            heap.check_buf_live(id)?;
+            if len == 0 || len >= 107 { return Ok(Val::Int(EINVAL as u64)); }
+            let path = heap.buf_col_slice(id, 0)?[..len as usize].to_vec();
+            if path.contains(&0) { return Ok(Val::Int(EINVAL as u64)); }
+            if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+            let fd = heap.os.next_fd; heap.os.next_fd += 1;
+            heap.os.unix_listeners.insert(fd, (path, VecDeque::new()));
+            Ok(Val::Int(fd as u64))
+        }
+        OsOp::UnixAccept => {
+            const EBADF: i64 = -9;
+            const EAGAIN: i64 = -11;
+            let lfd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Some((_, q)) = heap.os.unix_listeners.get_mut(&lfd) else { return Ok(Val::Int(EBADF as u64)); };
+            if let Some(sfd) = q.pop_front() {
+                Ok(Val::Int(sfd as u64))
+            } else {
+                Ok(Val::Int(EAGAIN as u64))
+            }
+        }
+        OsOp::UnixConnect => {
+            const ENOENT: i64 = -2;
+            let Val::Buf { id, len, .. } = regs[oargs[0] as usize] else { return Err("unix_connect path".into()); };
+            heap.check_buf_live(id)?;
+            if len == 0 || len >= 107 { return Ok(Val::Int(EINVAL as u64)); }
+            let path = heap.buf_col_slice(id, 0)?[..len as usize].to_vec();
+            let listener_fd = heap.os.unix_listeners.iter().find(|(_, (p, _))| *p == path).map(|(&fd, _)| fd);
+            let Some(lfd) = listener_fd else { return Ok(Val::Int(ENOENT as u64)); };
+            if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+            let cfd = heap.os.next_fd; heap.os.next_fd += 1;
+            let sfd = heap.os.next_fd; heap.os.next_fd += 1;
+            heap.os.unix_conns.insert(cfd, VirtualUnixConn { peer_fd: Some(sfd), rx_buf: VecDeque::new(), scm_fds: VecDeque::new(), peer_closed: false });
+            heap.os.unix_conns.insert(sfd, VirtualUnixConn { peer_fd: Some(cfd), rx_buf: VecDeque::new(), scm_fds: VecDeque::new(), peer_closed: false });
+            if let Some((_, q)) = heap.os.unix_listeners.get_mut(&lfd) { q.push_back(sfd); }
+            Ok(Val::Int(cfd as u64))
+        }
+        OsOp::SendmsgScmRights => {
+            const EBADF: i64 = -9;
+            const EPIPE: i64 = -32;
+            let sfd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id, len: blen, .. } = regs[oargs[1] as usize] else { return Err("sendmsg data".into()); };
+            let n = as_u64(&regs[oargs[2] as usize]);
+            let pass_fd = as_u64(&regs[oargs[3] as usize]) as i64;
+            heap.check_buf_live(id)?;
+            if n == 0 || n > blen { return Ok(Val::Int(EINVAL as u64)); }
+            let payload = heap.buf_col_slice(id, 0)?[..n as usize].to_vec();
+            let Some(pfd) = heap.os.unix_conns.get(&sfd).and_then(|c| c.peer_fd) else { return Ok(Val::Int(EBADF as u64)); };
+            // Duplicate virtual memfd so receiver gets an independent valid FD (matching kernel SCM_RIGHTS dup semantics!)
+            let dup_fd = if let Some(mfd) = heap.os.memfds.get(&pass_fd).cloned() {
+                if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+                let nfd = heap.os.next_fd; heap.os.next_fd += 1;
+                heap.os.memfds.insert(nfd, mfd);
+                nfd
+            } else {
+                pass_fd
+            };
+            if let Some(peer) = heap.os.unix_conns.get_mut(&pfd) {
+                peer.rx_buf.extend(payload);
+                peer.scm_fds.push_back(dup_fd);
+                Ok(Val::Int(n))
+            } else {
+                Ok(Val::Int(EPIPE as u64))
+            }
+        }
+        OsOp::RecvmsgScmRights => {
+            const EBADF: i64 = -9;
+            const EAGAIN: i64 = -11;
+            let sfd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id: did, len: dlen, .. } = regs[oargs[1] as usize] else { return Err("recvmsg out_data".into()); };
+            let Val::Buf { id: fid, len: flen, .. } = regs[oargs[2] as usize] else { return Err("recvmsg out_fd".into()); };
+            heap.check_buf_writable(did)?;
+            heap.check_buf_writable(fid)?;
+            if dlen == 0 || flen < 1 { return Ok(Val::Int(EINVAL as u64)); }
+            let Some(conn) = heap.os.unix_conns.get_mut(&sfd) else { return Ok(Val::Int(EBADF as u64)); };
+            if conn.rx_buf.is_empty() {
+                return Ok(Val::Int(if conn.peer_closed { 0 } else { EAGAIN as u64 }));
+            }
+            let take = conn.rx_buf.len().min(dlen as usize);
+            let chunk: Vec<u8> = (0..take).map(|_| conn.rx_buf.pop_front().unwrap()).collect();
+            let got_fd = conn.scm_fds.pop_front().unwrap_or(-1);
+            heap.buf_col_slice_mut(did, 0)?[..take].copy_from_slice(&chunk);
+            write_u64(heap.buf_col_slice_mut(fid, 0)?, 0, got_fd as u64)?;
+            Ok(Val::Int(take as u64))
+        }
+        OsOp::MmapRoFd => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let _off = as_u64(&regs[oargs[1] as usize]);
+            let len = as_u64(&regs[oargs[2] as usize]);
+            if len == 0 { return Ok(Val::Int(EINVAL as u64)); }
+            if !heap.os.memfds.contains_key(&fd) { return Ok(Val::Int(EBADF as u64)); }
+            if heap.os.next_vm_addr == 0 { heap.os.next_vm_addr = 0x1000_0000; }
+            let addr = heap.os.next_vm_addr;
+            let aligned = (len + 4095) & !4095;
+            heap.os.next_vm_addr = heap.os.next_vm_addr.saturating_add(aligned.max(4096));
+            heap.os.vm_maps.insert(addr, (aligned.max(4096), 1, false));
+            Ok(Val::Int(addr))
+        }
+        OsOp::Munmap => {
+            const EPERM: i64 = -1;
+            let addr = as_u64(&regs[oargs[0] as usize]);
+            let len = as_u64(&regs[oargs[1] as usize]);
+            if len == 0 || (addr & 4095) != 0 { return Ok(Val::Int(EINVAL as u64)); }
+            if let Some(&(_, _, sealed)) = heap.os.vm_maps.get(&addr) {
+                if sealed { return Ok(Val::Int(EPERM as u64)); }
+                heap.os.vm_maps.remove(&addr);
+            }
+            Ok(Val::Int(0))
+        }
+        OsOp::Mprotect => {
+            const EPERM: i64 = -1;
+            let addr = as_u64(&regs[oargs[0] as usize]);
+            let len = as_u64(&regs[oargs[1] as usize]);
+            let prot = as_u64(&regs[oargs[2] as usize]) as u32;
+            if (addr & 4095) != 0 || len == 0 { return Ok(Val::Int(EINVAL as u64)); }
+            if let Some(m) = heap.os.vm_maps.get_mut(&addr) {
+                if m.2 { return Ok(Val::Int(EPERM as u64)); }
+                m.1 = prot;
+            }
+            Ok(Val::Int(0))
+        }
+        OsOp::Madvise => {
+            let addr = as_u64(&regs[oargs[0] as usize]);
+            let len = as_u64(&regs[oargs[1] as usize]);
+            if (addr & 4095) != 0 || len == 0 { return Ok(Val::Int(EINVAL as u64)); }
+            Ok(Val::Int(0))
+        }
+        OsOp::MsealPermanent => {
+            let addr = as_u64(&regs[oargs[0] as usize]);
+            let len = as_u64(&regs[oargs[1] as usize]);
+            let flags = as_u64(&regs[oargs[2] as usize]) as u32;
+            if (addr & 4095) != 0 || len == 0 || flags != 0 { return Ok(Val::Int(EINVAL as u64)); }
+            if let Some(m) = heap.os.vm_maps.get_mut(&addr) {
+                m.2 = true;
+            }
+            Ok(Val::Int(0))
+        }
+        OsOp::MemfdCreate => {
+            let Val::Buf { id, len, .. } = regs[oargs[0] as usize] else { return Err("memfd_create name".into()); };
+            let flags = as_u64(&regs[oargs[1] as usize]) as u32;
+            heap.check_buf_live(id)?;
+            if len == 0 || len > 249 { return Ok(Val::Int(EINVAL as u64)); }
+            if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+            let nfd = heap.os.next_fd; heap.os.next_fd += 1;
+            heap.os.memfds.insert(nfd, VirtualMemfd {
+                data: Vec::new(),
+                seals: 0,
+                allow_sealing: (flags & 2) != 0,
+                is_reg: true,
+                path: None,
+                pos: 0,
+            });
+            Ok(Val::Int(nfd as u64))
+        }
+        OsOp::Ftruncate => {
+            const EBADF: i64 = -9;
+            const EPERM: i64 = -1;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let nlen = as_u64(&regs[oargs[1] as usize]) as usize;
+            let Some(m) = heap.os.memfds.get_mut(&fd) else { return Ok(Val::Int(EBADF as u64)); };
+            if nlen < m.data.len() && (m.seals & 2) != 0 { return Ok(Val::Int(EPERM as u64)); }
+            if nlen > m.data.len() && (m.seals & 4) != 0 { return Ok(Val::Int(EPERM as u64)); }
+            m.data.resize(nlen, 0);
+            if let Some(ref p) = m.path { heap.os.vfs.insert(p.clone(), m.data.clone()); }
+            Ok(Val::Int(0))
+        }
+        OsOp::Fallocate => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let off = as_u64(&regs[oargs[2] as usize]) as usize;
+            let len = as_u64(&regs[oargs[3] as usize]) as usize;
+            let Some(m) = heap.os.memfds.get_mut(&fd) else { return Ok(Val::Int(EBADF as u64)); };
+            let end = off.saturating_add(len);
+            if end > m.data.len() { m.data.resize(end, 0); }
+            if let Some(ref p) = m.path { heap.os.vfs.insert(p.clone(), m.data.clone()); }
+            Ok(Val::Int(0))
+        }
+        OsOp::FdRead => {
+            const EBADF: i64 = -9;
+            const EAGAIN: i64 = -11;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id, len: blen, .. } = regs[oargs[1] as usize] else { return Err("fd_read dst".into()); };
+            let off = as_u64(&regs[oargs[2] as usize]);
+            let req = as_u64(&regs[oargs[3] as usize]);
+            heap.check_buf_writable(id)?;
+            if off > blen || req > blen - off { return Ok(Val::Int(EINVAL as u64)); }
+            if let Some(cnt) = heap.os.eventfds.get_mut(&fd) {
+                if req < 8 { return Ok(Val::Int(EINVAL as u64)); }
+                if *cnt == 0 { return Ok(Val::Int(EAGAIN as u64)); }
+                let v = *cnt;
+                *cnt = 0;
+                heap.buf_col_slice_mut(id, 0)?[off as usize..off as usize + 8].copy_from_slice(&v.to_le_bytes());
+                Ok(Val::Int(8))
+            } else if let Some(t) = heap.os.timerfds.get_mut(&fd) {
+                if req < 8 { return Ok(Val::Int(EINVAL as u64)); }
+                if t.1 == 0 { return Ok(Val::Int(EAGAIN as u64)); }
+                let v = t.1;
+                t.1 = if t.2 > 0 { 1 } else { 0 };
+                heap.buf_col_slice_mut(id, 0)?[off as usize..off as usize + 8].copy_from_slice(&v.to_le_bytes());
+                Ok(Val::Int(8))
+            } else if heap.os.signalfds.contains_key(&fd) {
+                Ok(Val::Int(EAGAIN as u64))
+            } else if let Some(m) = heap.os.memfds.get_mut(&fd) {
+                let avail = m.data.len().saturating_sub(m.pos);
+                let take = avail.min(req as usize);
+                let slice = m.data[m.pos..m.pos + take].to_vec();
+                m.pos += take;
+                heap.buf_col_slice_mut(id, 0)?[off as usize..off as usize + take].copy_from_slice(&slice);
+                Ok(Val::Int(take as u64))
+            } else if let Some(uc) = heap.os.unix_conns.get_mut(&fd) {
+                if uc.rx_buf.is_empty() {
+                    if uc.peer_closed { return Ok(Val::Int(0)); }
+                    return Ok(Val::Int(EAGAIN as u64));
+                }
+                let take = uc.rx_buf.len().min(req as usize);
+                let mut tmp = Vec::with_capacity(take);
+                for _ in 0..take {
+                    if let Some(b) = uc.rx_buf.pop_front() { tmp.push(b); }
+                }
+                heap.buf_col_slice_mut(id, 0)?[off as usize..off as usize + tmp.len()].copy_from_slice(&tmp);
+                Ok(Val::Int(tmp.len() as u64))
+            } else {
+                Ok(Val::Int(EBADF as u64))
+            }
+        }
+        OsOp::FdWrite => {
+            const EBADF: i64 = -9;
+            const EPERM: i64 = -1;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id, len: blen, .. } = regs[oargs[1] as usize] else { return Err("fd_write src".into()); };
+            let off = as_u64(&regs[oargs[2] as usize]);
+            let req = as_u64(&regs[oargs[3] as usize]);
+            heap.check_buf_live(id)?;
+            if off > blen || req > blen - off { return Ok(Val::Int(EINVAL as u64)); }
+            let data = heap.buf_col_slice(id, 0)?[off as usize..(off + req) as usize].to_vec();
+            if let Some(cnt) = heap.os.eventfds.get_mut(&fd) {
+                if req < 8 { return Ok(Val::Int(EINVAL as u64)); }
+                let add = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                *cnt = cnt.saturating_add(add);
+                Ok(Val::Int(8))
+            } else if let Some(m) = heap.os.memfds.get_mut(&fd) {
+                if (m.seals & 8) != 0 { return Ok(Val::Int(EPERM as u64)); }
+                let end = m.pos.saturating_add(data.len());
+                if end > m.data.len() { m.data.resize(end, 0); }
+                m.data[m.pos..end].copy_from_slice(&data);
+                m.pos = end;
+                if let Some(ref p) = m.path { heap.os.vfs.insert(p.clone(), m.data.clone()); }
+                Ok(Val::Int(data.len() as u64))
+            } else if let Some(peer_opt) = heap.os.unix_conns.get(&fd).map(|u| u.peer_fd) {
+                if let Some(pfd) = peer_opt {
+                    if let Some(peer) = heap.os.unix_conns.get_mut(&pfd) {
+                        peer.rx_buf.extend(&data);
+                    }
+                }
+                Ok(Val::Int(data.len() as u64))
+            } else {
+                Ok(Val::Int(EBADF as u64))
+            }
+        }
+        OsOp::Pwrite => {
+            const EBADF: i64 = -9;
+            const EPERM: i64 = -1;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id, len: blen, .. } = regs[oargs[1] as usize] else { return Err("pwrite src".into()); };
+            let off = as_u64(&regs[oargs[2] as usize]);
+            let req = as_u64(&regs[oargs[3] as usize]);
+            let foff = as_u64(&regs[oargs[4] as usize]) as usize;
+            heap.check_buf_live(id)?;
+            if off > blen || req > blen - off { return Ok(Val::Int(EINVAL as u64)); }
+            let data = heap.buf_col_slice(id, 0)?[off as usize..(off + req) as usize].to_vec();
+            let Some(m) = heap.os.memfds.get_mut(&fd) else { return Ok(Val::Int(EBADF as u64)); };
+            if (m.seals & 8) != 0 { return Ok(Val::Int(EPERM as u64)); }
+            let end = foff.saturating_add(data.len());
+            if end > m.data.len() { m.data.resize(end, 0); }
+            m.data[foff..end].copy_from_slice(&data);
+            if let Some(ref p) = m.path { heap.os.vfs.insert(p.clone(), m.data.clone()); }
+            Ok(Val::Int(data.len() as u64))
+        }
+        OsOp::OpenFd => {
+            const ENOENT: i64 = -2;
+            let Val::Buf { id, len, .. } = regs[oargs[0] as usize] else { return Err("open_fd path".into()); };
+            let flags = as_u64(&regs[oargs[1] as usize]) as u32;
+            heap.check_buf_live(id)?;
+            if len == 0 { return Ok(Val::Int(EINVAL as u64)); }
+            let path = heap.buf_col_slice(id, 0)?[..len as usize].to_vec();
+            if path.contains(&0) { return Ok(Val::Int(EINVAL as u64)); }
+            let o_creat = (flags & 0x40) != 0;
+            let o_trunc = (flags & 0x200) != 0;
+            let data = if let Some(existing) = heap.os.vfs.get(&path) {
+                if o_trunc { Vec::new() } else { existing.clone() }
+            } else if o_creat {
+                heap.os.vfs.insert(path.clone(), Vec::new());
+                Vec::new()
+            } else {
+                return Ok(Val::Int(ENOENT as u64));
+            };
+            if heap.os.next_fd < 100 { heap.os.next_fd = 100; }
+            let nfd = heap.os.next_fd; heap.os.next_fd += 1;
+            heap.os.memfds.insert(nfd, VirtualMemfd {
+                data,
+                seals: 0,
+                allow_sealing: false,
+                is_reg: true,
+                path: Some(path),
+                pos: 0,
+            });
+            Ok(Val::Int(nfd as u64))
+        }
+        OsOp::FdAddSeals => {
+            const EBADF: i64 = -9;
+            const EPERM: i64 = -1;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let seals = as_u64(&regs[oargs[1] as usize]) as u32;
+            let Some(m) = heap.os.memfds.get_mut(&fd) else { return Ok(Val::Int(EBADF as u64)); };
+            if !m.allow_sealing || (m.seals & 1) != 0 { return Ok(Val::Int(EPERM as u64)); }
+            m.seals |= seals;
+            Ok(Val::Int(0))
+        }
     }
 }
 
@@ -2718,4 +3563,106 @@ fn deliver_virtual_udp(os: &mut OsHostState, src_peer: u64, dst_ip: u32, dst_por
     if let Some(sock) = os.udp_sockets.get_mut(&chosen_fd) {
         sock.rx_queue.push_back((src_peer, payload));
     }
+}
+
+/// FIPS-197 AES S-Box (Wave-23 `#7` Reference Evaluator).
+const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+#[inline]
+fn aes_xtime(b: u8) -> u8 {
+    let hi = (b >> 7) & 1;
+    (b << 1) ^ (0x1bu8.wrapping_mul(hi))
+}
+
+fn aes_enc_round_sw(s: &[u8; 16], rk: &[u8; 16]) -> [u8; 16] {
+    let t = [
+        AES_SBOX[s[0] as usize],  AES_SBOX[s[5] as usize],  AES_SBOX[s[10] as usize], AES_SBOX[s[15] as usize],
+        AES_SBOX[s[4] as usize],  AES_SBOX[s[9] as usize],  AES_SBOX[s[14] as usize], AES_SBOX[s[3] as usize],
+        AES_SBOX[s[8] as usize],  AES_SBOX[s[13] as usize], AES_SBOX[s[2] as usize],  AES_SBOX[s[7] as usize],
+        AES_SBOX[s[12] as usize], AES_SBOX[s[1] as usize],  AES_SBOX[s[6] as usize],  AES_SBOX[s[11] as usize],
+    ];
+    let mut out = [0u8; 16];
+    for c in 0..4 {
+        let i = c * 4;
+        let (a0, a1, a2, a3) = (t[i], t[i + 1], t[i + 2], t[i + 3]);
+        let m0 = aes_xtime(a0 ^ a1) ^ a1 ^ a2 ^ a3;
+        let m1 = aes_xtime(a1 ^ a2) ^ a0 ^ a2 ^ a3;
+        let m2 = aes_xtime(a2 ^ a3) ^ a0 ^ a1 ^ a3;
+        let m3 = aes_xtime(a3 ^ a0) ^ a0 ^ a1 ^ a2;
+        out[i]     = m0 ^ rk[i];
+        out[i + 1] = m1 ^ rk[i + 1];
+        out[i + 2] = m2 ^ rk[i + 2];
+        out[i + 3] = m3 ^ rk[i + 3];
+    }
+    out
+}
+
+fn aes_enc_last_sw(s: &[u8; 16], rk: &[u8; 16]) -> [u8; 16] {
+    let t = [
+        AES_SBOX[s[0] as usize],  AES_SBOX[s[5] as usize],  AES_SBOX[s[10] as usize], AES_SBOX[s[15] as usize],
+        AES_SBOX[s[4] as usize],  AES_SBOX[s[9] as usize],  AES_SBOX[s[14] as usize], AES_SBOX[s[3] as usize],
+        AES_SBOX[s[8] as usize],  AES_SBOX[s[13] as usize], AES_SBOX[s[2] as usize],  AES_SBOX[s[7] as usize],
+        AES_SBOX[s[12] as usize], AES_SBOX[s[1] as usize],  AES_SBOX[s[6] as usize],  AES_SBOX[s[11] as usize],
+    ];
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = t[i] ^ rk[i];
+    }
+    out
+}
+
+fn aes_keygen_sw(prev: &[u8; 16], rcon: u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let t0 = AES_SBOX[prev[13] as usize] ^ rcon;
+    let t1 = AES_SBOX[prev[14] as usize];
+    let t2 = AES_SBOX[prev[15] as usize];
+    let t3 = AES_SBOX[prev[12] as usize];
+    out[0] = prev[0] ^ t0;
+    out[1] = prev[1] ^ t1;
+    out[2] = prev[2] ^ t2;
+    out[3] = prev[3] ^ t3;
+    for i in 4..16 {
+        out[i] = prev[i] ^ out[i - 4];
+    }
+    out
+}
+
+/// Constant-time NIST SP 800-38D Algorithm 1 GF(2^128) multiplication (`X • H`).
+fn ghash_mul_sw(x: &[u8; 16], h: &[u8; 16]) -> [u8; 16] {
+    let mut z_hi = 0u64;
+    let mut z_lo = 0u64;
+    let mut v_hi = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+    let mut v_lo = u64::from_be_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+    for &byte in x.iter() {
+        for bit in (0..8).rev() {
+            let mask = 0u64.wrapping_sub(((byte >> bit) & 1) as u64);
+            z_hi ^= v_hi & mask;
+            z_lo ^= v_lo & mask;
+            let lsb = v_lo & 1;
+            v_lo = (v_lo >> 1) | (v_hi << 63);
+            v_hi >>= 1;
+            v_hi ^= 0xE100_0000_0000_0000u64 & 0u64.wrapping_sub(lsb);
+        }
+    }
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&z_hi.to_be_bytes());
+    out[8..16].copy_from_slice(&z_lo.to_be_bytes());
+    out
 }

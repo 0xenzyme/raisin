@@ -28,6 +28,49 @@ const TCP_FLAG_QUICKACK: u32 = 4u32;
 const SPLICE_F_MOVE: u32 = 1u32;
 const SPLICE_F_NONBLOCK: u32 = 2u32;
 
+// Wave-22 (#25 + VM + UDS) Linux daemon, signal, timer, UDP GSO/GRO, AF_UNIX & VM constants
+const SIG_BLOCK: u32 = 0u32;
+const SIG_UNBLOCK: u32 = 1u32;
+const SIG_SETMASK: u32 = 2u32;
+const SIGINT: u64 = 2u64;
+const SIGPIPE: u64 = 13u64;
+const SIGTERM: u64 = 15u64;
+const SIGPIPE_MASK: u64 = 4096u64; // 1 << (13 - 1)
+const SFD_NONBLOCK: u32 = 0x800u32;
+const SFD_CLOEXEC: u32 = 0x80000u32;
+const EFD_NONBLOCK: u32 = 0x800u32;
+const EFD_CLOEXEC: u32 = 0x80000u32;
+const CLOCK_REALTIME: u32 = 0u32;
+const CLOCK_MONOTONIC: u32 = 1u32;
+const TFD_NONBLOCK: u32 = 0x800u32;
+const TFD_CLOEXEC: u32 = 0x80000u32;
+const SOL_SOCKET: i32 = 1i32;
+const SO_REUSEADDR: i32 = 2i32;
+const SO_REUSEPORT: i32 = 15i32;
+const SOL_UDP: i32 = 17i32;
+const UDP_SEGMENT: i32 = 103i32;
+const UDP_GRO: i32 = 104i32;
+const PROT_NONE: u32 = 0u32;
+const PROT_READ: u32 = 1u32;
+const PROT_WRITE: u32 = 2u32;
+const MADV_NORMAL: u32 = 0u32;
+const MADV_SEQUENTIAL: u32 = 2u32;
+const MADV_WILLNEED: u32 = 3u32;
+const MADV_DONTNEED: u32 = 4u32;
+const MFD_CLOEXEC: u32 = 1u32;
+const MFD_ALLOW_SEALING: u32 = 2u32;
+const F_SEAL_SEAL: u32 = 1u32;
+const F_SEAL_SHRINK: u32 = 2u32;
+const F_SEAL_GROW: u32 = 4u32;
+const F_SEAL_WRITE: u32 = 8u32;
+const O_RDONLY: u32 = 0u32;
+const O_WRONLY: u32 = 1u32;
+const O_RDWR: u32 = 2u32;
+const O_CREAT: u32 = 0x40u32;
+const O_TRUNC: u32 = 0x200u32;
+const O_NOFOLLOW: u32 = 0x20000u32;
+const O_CLOEXEC: u32 = 0x80000u32;
+
 theorem os_exit_code_refl : (0 + 1) == 1 := by refl;
 theorem os_ms_monotonic_dbm : dbm([(0, 1, 0), (1, 2, 0)] |- (0, 2, 0)) := by dbm_decide;
 
@@ -204,6 +247,120 @@ fn os_pin_cpu(cpu_id: u32) -> i64 effect(io) {
     return os::pin_cpu(cpu_id);
 }
 
+// Wave-22 (#25 + VM + UDS): Complete Linux daemon, signal, timer, UDP GSO/GRO, AF_UNIX SCM_RIGHTS & VM wrappers
+fn os_rt_sigprocmask(how: u32, sig_mask: u64, out_old_mask: inout MutSlice<u64>) -> i64 effect(io) {
+    return os::rt_sigprocmask(how, sig_mask, out_old_mask);
+}
+
+fn os_suppress_sigpipe(out_old_mask: inout MutSlice<u64>) -> i64 effect(io) {
+    return os::rt_sigprocmask(SIG_BLOCK, SIGPIPE_MASK, out_old_mask);
+}
+
+fn os_signalfd(fd: i64, sig_mask: u64, flags: u32) -> i64 effect(io) {
+    return os::signalfd(fd, sig_mask, flags);
+}
+
+fn os_eventfd(initval: u32, flags: u32) -> i64 effect(io) {
+    return os::eventfd(initval, flags);
+}
+
+fn os_timerfd_create(clockid: u32, flags: u32) -> i64 effect(io) {
+    return os::timerfd_create(clockid, flags);
+}
+
+fn os_timerfd_settime(fd: i64, flags: u32, initial_ns: u64, interval_ns: u64) -> i64 effect(io) {
+    return os::timerfd_settime(fd, flags, initial_ns, interval_ns);
+}
+
+fn os_setsockopt(fd: i64, level: i32, optname: i32, optval: Slice<u8>, optlen: u32) -> i64 effect(io) {
+    return os::setsockopt(fd, level, optname, optval, optlen);
+}
+
+fn os_getsockopt(fd: i64, level: i32, optname: i32, out_val: inout MutSlice<u8>, out_len: inout MutSlice<u32>) -> i64 effect(io) {
+    return os::getsockopt(fd, level, optname, out_val, out_len);
+}
+
+fn os_udp_set_gso(fd: i64, gso_size: u32) -> i64 effect(io) {
+    return os::udp_set_gso(fd, gso_size);
+}
+
+fn os_udp_set_gro(fd: i64, enable: bool) -> i64 effect(io) {
+    return os::udp_set_gro(fd, enable);
+}
+
+fn os_unix_listen(path: Slice<u8>, backlog: u32) -> i64 effect(io) {
+    return os::unix_listen(path, backlog);
+}
+
+fn os_unix_accept(listen_fd: i64) -> i64 effect(io) {
+    return os::unix_accept(listen_fd);
+}
+
+fn os_unix_connect(path: Slice<u8>) -> i64 effect(io) {
+    return os::unix_connect(path);
+}
+
+fn os_sendmsg_scm_rights(sock_fd: i64, data: Slice<u8>, len: u64, pass_fd: i64) -> i64 effect(io) {
+    return os::sendmsg_scm_rights(sock_fd, data, len, pass_fd);
+}
+
+fn os_recvmsg_scm_rights(sock_fd: i64, out_data: inout MutSlice<u8>, out_fd: inout MutSlice<i64>) -> i64 effect(io) {
+    return os::recvmsg_scm_rights(sock_fd, out_data, out_fd);
+}
+
+fn os_mmap_ro_fd(fd: i64, off: u64, len: u64) -> i64 effect(io) {
+    return os::mmap_ro_fd(fd, off, len);
+}
+
+fn os_munmap(addr: u64, len: u64) -> i64 effect(io) {
+    return os::munmap(addr, len);
+}
+
+fn os_mprotect(addr: u64, len: u64, prot: u32) -> i64 effect(io) {
+    return os::mprotect(addr, len, prot);
+}
+
+fn os_madvise(addr: u64, len: u64, advice: u32) -> i64 effect(io) {
+    return os::madvise(addr, len, advice);
+}
+
+/// Permanently seals a process-lifetime VMA (`SYS_mseal`, Zygote singletons ONLY; never dynamic slabs!).
+fn os_mseal_permanent(addr: u64, len: u64, flags: u32) -> i64 effect(io) {
+    return os::mseal_permanent(addr, len, flags);
+}
+
+fn os_memfd_create(name: Slice<u8>, flags: u32) -> i64 effect(io) {
+    return os::memfd_create(name, flags);
+}
+
+fn os_ftruncate(fd: i64, len: u64) -> i64 effect(io) {
+    return os::ftruncate(fd, len);
+}
+
+fn os_fallocate(fd: i64, mode: u32, off: u64, len: u64) -> i64 effect(io) {
+    return os::fallocate(fd, mode, off, len);
+}
+
+fn os_fd_read(fd: i64, dst: inout MutSlice<u8>, off: u64, len: u64) -> i64 effect(io) {
+    return os::fd_read(fd, dst, off, len);
+}
+
+fn os_fd_write(fd: i64, src: Slice<u8>, off: u64, len: u64) -> i64 effect(io) {
+    return os::fd_write(fd, src, off, len);
+}
+
+fn os_pwrite(fd: i64, src: Slice<u8>, off: u64, len: u64, file_off: u64) -> i64 effect(io) {
+    return os::pwrite(fd, src, off, len, file_off);
+}
+
+fn os_open_fd(path: Slice<u8>, flags: u32, mode: u32) -> i64 effect(io) {
+    return os::open_fd(path, flags, mode);
+}
+
+fn os_fd_add_seals(fd: i64, seals: u32) -> i64 effect(io) {
+    return os::fd_add_seals(fd, seals);
+}
+
 @test
 fn test_os_virtual_roundtrip() -> u64 effect(io) {
     arena a(4096u64) {
@@ -273,6 +430,77 @@ fn test_os_v05_udp_and_process_wrappers() -> u64 effect(io) {
         let st: i64 = os_waitpid(pid);
         if st != 0i64 { return 12u64; }
         if os_waitpid(pid) != ERR_ECHILD { return 13u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_os_v110_issue25_daemon_gso_gro_uds_and_vm_wrappers() -> u64 effect(io) {
+    arena a(8192u64) {
+        // 1. rt_sigprocmask + signalfd + eventfd + timerfd
+        let mut old_mask: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        if os_suppress_sigpipe(old_mask) != 0i64 { return 1u64; }
+        let sfd: i64 = os_signalfd(-1i64, SIGPIPE_MASK, SFD_NONBLOCK | SFD_CLOEXEC);
+        if sfd < 0i64 { return 2u64; }
+        let efd: i64 = os_eventfd(0u32, EFD_NONBLOCK | EFD_CLOEXEC);
+        if efd < 0i64 { return 3u64; }
+        let mut ev8: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        mem::store_u64_le(ev8, 0u64, 5u64);
+        if os_fd_write(efd, ev8, 0u64, 8u64) != 8i64 { return 4u64; }
+        let mut ev_out: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        if os_fd_read(efd, ev_out, 0u64, 8u64) != 8i64 { return 5u64; }
+        if mem::load_u64_le(ev_out, 0u64) != 5u64 { return 6u64; }
+
+        let tfd: i64 = os_timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if tfd < 0i64 { return 7u64; }
+        if os_timerfd_settime(tfd, 0u32, 1000000u64, 0u64) != 0i64 { return 8u64; }
+
+        // 2. UDP GSO/GRO + generic setsockopt/getsockopt
+        let ufd: i64 = os_udp_bind(0x7F000001u32, 0u32, 65536u32, true);
+        if ufd < 0i64 { return 9u64; }
+        if os_udp_set_gso(ufd, 1200u32) != 0i64 { return 10u64; }
+        if os_udp_set_gro(ufd, true) != 0i64 { return 11u64; }
+        let mut opt_v: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        let mut opt_l: MutSlice<u32> = a.alloc_slice::<u32>(1u64);
+        if os_getsockopt(ufd, SOL_UDP, UDP_SEGMENT, opt_v, opt_l) != 0i64 { return 12u64; }
+        if opt_l[0] != 4u32 || mem::load_u32_le(opt_v, 0u64) != 1200u32 { return 13u64; }
+
+        // 3. AF_UNIX listen/connect/accept + SCM_RIGHTS FD passing of sealed memfd
+        let lfd: i64 = os_unix_listen("/tmp/raisin_v110_os_test.sock", 8u32);
+        if lfd < 0i64 { return 14u64; }
+        let cfd: i64 = os_unix_connect("/tmp/raisin_v110_os_test.sock");
+        if cfd < 0i64 { return 15u64; }
+        let afd: i64 = os_unix_accept(lfd);
+        if afd < 0i64 { return 16u64; }
+        let mfd: i64 = os_memfd_create("scm_slab", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if mfd < 0i64 { return 17u64; }
+        if os_fallocate(mfd, 0u32, 0u64, 4096u64) != 0i64 { return 18u64; }
+        let mut pbuf: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        pbuf[0] = 0x5Au8;
+        pbuf[1] = 0x50u8;
+        if os_pwrite(mfd, pbuf, 0u64, 16u64, 0u64) != 16i64 { return 19u64; }
+        if os_fd_add_seals(mfd, F_SEAL_SHRINK | F_SEAL_WRITE) != 0i64 { return 20u64; }
+        if os_sendmsg_scm_rights(cfd, "FD", 2u64, mfd) != 2i64 { return 21u64; }
+        let mut rdata: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let mut rfd: MutSlice<i64> = a.alloc_slice::<i64>(1u64);
+        if os_recvmsg_scm_rights(afd, rdata, rfd) != 2i64 { return 22u64; }
+        if rdata[0] != b'F' || rdata[1] != b'D' || rfd[0] < 0i64 { return 23u64; }
+
+        // 4. VM mmap_ro_fd / madvise / mprotect / munmap
+        let addr: i64 = os_mmap_ro_fd(rfd[0], 0u64, 4096u64);
+        if addr <= 0i64 { return 24u64; }
+        if os_madvise(addr as u64, 4096u64, MADV_WILLNEED) != 0i64 { return 25u64; }
+        if os_munmap(addr as u64, 4096u64) != 0i64 { return 26u64; }
+
+        let _c0: i64 = os_fd_close(rfd[0]);
+        let _c1: i64 = os_fd_close(mfd);
+        let _c2: i64 = os_fd_close(afd);
+        let _c3: i64 = os_fd_close(cfd);
+        let _c4: i64 = os_fd_close(lfd);
+        let _c5: i64 = os_fd_close(ufd);
+        let _c6: i64 = os_fd_close(tfd);
+        let _c7: i64 = os_fd_close(efd);
+        let _c8: i64 = os_fd_close(sfd);
     }
     return 0u64;
 }
